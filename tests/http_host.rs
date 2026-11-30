@@ -51,6 +51,7 @@ use typecrate_harness::environment;
 use typecrate_harness::events;
 use typecrate_harness::paging;
 use typecrate_harness::ports::ToolRuntime as _;
+use typecrate_harness::registry::HarnessRegistry;
 use typecrate_harness::runtime;
 use typecrate_harness::server;
 use typecrate_harness::tools::ToolRegistry;
@@ -3064,4 +3065,299 @@ async fn the_paging_parameters_are_strict_and_the_limit_echoes_the_page() {
     );
 
     server.stop().await;
+}
+
+/// T21-B7: a host save and a session commit racing must not publish a stale whole document. The old
+/// `runtime.save` snapshotted under the store lock, RELEASED it, and wrote; a newer commit in that
+/// gap was overwritten. Both writers now publish under the store guard, so whichever write lands
+/// last already contains the other's state. This is an interleaving stress, not a proof of race
+/// freedom: it exercises the documented "one guard, one write" invariant with real threads.
+#[tokio::test]
+async fn concurrent_host_saves_and_session_commits_publish_one_consistent_document() {
+    let root = Root::new("t21-consistent-save");
+    let config = ServerConfig {
+        base_url: "http://t21-consistent.test/v1".to_owned(),
+        model: "t21/consistent".to_owned(),
+        ..ServerConfig::default()
+    };
+    let runtime = runtime::runtime_for_with(&root.path, config)
+        .expect("an inline runtime boots on a fresh root");
+    let created = runtime
+        .store
+        .create_session(&contract::CreateSessionRequest {
+            harness: "instruct".to_owned(),
+            title: Some("consistent".to_owned()),
+            settings: None,
+        })
+        .await
+        .expect("a session creates");
+    let id = created["session"]["id"]
+        .as_str()
+        .expect("the create names the session")
+        .to_owned();
+
+    let store = Arc::clone(&runtime.store);
+    let host = Arc::clone(&runtime);
+    let config_writer = Arc::clone(&runtime);
+    let committer_id = id.clone();
+
+    std::thread::scope(|scope| {
+        let saver = scope.spawn(move || {
+            for _ in 0..200 {
+                host.save().expect("the host save writes");
+            }
+        });
+        // A second host writer moves the EFFECTIVE config between saves. Without the publication
+        // gate a save that cloned an older config could publish it after a newer one; with the gate
+        // the last write always clones the live pair, so the document and the runtime cannot
+        // disagree once every thread has joined.
+        let mover = scope.spawn(move || {
+            for turn in 0..200_u64 {
+                {
+                    let mut settings = config_writer
+                        .settings
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    settings.model = format!("t21/consistent-{turn}");
+                }
+
+                config_writer.save().expect("the moving host save writes");
+            }
+        });
+        let committer = scope.spawn(move || {
+            for turn in 0..200_u64 {
+                let mut inner = store.lock();
+                let state = inner
+                    .session_mut(&committer_id)
+                    .expect("the fixture session");
+
+                typecrate_harness::store::Store::set_session_tool_enabled(
+                    state,
+                    &store,
+                    "shell",
+                    turn % 2 == 0,
+                )
+                .expect("the switch is accepted");
+
+                let mut outcome = typecrate_harness::store::CommitOutcome::default();
+                outcome
+                    .bumps
+                    .push(("session_tools".to_owned(), Some(committer_id.clone())));
+                store
+                    .commit(&inner, &committer_id, &mut outcome)
+                    .expect("the session commit writes");
+            }
+        });
+
+        saver.join().expect("the host writer does not panic");
+        mover.join().expect("the moving host writer does not panic");
+        committer.join().expect("the session writer does not panic");
+    });
+
+    let live_withheld = {
+        let inner = runtime.store.lock();
+
+        inner
+            .session(&id)
+            .expect("the fixture session")
+            .disabled_tools
+            .contains("shell")
+    };
+    assert!(live_withheld, "the last switch withheld shell (turn 199)");
+
+    let document = root.state();
+    let live_model = runtime
+        .settings
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .model
+        .clone();
+
+    assert_eq!(
+        live_model, "t21/consistent-199",
+        "the moving writer's last turn sets the live model"
+    );
+    assert_eq!(
+        document["globalSettings"],
+        json!({
+            "baseURL": "http://t21-consistent.test/v1",
+            "model": live_model,
+        }),
+        "the LAST write, whichever writer it was, states the LIVE host pair"
+    );
+    assert_eq!(
+        document["sessions"][0]["core"]["disabledTools"],
+        json!(["shell"]),
+        "a stale host snapshot must not overwrite the final session switch"
+    );
+    assert_eq!(
+        document["sessions"].as_array().expect("session rows").len(),
+        1
+    );
+}
+
+/// T24: a host write that FAILS must leave the store view and the document on the PREVIOUS host
+/// state, even when a session commit runs immediately afterwards.
+///
+/// The failure is deterministic and not permissions-dependent: `state.json` is replaced by a
+/// DIRECTORY, so the atomic rename can never succeed (the same mechanism `tests/plugins.rs` uses).
+/// `commit_host_view` restores registry, agents and config under the SAME store guard it writes
+/// under; the subsequent session commit therefore reads the restored view and republishes the old
+/// host members. The candidate values are deliberately visible in every member: a `chat` tombstone,
+/// a retired `summarizer`, and a moved config model.
+#[tokio::test]
+async fn a_failed_host_write_restores_the_previous_view_before_a_session_commit() {
+    let root = Root::new("t24-host-write-rollback");
+    let runtime = runtime::runtime_for_with(
+        &root.path,
+        ServerConfig {
+            base_url: "http://t24.invalid/v1".to_owned(),
+            model: "t24/before".to_owned(),
+            ..ServerConfig::default()
+        },
+    )
+    .expect("the runtime boots");
+
+    let first = runtime
+        .store
+        .create_session(&contract::CreateSessionRequest {
+            harness: "instruct".to_owned(),
+            title: Some("before".to_owned()),
+            settings: None,
+        })
+        .await
+        .expect("the first session commits");
+    let first_id = first["session"]["id"]
+        .as_str()
+        .expect("the create names the session")
+        .to_owned();
+
+    let document_before = root.state_text();
+
+    // THE CANDIDATE HOST VIEW: a tombstone, an agent retirement and a moved provider model.
+    let settings = runtime.effective_settings();
+    let candidate_registry = Arc::new(HarnessRegistry::shipped(&settings, vec!["chat".to_owned()]));
+    let mut candidate_agents = (*runtime.store.agents()).clone();
+    candidate_agents
+        .delete("summarizer")
+        .expect("a shipped agent retires");
+    let candidate_agents = Arc::new(candidate_agents);
+    let mut candidate_config = runtime
+        .settings
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    candidate_config.model = "t24/after".to_owned();
+
+    // Deterministic write failure: rename(staging, state.json) cannot replace a directory.
+    let state_file = root.state_file();
+    fs::remove_file(&state_file).expect("the committed document is removable");
+    fs::create_dir(&state_file).expect("the failure target becomes a directory");
+
+    let refused = runtime
+        .store
+        .commit_host_view(
+            Arc::clone(&candidate_registry),
+            Arc::clone(&candidate_agents),
+            candidate_config,
+        )
+        .expect_err("the host write must fail");
+
+    assert_eq!(refused.status, 500);
+
+    // MEMORY, still under the store guard the failed write used: every member is the previous one,
+    // and the canonical document the store would write names only the previous values.
+    {
+        let inner = runtime.store.lock();
+        let would_write = runtime.store.database_of(&inner);
+
+        assert!(
+            inner
+                .host_registry
+                .names()
+                .iter()
+                .any(|name| name == "chat"),
+            "the failed tombstone is not in the live registry"
+        );
+        assert!(
+            inner.host_registry.deleted_names().is_empty(),
+            "the failed tombstone is not in the deleted list"
+        );
+        assert!(
+            !inner.host_agents.is_retired("summarizer"),
+            "the failed agent retirement is not live"
+        );
+        assert_eq!(inner.host_config.model, "t24/before");
+        assert_eq!(
+            would_write
+                .global_settings
+                .as_ref()
+                .and_then(|record| record.model.as_deref()),
+            Some("t24/before"),
+            "the canonical document builder sees the previous config"
+        );
+        assert!(
+            would_write.registry.iter().any(|row| row.name == "chat"),
+            "the previous registry still has chat"
+        );
+        assert_eq!(would_write.deleted, None);
+    }
+
+    // UNDO THE INJECTION, keeping the last successfully written document, then let an ordinary
+    // session commit run. It must publish the OLD host view plus the new session - never the failed
+    // candidate.
+    fs::remove_dir(&state_file).expect("the failure target is removable");
+    fs::write(&state_file, document_before).expect("the previous document is restored");
+
+    let second = runtime
+        .store
+        .create_session(&contract::CreateSessionRequest {
+            harness: "instruct".to_owned(),
+            title: Some("after".to_owned()),
+            settings: None,
+        })
+        .await
+        .expect("a session commit still succeeds");
+    let second_id = second["session"]["id"]
+        .as_str()
+        .expect("the create names the session")
+        .to_owned();
+
+    assert_ne!(first_id, second_id);
+
+    let after = root.state();
+
+    assert_eq!(
+        after["globalSettings"]["model"],
+        json!("t24/before"),
+        "the session commit republished the previous config, not the failed candidate"
+    );
+    assert!(
+        after.get("deleted").is_none(),
+        "the failed tombstone never reached the document: {}",
+        after["deleted"]
+    );
+    assert!(
+        after["registry"]
+            .as_array()
+            .expect("registry rows")
+            .iter()
+            .any(|row| row["name"] == json!("chat")),
+        "the previous registry row is still in the document"
+    );
+    assert!(
+        !root.state_text().contains("t24/after"),
+        "the failed provider model appears nowhere in the document"
+    );
+
+    let ids: Vec<&str> = after["sessions"]
+        .as_array()
+        .expect("session rows")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&first_id.as_str()));
+    assert!(ids.contains(&second_id.as_str()));
 }

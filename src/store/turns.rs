@@ -1625,6 +1625,16 @@ impl SessionStore {
                 .task_host
                 .as_ref()
                 .map(|host| Arc::clone(host) as Arc<dyn crate::ports::TaskHost>),
+            // The run's LIVE registry handle (`Store::tool_ledger`), not a snapshot taken here: it
+            // re-reads THIS session under the store lock on every tool call and every provider
+            // attempt, so a same-turn `toolRequest` or an operator create/switch reaches the next
+            // call. A single call still reads one `snapshot()`/`policy()`, so a create landing
+            // mid-call cannot rewrite the answer that call already gave.
+            tool_ledger: Some(self.tool_ledger(state)),
+            // The SESSION discovery port: `toolRequest` mutates the capped set through it, and the
+            // launch gate reads the same conversation switch. A clone of the store is cheap and gives
+            // the port its ordinary commit boundary; the port names this one session.
+            tool_discovery: Some(self.session_discovery(state)),
             max_iterations: PRESET_MAX_ITERATIONS,
         })
     }

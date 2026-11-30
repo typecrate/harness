@@ -162,6 +162,12 @@ impl SessionStore {
         // the rule `sessions.ts:1618-1634` enforces with a side map).
         let mut state = self.restore_session(record)?;
         state.provider_key = (!settings.api_key.is_empty()).then(|| settings.api_key.clone());
+        // THE SERVER'S FULL-TOOLBOX SEED (`harness.ts:19052-19054`): the reference's server build
+        // passes `enableAllTools: true`, so a brand-new conversation starts with every switchable
+        // tool enabled. Applying it here - after the record decoded through the SAME reader a restart
+        // uses - keeps the 201 and the first read after a boot in agreement.
+        state.discovered_tools = self.seed_discovered_tools(&state);
+        state.sync_created_enabled();
 
         // Order is the recipe: insert, COMMIT, then move the counters and publish, so the 201 can
         // never report a session the next restart has forgotten (`sessions.ts:1934-1942`).
@@ -568,6 +574,15 @@ impl SessionStore {
             state.thread_seq = 0;
             state.labels.reset();
             state.invalid_threads.clear();
+            // A reset is the user asking for a NEW conversation (`harness.ts:20201-20204`): the
+            // conversation switch is forgotten and the server's full-toolbox seed re-runs, so the
+            // fresh conversation starts like a fresh session. Created revisions are NOT dropped: they
+            // are session state, and the reference's seed enumerates the live registry (which still
+            // holds them) in registration order.
+            state.disabled_tools.clear();
+            let seeded = self.seed_discovered_tools(state);
+            state.discovered_tools = seeded;
+            state.sync_created_enabled();
             // `pending_actions` holds BOTH halves of the history: a live question is pending and an
             // answered or expired one is the completed list `completed_actions(limit)` projects.
             state.pending_actions.clear();

@@ -12,91 +12,32 @@
 
 use serde_json::{Map, Value};
 
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-
 use crate::api::{self, ApiResult, Ctx, missing};
 use crate::contract::{self, ToolAvailabilityState};
 use crate::error::ApiError;
 use crate::events;
 use crate::ids;
 use crate::persistence;
-use crate::ports::{ActionHost, TaskHost, ToolExecCtx, ToolPolicy, ToolRuntime};
+use crate::ports::{ActionHost, TaskHost, ToolCallOrigin, ToolExecCtx, ToolPolicy, ToolRuntime};
 use crate::store::Store;
 
 // ---------------------------------------------------------------------------
 // The deployment-wide enable switch (`tool-settings.ts`, R3)
 // ---------------------------------------------------------------------------
 
-/// One root's switch state: the deny list, the counter the PATCH answers with, and whether the
-/// document has been read into memory yet.
-#[derive(Debug, Default)]
-struct ToolSwitchState {
-    /// The deny list, held as a set because the question this store answers is `disabled.contains`.
-    disabled: BTreeSet<String>,
-    /// `toolSettings.revision()` (`tool-settings.ts`): ONE bump per accepted switch, including a
-    /// switch that states the current value, because "the contract's switches never punish a client
-    /// for stating the current state" (`api.ts:2252`).
-    revision: u64,
-    /// Seeded exactly once per process and root, from the document's `toolSettings` member.
-    seeded: bool,
-}
-
-/// A1 CUSTODY OF THE SWITCH (`tool-settings.ts` "three consumers, one live provider")
+/// The deny-list holder lives in [`crate::tools::settings`] so the TOOL RUNTIME can read it live:
+/// declarations, the launch gate and discovery all consult the same per-root table the REST route
+/// writes. The route keeps only the durable half (the `toolSettings` member) here.
 ///
-/// TypeScript keeps this value in the runtime's session store, beside the plugin settings the
-/// `PATCH /plugins/{id}` route commits through, and hands the same live object to every harness so
-/// a switch changes what an ALREADY RUNNING session declares on its next request. This port has no
-/// store field for it yet, so the holder lives in this module, keyed by the runtime's database
-/// root: the value is still process-wide-per-root and live, and the document is still the durable
-/// copy.
-///
-/// The gap the next wave closes is the durable CARRY, not the behaviour: `Store::database_of`
-/// assembles `state.json` from store state and hands `extra` an empty map, so a store save after a
-/// PATCH re-emits the document without the `toolSettings` member (`persistence.rs` models and
-/// validates the member, and preserves it through `extra` on a read-write round trip, but the
-/// store's own snapshot does not know about it). The one-line fix is to give `StoreInner` the
-/// snapshot and re-emit it there; until then a switch survives a restart only when nothing else
-/// saved the session state in between.
-static TOOL_SWITCHES: OnceLock<Mutex<BTreeMap<PathBuf, ToolSwitchState>>> = OnceLock::new();
-
-/// The per-root switch table, created on first use.
-fn tool_switches() -> &'static Mutex<BTreeMap<PathBuf, ToolSwitchState>> {
-    TOOL_SWITCHES.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-/// Whether one tool is enabled for EVERY session on this deployment
-/// (`toolEnablementOf(name)`, `tool-settings.ts` "everything is enabled unless it is listed").
-///
-/// The first call for a root reads the document's `toolSettings` member, which is the restart half
-/// of the same switch the route writes. A member this build cannot parse is treated as no list:
-/// the document would already have failed its own load (`persistence::validate_document`), so a
-/// value that reaches here is a hand edit, and a stale name is never an error (`persistence.ts:1512`).
+/// The counter the PATCH answers with (`toolSettings.revision()`) and the live value are read through
+/// [`crate::tools::settings`], which seeds itself from the document on first use for a root.
 fn tool_enabled(ctx: &Ctx, name: &str) -> bool {
-    let mut table = tool_switches()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let state = table.entry(ctx.runtime.root.clone()).or_default();
-
-    if !state.seeded {
-        state.disabled = read_disabled_names(&ctx.runtime.root);
-        state.seeded = true;
-    }
-
-    !state.disabled.contains(name)
+    crate::tools::settings::enabled(&ctx.runtime.root, name)
 }
 
 /// The counter the PATCH answers with (`toolSettings.revision()`).
 fn tool_switch_revision(ctx: &Ctx) -> u64 {
-    let table = tool_switches()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    table
-        .get(&ctx.runtime.root)
-        .map_or(0, |state| state.revision)
+    crate::tools::settings::revision(&ctx.runtime.root)
 }
 
 /// Applies one switch (`store.updateToolEnabled`, `sessions.ts:2018`): the live value first, then
@@ -112,75 +53,26 @@ fn tool_switch_revision(ctx: &Ctx) -> u64 {
 fn set_tool_enabled(ctx: &Ctx, name: &str, enabled: bool) -> Result<u64, ApiError> {
     let root = ctx.runtime.root.clone();
 
-    // 1. The live switch, under the holder's own lock. The store lock is NOT taken while this lock
-    // is held, so the crate's `registry -> store` lock order cannot invert here.
-    let disabled: Vec<String> = {
-        let mut table = tool_switches()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = table.entry(root.clone()).or_default();
-
-        if !state.seeded {
-            state.disabled = read_disabled_names(&root);
-            state.seeded = true;
-        }
-
-        if enabled {
-            state.disabled.remove(name);
-        } else {
-            state.disabled.insert(name.to_owned());
-        }
-
-        // An idempotent write still bumps: the counter counts ACCEPTED switches, not changes.
-        state.revision += 1;
-
-        state.disabled.iter().cloned().collect()
-    };
+    // 1. The live switch, under the settings holder's own lock. The store lock is NOT taken while
+    // that lock is held, so the crate's `registry -> store` lock order cannot invert here.
+    //
+    // T18-F1: the returned list is intentionally IGNORED. `database_of` now carries the live
+    // per-root member, so re-inserting this call's snapshot would let a concurrent PATCH for a
+    // second tool land after this list was read and be overwritten by the stale copy. The document
+    // must state the value in force under the store lock, not this thread's earlier read.
+    let (_disabled, _) = crate::tools::settings::set_enabled(&root, name, enabled);
 
     // 2. The document, under the store lock so a session commit cannot interleave and lose the
-    // member. `database_of` is the store's CURRENT state, so this write is a store save plus the
-    // `toolSettings` member rather than a read-modify-write of whatever happens to be on disk.
+    // member. `database_of` assembles the CURRENT store state AND the live `toolSettings` member
+    // (T18-F1), so this is one atomic snapshot rather than a read-modify-write of the file.
     if ctx.runtime.store.config().persist {
         let inner = ctx.runtime.store.lock();
-        let mut database = ctx.runtime.store.database_of(&inner);
-
-        match persistence::tool_settings_member_value(&disabled) {
-            // An empty deny list removes the member entirely; the writer never emits
-            // `{ "disabled": [] }` (`persistence.ts:1538-1540`).
-            Some(member) => {
-                database
-                    .extra
-                    .insert(persistence::TOOL_SETTINGS_MEMBER.to_owned(), member);
-            }
-            None => {
-                database.extra.remove(persistence::TOOL_SETTINGS_MEMBER);
-            }
-        }
+        let database = ctx.runtime.store.database_of(&inner);
 
         persistence::write_harness_database(&root, &database, &Store::write_owner())?;
     }
 
     Ok(tool_switch_revision(ctx))
-}
-
-/// The deny list the durable document states for this root, normalized exactly as the TS reader
-/// normalizes it (`persistence.ts:1517-1540`).
-fn read_disabled_names(root: &Path) -> BTreeSet<String> {
-    let Ok(Some(database)) = persistence::read_harness_database(root) else {
-        // No document yet (an ephemeral root or a fresh deployment) is an empty deny list.
-        return BTreeSet::new();
-    };
-
-    let Some(member) = database.extra.get(persistence::TOOL_SETTINGS_MEMBER) else {
-        return BTreeSet::new();
-    };
-
-    persistence::normalize_tool_settings(member)
-        .ok()
-        .flatten()
-        .and_then(|record| record.disabled)
-        .map(|names| names.into_iter().collect())
-        .unwrap_or_default()
 }
 
 /// The two filter vocabularies `GET /tools` accepts (`api.ts:1819`'s `enumParamOf` list). The
@@ -484,7 +376,17 @@ fn tool_ctx(ctx: &Ctx, name: String, arguments: Value) -> ToolExecCtx {
         cwd: ctx.runtime.store.cwd(),
         signal: tokio_util::sync::CancellationToken::new(),
         policy: ToolPolicy::default(),
+        // The GLOBAL manual door: an operator execution through the deployment catalogue. It is
+        // never gated as a model call (`harness.ts` "A manual host execution ... is NOT gated here").
+        origin: ToolCallOrigin::Manual,
         action_host,
         task_host,
+        // A GLOBAL manual call has no session and therefore no created-tool registry to read: the
+        // catalogue-only reading is the honest one here (`api.ts:1856-1858`, "there is no session
+        // field to reach another session's registry").
+        ledger: None,
+        // `toolRequest` is session-bound and this route refuses that row before it reaches the
+        // runtime, so a global call never carries a discovery seam.
+        discovery: None,
     }
 }

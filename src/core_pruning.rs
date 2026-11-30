@@ -48,8 +48,9 @@
 //!     prints in full via [`crate::plugins::format_number`]. A tool argument of that size is
 //!     not a fingerprint the model can produce, and the deviation only renames a key - it can
 //!     never make two different calls collide.
-//!   * A lone UTF-16 surrogate cannot exist in a Rust `String`, so the `JSON.stringify`
-//!     surrogate escape has no input here.
+//!   * A lone UTF-16 surrogate cannot exist in a Rust `String`, and `serde_json` rejects an
+//!     unpaired surrogate in a JSON document at parse time, so the `JSON.stringify` surrogate
+//!     escape has no input here.
 //!
 
 use serde_json::{Map, Value};

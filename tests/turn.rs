@@ -19,6 +19,7 @@
 //! keeps the minted identity for the test that pins it.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
@@ -34,7 +35,8 @@ use typecrate_harness::contract::{
     TurnOutcome,
 };
 use typecrate_harness::ports::{
-    ToolExecCtx, ToolExecOutcome, ToolPolicy, ToolRuntime, TurnExecutor, TurnInput,
+    LedgerTool, ToolExecCtx, ToolExecOutcome, ToolLedger, ToolPolicy, ToolRuntime,
+    ToolSessionSnapshot, TurnExecutor, TurnInput,
 };
 use typecrate_harness::turn::{self, DEFAULT_MAX_ITERATIONS, MAX_RETRIES, PRIMARY_AGENT};
 
@@ -283,6 +285,201 @@ impl ToolRuntime for ScriptedRuntime {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The live registry fixture (T16-F2 / T15-F1)
+// ---------------------------------------------------------------------------
+
+/// The session state a live `ToolLedger` and the tool runtime share: the declarations a provider
+/// request is offered, the created-tool rows a `toolManage` call reads, and the policy a call
+/// executes under. `toolRequest` mutates it exactly as the store's discovery port would.
+#[derive(Default)]
+struct LiveRegistryState {
+    declarations: Mutex<Vec<ToolDecl>>,
+    created: Mutex<Vec<LedgerTool>>,
+    policy: Mutex<ToolPolicy>,
+}
+
+/// The live port the run carries: every method reads the CURRENT state, never a turn-start copy.
+struct LiveLedger {
+    state: Arc<LiveRegistryState>,
+}
+
+impl ToolLedger for LiveLedger {
+    fn created_tools(&self) -> Vec<LedgerTool> {
+        self.state
+            .created
+            .lock()
+            .expect("the created lock is uncontended")
+            .clone()
+    }
+
+    fn policy(&self) -> ToolPolicy {
+        self.state
+            .policy
+            .lock()
+            .expect("the policy lock is uncontended")
+            .clone()
+    }
+
+    fn snapshot(&self) -> ToolSessionSnapshot {
+        ToolSessionSnapshot {
+            policy: self.policy(),
+            created: self.created_tools(),
+        }
+    }
+
+    fn declarations(&self) -> Vec<ToolDecl> {
+        self.state
+            .declarations
+            .lock()
+            .expect("the declaration lock is uncontended")
+            .clone()
+    }
+}
+
+/// A ledger whose declaration set changes on every read: two retry attempts must therefore see two
+/// different sets, which is only possible if the declarations are resolved per attempt.
+struct CountingLedger {
+    reads: AtomicUsize,
+}
+
+impl ToolLedger for CountingLedger {
+    fn created_tools(&self) -> Vec<LedgerTool> {
+        vec![]
+    }
+
+    fn declarations(&self) -> Vec<ToolDecl> {
+        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+
+        vec![ToolDecl {
+            name: format!("tool{read}"),
+            description: format!("Attempt {read}."),
+            parameters: Some(json!({"type": "object", "properties": {}})),
+        }]
+    }
+}
+
+/// One call the recording runtime saw, narrowed to the two live-state facts this test asserts.
+#[derive(Clone, Debug, PartialEq)]
+struct RecordedCall {
+    name: String,
+    policy: ToolPolicy,
+    created: Vec<LedgerTool>,
+}
+
+/// A runtime that records each call's POLICY and LEDGER and, on `toolRequest`, enables a
+/// schema-bearing searchable tool - the same effect the real discovery port has on the store.
+struct RecordingRuntime {
+    state: Arc<LiveRegistryState>,
+    calls: Mutex<Vec<RecordedCall>>,
+}
+
+impl RecordingRuntime {
+    fn calls(&self) -> Vec<RecordedCall> {
+        self.calls
+            .lock()
+            .expect("the call lock is uncontended")
+            .clone()
+    }
+}
+
+impl ToolRuntime for RecordingRuntime {
+    fn declarations(&self, _policy: &ToolPolicy) -> Vec<ToolDecl> {
+        vec![]
+    }
+
+    fn summaries(&self) -> Vec<ToolSummary> {
+        vec![]
+    }
+
+    fn catalogue_summaries(&self) -> Vec<ToolSummary> {
+        vec![]
+    }
+
+    fn detail(&self, _name: &str) -> Option<ToolDetail> {
+        None
+    }
+
+    fn execute(&self, ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome> {
+        let created = ctx
+            .ledger
+            .as_ref()
+            .map(|ledger| ledger.created_tools())
+            .unwrap_or_default();
+
+        self.calls
+            .lock()
+            .expect("the call lock is uncontended")
+            .push(RecordedCall {
+                name: ctx.name.clone(),
+                policy: ctx.policy.clone(),
+                created,
+            });
+
+        if ctx.name == "toolRequest" {
+            // The store's discovery port enables the requested name, which is what the NEXT
+            // provider request must see (T16-F2).
+            self.state
+                .declarations
+                .lock()
+                .expect("the declaration lock is uncontended")
+                .push(searchable_decl());
+
+            self.state
+                .policy
+                .lock()
+                .expect("the policy lock is uncontended")
+                .enabled
+                .push("toolSearch".to_owned());
+        }
+
+        Box::pin(async { completed("ok", 3) })
+    }
+}
+
+/// The core declaration the run starts with.
+fn tool_request_decl() -> ToolDecl {
+    ToolDecl {
+        name: "toolRequest".to_owned(),
+        description: "Find tools.".to_owned(),
+        parameters: Some(json!({
+            "type": "object",
+            "properties": {"names": {"type": "array", "items": {"type": "string"}}},
+            "required": [],
+            "additionalProperties": false,
+        })),
+    }
+}
+
+/// The schema-bearing searchable tool `toolRequest` enables mid-turn. The schema is the point: a
+/// stale declaration would omit it, and the assertion below compares the whole wire object.
+fn searchable_decl() -> ToolDecl {
+    ToolDecl {
+        name: "toolSearch".to_owned(),
+        description: "Search fixture.".to_owned(),
+        parameters: Some(json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+            "additionalProperties": false,
+        })),
+    }
+}
+
+/// The created-tool row the live ledger already holds; a `toolManage` call in the same turn must
+/// read it from the per-call snapshot.
+fn created_row() -> LedgerTool {
+    LedgerTool {
+        name: "toolCreated".to_owned(),
+        description: "Created fixture.".to_owned(),
+        tags: vec!["fixture".to_owned()],
+        visibility: typecrate_harness::contract::ToolVisibility::Searchable,
+        enabled: true,
+        source_revision: "rev-1-toolCreated".to_owned(),
+        ..LedgerTool::default()
+    }
+}
+
 /// A successful tool outcome, the shape a real tool commits.
 fn completed(content: &str, duration_ms: u64) -> ToolExecOutcome {
     ToolExecOutcome {
@@ -323,6 +520,9 @@ struct Case {
     /// the guidance queued from before the run.
     steer_on_request: Option<usize>,
     max_iterations: u64,
+    /// The LIVE session registry a real store supplies (`TurnInput::tool_ledger`). `None` is a
+    /// bare executor test whose declarations are the static `tools` list above.
+    tool_ledger: Option<Arc<dyn ToolLedger>>,
 }
 
 impl Default for Case {
@@ -335,6 +535,7 @@ impl Default for Case {
             steering: vec![],
             steer_on_request: None,
             max_iterations: 4,
+            tool_ledger: None,
         }
     }
 }
@@ -343,7 +544,7 @@ impl Default for Case {
 fn input(
     case: &Case,
     base: &str,
-    runtime: Arc<ScriptedRuntime>,
+    runtime: Arc<dyn ToolRuntime>,
     signal: CancellationToken,
     // The sink is taken by VALUE because `TurnInput::emit` must be `'static`: a borrowed
     // `Arc` here would be a closure that outlives the call that made it.
@@ -380,6 +581,11 @@ fn input(
         tool_runtime: runtime,
         action_host: None,
         task_host: None,
+        // A bare executor test has no session registry, so `toolList`/`toolManage` answer from the
+        // static catalogue alone and the declarations fall back to `case.tools`. The live-registry
+        // tests below set this field explicitly.
+        tool_ledger: case.tool_ledger.clone(),
+        tool_discovery: None,
         max_iterations: case.max_iterations,
     }
 }
@@ -411,8 +617,20 @@ struct Finished {
     calls: Vec<(String, Value)>,
 }
 
-/// Runs one turn end to end against a scripted provider and runtime.
+/// Runs one turn end to end against a scripted provider and a scripted runtime.
 async fn run(case: Case, answers: Vec<Answer>, runtime: Arc<ScriptedRuntime>) -> Finished {
+    let recorded = Arc::clone(&runtime);
+
+    run_with(case, answers, runtime, move || recorded.calls()).await
+}
+
+/// The same, for any [`ToolRuntime`] (the live-registry test records its own calls).
+async fn run_with(
+    case: Case,
+    answers: Vec<Answer>,
+    runtime: Arc<dyn ToolRuntime>,
+    calls: impl FnOnce() -> Vec<(String, Value)>,
+) -> Finished {
     let (base, provider_state) = provider(answers).await;
     let signal = CancellationToken::new();
     let (sender, receiver): (_, UnboundedReceiver<String>) = tokio::sync::mpsc::unbounded_channel();
@@ -442,7 +660,7 @@ async fn run(case: Case, answers: Vec<Answer>, runtime: Arc<ScriptedRuntime>) ->
         .run(input(
             &case,
             &base,
-            runtime.clone(),
+            runtime,
             signal,
             Arc::clone(&events),
             Some(receiver),
@@ -465,7 +683,7 @@ async fn run(case: Case, answers: Vec<Answer>, runtime: Arc<ScriptedRuntime>) ->
             .lock()
             .expect("the request lock is uncontended")
             .clone(),
-        calls: runtime.calls(),
+        calls: calls(),
     }
 }
 
@@ -716,6 +934,159 @@ async fn a_tool_round_anchors_its_commit_and_the_next_request_carries_the_answer
             )
             .collect::<Vec<_>>(),
         vec!["user", "assistant", "tool", "assistant"]
+    );
+}
+
+#[tokio::test]
+async fn a_same_turn_tool_request_reaches_the_next_request_and_each_call_reads_live_metadata() {
+    let state = Arc::new(LiveRegistryState {
+        declarations: Mutex::new(vec![tool_request_decl()]),
+        created: Mutex::new(vec![created_row()]),
+        policy: Mutex::new(ToolPolicy {
+            enabled: vec!["toolRequest".to_owned()],
+            declared: vec!["toolRequest".to_owned()],
+            created: vec!["toolCreated".to_owned()],
+            ..ToolPolicy::default()
+        }),
+    });
+    let ledger: Arc<dyn ToolLedger> = Arc::new(LiveLedger {
+        state: Arc::clone(&state),
+    });
+    let runtime = Arc::new(RecordingRuntime {
+        state: Arc::clone(&state),
+        calls: Mutex::new(Vec::new()),
+    });
+
+    let finished = run_with(
+        Case {
+            tools: vec![tool_request_decl()],
+            tool_ledger: Some(ledger),
+            ..Case::default()
+        },
+        vec![
+            tool_turn(
+                "call-1",
+                "toolRequest",
+                "{\"names\":[\"toolSearch\"]}",
+                usage(1, 1),
+            ),
+            tool_turn(
+                "call-2",
+                "toolManage",
+                "{\"operation\":\"details\",\"name\":\"toolCreated\"}",
+                usage(1, 1),
+            ),
+            answered("done", usage(1, 1)),
+        ],
+        runtime.clone(),
+        Vec::new,
+    )
+    .await;
+
+    assert!(
+        finished.outcome.error.is_none(),
+        "{:?}",
+        finished.outcome.error
+    );
+    assert_eq!(finished.requests.len(), 3);
+
+    // Request 1: the turn's seeded declaration, verbatim.
+    assert_eq!(
+        finished.requests[0]["tools"],
+        json!([{
+            "type": "function",
+            "function": {
+                "name": "toolRequest",
+                "description": "Find tools.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"names": {"type": "array", "items": {"type": "string"}}},
+                    "required": [],
+                    "additionalProperties": false,
+                },
+            },
+        }])
+    );
+
+    // Request 2 arrives AFTER `toolRequest` executed in the same turn. The newly enabled tool is
+    // there, with its schema intact: this is the T16-F2 assertion, and it fails on the old
+    // turn-start clone.
+    let second_tools = finished.requests[1]["tools"]
+        .as_array()
+        .expect("the declaration set rides the request");
+
+    assert_eq!(second_tools.len(), 2);
+    assert_eq!(
+        second_tools[1],
+        json!({
+            "type": "function",
+            "function": {
+                "name": "toolSearch",
+                "description": "Search fixture.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                    "additionalProperties": false,
+                },
+            },
+        })
+    );
+
+    // Request 3 is the answer after `toolManage`: the set is CURRENT, not a growing accumulation.
+    assert_eq!(finished.requests[2]["tools"], finished.requests[1]["tools"]);
+
+    // A's half: the `toolRequest` call executed under the live policy as it was BEFORE its own
+    // mutation, and the later `toolManage` call saw the enabled name plus a per-call snapshot of the
+    // created ledger. Neither came from the turn-start declaration list.
+    let calls = runtime.calls();
+
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].name, "toolRequest");
+    assert_eq!(calls[0].policy.enabled, vec!["toolRequest".to_owned()]);
+    assert!(
+        calls[0].created.is_empty(),
+        "a non-reading call carries no created-row snapshot"
+    );
+    assert_eq!(calls[1].name, "toolManage");
+    assert_eq!(
+        calls[1].policy.enabled,
+        vec!["toolRequest".to_owned(), "toolSearch".to_owned()]
+    );
+    assert_eq!(calls[1].created, vec![created_row()]);
+}
+
+#[tokio::test]
+async fn a_retry_resolves_the_declarations_for_each_attempt() {
+    let ledger = Arc::new(CountingLedger {
+        reads: AtomicUsize::new(0),
+    });
+
+    let finished = run_with(
+        Case {
+            tool_ledger: Some(ledger.clone()),
+            ..Case::default()
+        },
+        vec![
+            Answer::Status(500, "try again".to_owned()),
+            answered("done", usage(1, 1)),
+        ],
+        ScriptedRuntime::answering("unused"),
+        Vec::new,
+    )
+    .await;
+
+    // Two provider attempts, two live reads: the declarations are rebuilt per attempt, not captured
+    // once when the loop opened.
+    assert_eq!(ledger.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(finished.requests.len(), 2);
+    assert_eq!(
+        finished.requests[0]["tools"][0]["function"]["name"],
+        json!("tool0")
+    );
+    assert_eq!(
+        finished.requests[1]["tools"][0]["function"]["name"],
+        json!("tool1")
     );
 }
 

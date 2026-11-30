@@ -57,7 +57,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -73,9 +73,10 @@ use crate::events::EventHub;
 use crate::journal::HarnessJournal;
 use crate::labels::LabelAllocator;
 use crate::persistence::{
-    HARNESS_DATABASE_VERSION, HarnessDatabase, HarnessDescriptorRecord, HarnessInvalidThreadRecord,
-    HarnessPresetRecord, HarnessSessionRecord, HarnessSessionSettingsRecord, HarnessThreadRecord,
-    SessionTurn, SteerRecord,
+    HARNESS_DATABASE_VERSION, HarnessDatabase, HarnessDescriptorRecord,
+    HarnessGlobalSettingsRecord, HarnessInvalidThreadRecord, HarnessPresetRecord,
+    HarnessSessionRecord, HarnessSessionSettingsRecord, HarnessThreadRecord, SessionTurn,
+    SteerRecord,
 };
 use crate::ports::{Projector, ProjectorFactory, ProjectorSeed, Query, ToolRuntime, TurnExecutor};
 use crate::registry::HarnessRegistry;
@@ -961,14 +962,28 @@ pub struct SessionState {
     pub created_tools: HashMap<String, CreatedTool>,
     /// The ever-incrementing creation count, which stamps each `sourceRevision`.
     pub created_tool_count: u64,
-    /// Names this session switched OFF. `disabled` rather than `enabled` because the enabled SET is
-    /// derived (`api-reads.ts:803-828 sessionToolRowsOf`) and a disable list is the only part a client
-    /// states.
+    /// THE CONVERSATION'S SWITCH (`harness.ts` `withheldTools`): names the user of THIS session has
+    /// switched off for its agents. Independent of the capped set: a withheld name occupies no slot
+    /// and cap eviction never writes here (`harness.ts:2735-2761`).
+    ///
+    /// Kept under the durable `core.disabledTools` member and mirrored additively into
+    /// `core.discovery.withheld`, so a v1 document written before discovery existed still restores
+    /// exactly the switches it recorded.
     pub disabled_tools: HashSet<String>,
+    /// THE CAPPED DISCOVERY SET (`harness.ts` `activeTools` / `currentEnabledNames`): the searchable
+    /// names `toolRequest` (or the server's full-toolbox seed) has enabled, NEWEST-SELECTION FIRST,
+    /// at most [`crate::tools::discovery::MAX_ENABLED_TOOLS`] long.
+    ///
+    /// This is the single allocation state the declarations, the launch gate, the session rows and
+    /// the persisted snapshot all read. Core tools never enter it and never occupy a slot.
+    pub discovered_tools: Vec<String>,
     /// Per-agent tool allow-lists (`HarnessSnapshot.agentTools`).
+    ///
+    /// NOT read by the discovery state: typecrate's v1 document carries this map (and upstream's
+    /// `HarnessSnapshot` has no such field at all - the reference's discovery state is session-wide).
+    /// It stays persisted so an old snapshot round-trips unchanged, and nothing derives `origin` or
+    /// `enabled` from it any more (`harness.ts::sessionToolRowsOf` reads the session-wide capped set).
     pub agent_tools: BTreeMap<String, Vec<String>>,
-    /// `discovery.enabled` (`core/discovery.ts`): off means no searchable tool can be enabled.
-    pub discovery_enabled: bool,
 
     /// The session-scoped agent bindings (`POST /sessions/:id/agents`).
     pub session_agents: BTreeMap<String, SessionAgentEntry>,
@@ -1591,24 +1606,67 @@ impl Store {
         )
     }
 
-    /// Assembles the durable document from the live sessions (`persistence.ts:1619`), including the
-    /// registry rows the store's frozen copies describe.
+    /// Assembles the durable document from the live sessions AND the store's host view
+    /// (`persistence.ts:1619` / `sessions.ts:4280 databaseRecord`).
+    ///
+    /// T18-F1: the document's `toolSettings` member is carried by EVERY save, from the live per-root
+    /// switch table rather than from whatever the previous file happened to hold. The PATCH route
+    /// writes that member once, but a later ordinary session commit used to rebuild the document
+    /// from an empty `extra`, erase the deny list, and let a genuinely fresh process re-enable a
+    /// tool the operator had disabled. Reading the live table here is the ONE fix that makes every
+    /// writer (a session commit, a `toolRequest` commit, the host save) agree: the member written is
+    /// the value in force at the moment of the commit, and the empty-deny case stays ABSENT exactly
+    /// as `persistence::tool_settings_member_value` states.
+    ///
+    /// T21-B6: the same rule now covers the THREE host members a session commit used to erase. The
+    /// store's host view IS the canonical whole-document source (it is what `set_host_view`/`sync_store`
+    /// publish after every host write and what `build_runtime` seeds from the loaded document):
+    /// `host_registry.to_records()` supplies every registry row (shipped and custom),
+    /// `deleted_names()` the built-in tombstones, and `host_config` the effective provider pair.
+    /// A session create or a toolbox commit therefore cannot win the file back from `PATCH /config`,
+    /// `POST/PATCH/DELETE /harnesses`, or a delete tombstone.
+    ///
+    /// LOCK ORDER (no recursion): `settings::disabled` takes the tool-settings leaf mutex, which no
+    /// caller holds while taking the store mutex; the store -> settings direction is the same one
+    /// `ToolRegistry::is_declared` already takes under the store guard. The root is normalized
+    /// because the runtime built its `ToolSettings` handle from the normalized root (`runtime.rs`),
+    /// so a store opened with a lexically-unclean path must key the SAME table entry.
+    fn live_tool_settings_member(&self) -> Option<(String, Value)> {
+        let root = crate::package_root::normalize_lexically(&self.config.root);
+        let disabled = crate::tools::settings::disabled(&root);
+
+        crate::persistence::tool_settings_member_value(&disabled)
+            .map(|member| (crate::persistence::TOOL_SETTINGS_MEMBER.to_owned(), member))
+    }
+
     #[must_use]
     pub fn database_of(&self, inner: &StoreInner) -> HarnessDatabase {
-        let mut registry: Vec<HarnessPresetRecord> = Vec::new();
-        for state in inner.sessions.values() {
-            let record = state.preset_record();
-            if !registry.iter().any(|seen| seen.name == record.name) {
-                registry.push(record);
-            }
+        // Only what the operator changed, and only when something IS denied: an empty list removes
+        // the member (`persistence.ts:1538-1540`), never `{ "disabled": [] }`.
+        let mut extra = Map::new();
+        if let Some((member, value)) = self.live_tool_settings_member() {
+            extra.insert(member, value);
         }
 
         HarnessDatabase {
             version: HARNESS_DATABASE_VERSION,
             saved_at: crate::events::now_millis(),
-            registry,
-            deleted: None,
-            global_settings: None,
+            registry: inner.host_registry.to_records(),
+            // TS omits an empty tombstone list (`sessions.ts:2688`), and an absent member stays
+            // absent on a round trip.
+            deleted: {
+                let deleted = inner.host_registry.deleted_names();
+
+                (!deleted.is_empty()).then_some(deleted)
+            },
+            // T16 wrote this only after `/config` moved; every host write already saved the
+            // effective pair unconditionally (`runtime::save`), so the canonical document states
+            // it too. The credential is never part of this record.
+            global_settings: Some(HarnessGlobalSettingsRecord {
+                base_url: Some(inner.host_config.base_url.clone()),
+                model: Some(inner.host_config.model.clone()),
+                extra: Map::new(),
+            }),
             // Only what the operator changed, and only when they changed something: an empty
             // snapshot stays ABSENT so a deployment that never opened the Plugins pane keeps its
             // exact previous document (`sessions.ts:2758-2766`).
@@ -1622,8 +1680,106 @@ impl Store {
                 .values()
                 .map(SessionState::durable_record)
                 .collect(),
-            extra: Map::new(),
+            extra,
         }
+    }
+
+    /// Commits the host view AND the whole document under ONE store guard (T21-B7).
+    ///
+    /// `runtime.save` used to snapshot the registry/settings, release the store lock, and only then
+    /// write. A newer session commit landing in that gap was overwritten by the older document. This
+    /// method assigns the caller's host snapshot and writes inside the same guard, so every writer
+    /// that produces a document sees one consistent state; `database_of` then takes the host members
+    /// and the sessions from that same `StoreInner`.
+    ///
+    /// The caller must NOT hold the store lock (this takes it) and must have released every host
+    /// lock already; the documented order is host lock -> store lock.
+    ///
+    /// TRANSACTIONAL ON FAILURE (T24): the previous host view is captured before the candidate is
+    /// assigned, and a failed write puts ALL THREE members back BEFORE the guard is released. The
+    /// old shape left the candidate assigned on error, so a concurrent session commit that took the
+    /// guard next could persist a host value whose own route had already returned a 500. Restoring
+    /// under the same guard - the same guard `Store::save` writes under - is what makes that window
+    /// impossible: no reader or committer can observe the failed value between the write attempt and
+    /// the rollback. A route-level rollback (the registry/agents/config `restore_*` calls) remains
+    /// idempotent with this state: it re-assigns the same previous values it handed to `set_host_view`
+    /// before the write.
+    ///
+    /// # Errors
+    ///
+    /// The persistence writer's refusal, after the previous host view is back in place. The document
+    /// on disk is the last successfully written one, which is the same host view memory now holds.
+    pub fn commit_host_view(
+        &self,
+        registry: Arc<HarnessRegistry>,
+        agents: Arc<AgentCatalogue>,
+        config: ServerConfig,
+    ) -> StoreResult<()> {
+        let mut inner = self.lock();
+
+        // The complete previous view, kept only for the error arm; `Arc`/`ServerConfig` clones are
+        // cheap, and this is the ONE place a failed host publication is undone.
+        let previous_registry = Arc::clone(&inner.host_registry);
+        let previous_agents = Arc::clone(&inner.host_agents);
+        let previous_config = inner.host_config.clone();
+
+        inner.host_registry = registry;
+        inner.host_agents = agents;
+        inner.host_config = config;
+
+        match self.save(&inner) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                inner.host_registry = previous_registry;
+                inner.host_agents = previous_agents;
+                inner.host_config = previous_config;
+
+                Err(error)
+            }
+        }
+    }
+
+    /// F12: prune a restored session's two discovery lists against the LIVE registry, then trim the
+    /// capped set. Underload's restore keeps a withheld name only when `available.has(name)`
+    /// (`harness.ts:18506-18516`): a name no longer shipped, or a conditional row whose provider is
+    /// no longer configured, is dropped so it cannot withhold a future registration by accident.
+    /// Created revisions are live by definition when they restore, so they are kept even though the
+    /// static runtime does not know their names.
+    fn prune_restored_tool_state(&self, state: &mut SessionState) {
+        let created_names: HashSet<String> = state.created_tools.keys().cloned().collect();
+        let created_searchable: HashSet<String> = state
+            .created_tools
+            .values()
+            .filter(|tool| tool.visibility == crate::contract::ToolVisibility::Searchable)
+            .map(|tool| tool.name.clone())
+            .collect();
+        let live_searchable: HashSet<String> = self
+            .runtime
+            .catalogue_summaries()
+            .into_iter()
+            .filter(|summary| {
+                summary.visibility == crate::contract::ToolVisibility::Searchable
+                    && self.runtime.is_registered(&summary.name)
+            })
+            .map(|summary| summary.name)
+            .collect();
+
+        // Withheld membership: a switch survives every definition revision, but it cannot survive a
+        // name that no longer exists at all. `runtime.is_registered` answers TRUE for a name with no
+        // catalogue row (it accepts every created revision), so the catalogue lookup is required
+        // too: an unknown name would otherwise keep its stale switch forever (T18-F8).
+        state.disabled_tools.retain(|name| {
+            created_names.contains(name)
+                || (crate::tools::catalogue::find(name).is_some()
+                    && self.runtime.is_registered(name))
+        });
+
+        // Capped membership: only a live searchable registration may hold a slot. The withheld name
+        // is dropped by `prune_discovered_with` itself, so the "switch wins" rule stays in one place.
+        state.prune_discovered_with(|name| {
+            created_searchable.contains(name) || live_searchable.contains(name)
+        });
+        state.sync_created_enabled();
     }
 
     /// Loads the document and restores every session it holds (`sessions.ts:1196-1231`).
@@ -1916,20 +2072,108 @@ impl SessionState {
             .collect()
     }
 
-    /// Where one toolbox row comes from (`api-reads.ts:816-827 sessionToolRowsOf`).
+    /// Where one toolbox row comes from (`api-reads.ts:1277-1341` `sessionToolRowsOf`):
+    /// `created` when this session installed a revision, `discovered` when the capped set holds a
+    /// name the frozen definition does not declare, and `catalogue` otherwise.
+    ///
+    /// KEYED ON THE CAPPED SET, never on the row's call-axis `enabled` figure: a core declaration has
+    /// no slot to hold, so `enabled: true` on `write` must not relabel it `discovered`.
     #[must_use]
     pub fn tool_origin_of(&self, name: &str) -> SessionToolOrigin {
         if self.created_tools.contains_key(name) {
             SessionToolOrigin::Created
-        } else if self
-            .agent_tools
-            .values()
-            .any(|names| names.iter().any(|tool| tool == name))
-            && !self.disabled_tools.contains(name)
-        {
+        } else if self.discovered_tools.iter().any(|tool| tool == name) {
             SessionToolOrigin::Discovered
         } else {
             SessionToolOrigin::Catalogue
+        }
+    }
+
+    /// Whether the user of this conversation switched one name off (`harness.ts` `isToolWithheld`).
+    #[must_use]
+    pub fn is_withheld(&self, name: &str) -> bool {
+        self.disabled_tools.contains(name)
+    }
+
+    /// The capped set filtered to names that still resolve and may hold a slot, in order, trimmed to
+    /// the bound (`harness.ts:2776-2785` `activeSearchableNames`/`currentEnabledNames`).
+    #[must_use]
+    pub fn active_searchable_names(&self, occupies: impl Fn(&str) -> bool) -> Vec<String> {
+        self.discovered_tools
+            .iter()
+            .filter(|name| occupies(name))
+            .take(crate::tools::discovery::MAX_ENABLED_TOOLS)
+            .cloned()
+            .collect()
+    }
+
+    /// Whether one name resolves to a live, NON-core definition that may hold a searchable slot
+    /// (`harness.ts:2767-2774` `occupiesSearchableSlot`).
+    ///
+    /// This is the single predicate enablement, declarations, the launch gate and snapshot restore
+    /// share, so those views can never disagree about which names compete for the cap. A catalogued
+    /// row this build cannot execute is NOT a live definition (`MISSING_CAPABILITY`), and a created
+    /// tool uses the visibility it was registered with.
+    #[must_use]
+    pub fn occupies_searchable_slot(&self, name: &str) -> bool {
+        if let Some(tool) = self.created_tools.get(name) {
+            return tool.visibility == crate::contract::ToolVisibility::Searchable;
+        }
+
+        crate::tools::missing_capability(name).is_none()
+            && crate::tools::catalogue::find(name).is_some_and(|entry| {
+                entry.visibility == crate::contract::ToolVisibility::Searchable
+            })
+    }
+
+    /// Whether one name is registered AT ALL in this session's live registry (any visibility), which
+    /// is the reference's `tools[name] !== undefined` (`harness.ts:2941-2946`).
+    #[must_use]
+    pub fn is_registered_name(&self, name: &str) -> bool {
+        self.created_tools.contains_key(name)
+            || (crate::tools::missing_capability(name).is_none()
+                && crate::tools::catalogue::find(name).is_some())
+    }
+
+    /// Trims a restored capped set to what THIS process can still enable (`harness.ts:18574-18587`):
+    /// a vanished registration, a removed created tool, a core/pending-only name and a withheld name
+    /// all lose their slot, and the CURRENT bound keeps the leading (newest) entries.
+    ///
+    /// `occupies` is the caller's LIVE-REGISTRATION predicate. T17's `ToolRegistration` is the
+    /// authority: a conditional row whose provider is not configured is not registered, so a stale
+    /// snapshot slot for it must not survive (F12).
+    pub fn prune_discovered_with(&mut self, occupies: impl Fn(&str) -> bool) {
+        let mut kept: Vec<String> = Vec::new();
+
+        for name in std::mem::take(&mut self.discovered_tools) {
+            if kept.len() >= crate::tools::discovery::MAX_ENABLED_TOOLS {
+                break;
+            }
+
+            if self.disabled_tools.contains(&name) || !occupies(&name) || kept.contains(&name) {
+                continue;
+            }
+
+            kept.push(name);
+        }
+
+        self.discovered_tools = kept;
+    }
+
+    /// Re-derives every created tool's persisted `enabled` mirror from the ONE switch state.
+    ///
+    /// `CreatedTool::enabled` used to be a second source of truth. It now records the same fact the
+    /// rows report - "may an agent here call it right now" - and is rewritten after every switch and
+    /// discovery pass so a document written by an old reader cannot disagree with the live state.
+    /// A created CORE tool is slotless: only the switch can turn it off.
+    pub fn sync_created_enabled(&mut self) {
+        let withheld: HashSet<String> = self.disabled_tools.clone();
+        let discovered: Vec<String> = self.discovered_tools.clone();
+
+        for tool in self.created_tools.values_mut() {
+            let slotless = tool.visibility == crate::contract::ToolVisibility::Core;
+            tool.enabled = !withheld.contains(&tool.name)
+                && (slotless || discovered.iter().any(|name| name == &tool.name));
         }
     }
 
@@ -2018,15 +2262,24 @@ impl SessionState {
         disabled.sort();
         core.insert(
             "disabledTools".into(),
-            Value::Array(disabled.into_iter().map(Value::String).collect()),
+            Value::Array(disabled.iter().cloned().map(Value::String).collect()),
         );
         core.insert(
             "agentTools".into(),
             serde_json::to_value(&self.agent_tools).unwrap_or(Value::Null),
         );
-        let mut discovery = Map::new();
-        discovery.insert("enabled".into(), Value::Bool(self.discovery_enabled));
-        core.insert("discovery".into(), Value::Object(discovery));
+        // THE DISCOVERY SNAPSHOT (`harness.ts:18329-18356`). `enabled` is the capped set in
+        // newest-first order (the ONE allocation state), and `withheld` is the conversation switch,
+        // sorted. Both are additive to the v1 envelope: an old document's boolean `enabled` restores
+        // as "no discovery recorded", and `withheld` is the same set `disabledTools` carries, stated
+        // in the shape the reference's snapshot uses.
+        core.insert(
+            "discovery".into(),
+            json!({
+                "enabled": self.discovered_tools,
+                "withheld": disabled,
+            }),
+        );
         core.insert(
             "taskRows".into(),
             serde_json::to_value(&self.tasks).unwrap_or(Value::Null),
@@ -2908,13 +3161,56 @@ pub fn restore_agent_tools(core: &Value) -> BTreeMap<String, Vec<String>> {
     core_of(core, "agentTools", BTreeMap::new())
 }
 
-/// `core.discovery.enabled` — absent means enabled, which is `core/discovery.ts`'s default.
+/// `core.discovery.enabled` — the capped searchable set, newest-first (`harness.ts:18331`).
+///
+/// TOLERANT BY DESIGN: a v1 document written before this field was an ARRAY stored the boolean flag
+/// this port used to carry (and every document older still omits the member). Neither ever named an
+/// enabled tool, so both restore as "no discovery recorded"; a create then SEEDS and a restore leaves
+/// the set empty until the conversation discovers something, which is the reference's own rule for a
+/// pre-feature snapshot. A non-string member is dropped rather than failing the session.
 #[must_use]
-pub fn restore_discovery_enabled(core: &Value) -> bool {
-    core.get("discovery")
+pub fn restore_discovered_tools(core: &Value) -> Vec<String> {
+    let Some(entries) = core
+        .get("discovery")
         .and_then(|discovery| discovery.get("enabled"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut names: Vec<String> = Vec::new();
+
+    for name in entries.iter().filter_map(Value::as_str) {
+        if name.is_empty() || names.iter().any(|seen| seen == name) {
+            continue;
+        }
+
+        names.push(name.to_owned());
+    }
+
+    names
+}
+
+/// `core.discovery.withheld` — the conversation switch, with `core.disabledTools` as the older
+/// spelling. Both are read and unioned because a document this build wrote carries both, while a
+/// hand-edited one may carry either; absence means "nothing is switched off".
+#[must_use]
+pub fn restore_withheld_tools(core: &Value) -> HashSet<String> {
+    let mut withheld = restore_disabled_tools(core);
+
+    if let Some(entries) = core
+        .get("discovery")
+        .and_then(|discovery| discovery.get("withheld"))
+        .and_then(Value::as_array)
+    {
+        for name in entries.iter().filter_map(Value::as_str) {
+            if !name.is_empty() {
+                withheld.insert(name.to_owned());
+            }
+        }
+    }
+
+    withheld
 }
 
 /// `core.taskRows` — the task board this session mirrors.
@@ -3177,9 +3473,9 @@ impl Store {
             answered_actions: 0,
             created_tools: restore_created_tools(&core),
             created_tool_count: restore_created_tool_count(&core),
-            disabled_tools: restore_disabled_tools(&core),
+            disabled_tools: restore_withheld_tools(&core),
+            discovered_tools: restore_discovered_tools(&core),
             agent_tools: restore_agent_tools(&core),
-            discovery_enabled: restore_discovery_enabled(&core),
             session_agents,
             agent_instructions,
             tasks: restore_task_rows(&core),
@@ -3196,6 +3492,16 @@ impl Store {
             disposed: false,
             checkpoint_at: crate::events::now_millis(),
         };
+
+        // THE RESTORE PRUNE (`harness.ts:18574-18587`): the persisted capped set is a snapshot, and a
+        // name that no longer resolves, a created tool that was removed, a core row a hand-edited file
+        // put in the list, a withheld name, and an unknown name an old/merged document recorded all
+        // lose their slot here. The leading entries survive first, so a legacy/edited document is
+        // trimmed to the CURRENT bound rather than refused. `prune_restored_tool_state` is the LIVE
+        // registry reading (T17's `ToolRegistration`): the old static-table prune could not tell a
+        // missing-capability row or a now-unconfigured provider from a live one (T18-F8), and it is
+        // also the ONE place `sync_created_enabled` re-derives the persisted mirrors.
+        self.prune_restored_tool_state(&mut state);
 
         // A session restored while its record still says `running` has no run: the repair above turned the
         // turn into an error row, and the session mirrors its turns (`sessions.ts:3016`).

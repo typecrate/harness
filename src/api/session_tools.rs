@@ -629,33 +629,17 @@ fn set_session_tool_enabled(
     enabled: bool,
     publish: bool,
 ) -> ApiResult {
-    let row =
-        tool_row(ctx, session_id, name).ok_or_else(|| missing_in("tool", name, session_id))?;
+    tool_row(ctx, session_id, name).ok_or_else(|| missing_in("tool", name, session_id))?;
 
-    // A `protected` entry is the control plane the session runs on: the switch is not a user-level
-    // edit, and the runtime would refuse it anyway (`api.ts:2936-2944`).
-    if row.r#protected {
-        return Err(ApiError::forbidden(format!(
-            "Tool \"{name}\" is harness-owned in session \"{session_id}\"; a protected entry cannot be enabled or disabled."
-        )));
-    }
-
-    assert_idle_for_tool_mutation(
-        ctx,
-        session_id,
-        &format!(
-            "PATCH {root}/sessions/{session_id}/tools/{name}",
-            root = contract::HARNESS_API_ROOT
-        ),
-    )?;
-
-    let request = contract::UpdateSessionToolRequest {
-        enabled: Some(enabled),
-        ..contract::UpdateSessionToolRequest::default()
-    };
-
+    // T6: there is NO 403 here and NO idle gate. The route's whole subject is the conversation's own
+    // switch, and the kernel accepts EVERY registered name (`harness.ts::applyToolSwitch`): a
+    // `visibility: "core"` declaration moves through the withheld set instead of a cap slot, so
+    // switching `write` off is a reversible, per-conversation act. The row's `protected` figure is
+    // the UNREGISTER axis and belongs to DELETE alone; consulting it here made a core row look
+    // unclickable. A name that stopped being registered between the row read and this write is the
+    // store's 404, which is the one remaining refusal this route can produce.
     let registration = mutate_tool(ctx, session_id, move |state, host| {
-        Store::update_session_tool(state, host, name, &request)
+        Store::set_session_tool_enabled(state, host, name, enabled)
             .map(|registration| serde_json::to_value(registration).unwrap_or(Value::Null))
     })?;
 

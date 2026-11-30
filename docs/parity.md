@@ -40,6 +40,225 @@ plainly that it is a **Rust-side extension** with no TS counterpart.
 | Registry publishes | `src/store/agents.rs`, `src/api/session_tools.rs` | `api.ts:4143-4146,4280,4323-4326,4365` (`agent.registry_updated`), `api.ts:4686,4841,5085` (`tool.registry_updated`) | a roster write publishes `agent.registry_updated` with `{agent_id, fields}` (`action: removed` on a DELETE, no `fields`); a tool verb publishes `tool.registry_updated` with `{name, created}` (registration), `{name, enabled}` (the enable-only PATCH) or `{name, removed: true}` (unregister). A PATCH that changes the declaration **and** the switch publishes **one** frame, because the reference's enable half is folded into the registration path (`api.ts:4955-4970`) |
 | Thread-cap status | `src/store/threads.rs` (`thread_cap_roster_error`, `thread_cap_submit_error`), `src/store/turns.rs` (`open_host_thread`) | `engine/harness.ts:8052-8056` (the sentence), `server/api.ts:5277-5281` + `server/handler.ts:319-320` (the unwrapped 500), `server/sessions.ts:10318-10338` (the 429 mapping) | ONE runtime sentence, TWO codes, because only one route classifies it. An **unfocused** submit answers **429** with `Could not open a new thread: This session already has <n> independent threads; delete a terminal one before creating another (maximum 256).` (`sessions.ts` wraps it by regex). `POST {root}/sessions/{id}/threads` wraps nothing, so the throw reaches the listener's uncaught handler and answers **500** with the same sentence UNWRAPPED, as `{error:{message}}` — the swagger's create-route arms are 201/400/404/413/500, with no 409. A 409 on the create route was the crate's own classification and is gone. |
 
+## Closed: bounded registry inspection (T13, 2026-12-01)
+
+`toolList` and `toolManage`'s four READ operations execute here, ported from
+`packages/underload/harness/src/engine/tools/runtime/{toolList,toolManage}.tool.ts` and
+`engine/core/tool-inspect.ts` (the 2026-12-01 tree). The five management rows' descriptions and
+schemas were re-synced against the TypeScript metadata literals in the same pass.
+
+| Operation | State | Wire |
+| --- | --- | --- |
+| `toolList` (`offset`, `limit` 1-100 default 10, `fields`) | executed | `{tools, page}`; `page` = `{offset, limit, hasMore, nextOffset?, budgetTruncated?}`; 24 KiB producer budget, 32,768-byte delivery |
+| `toolManage list` (`limit` 1-100 default 5) | executed | same envelope over details rows; a `list` row equals `details` key for key |
+| `toolManage details` | executed | `name, description, tags, visibility, enabled, hasSource, parameters?, sourcePath?, revision?, format?, checks?`; an UNCONFIGURED catalogue row adds `availability` (`state: "unconfigured"`, `environment`, `hint`) and reports `enabled: false` |
+| `toolManage source` | executed for a session-created revision | `name, sourcePath?, moduleText?, source?, dependencies, format, revision, checks` |
+| `toolManage path` | executed, read-only | `{folders: []}` plus `name` / `sourcePath` for a known created tool; `createPath` never (no configured folders) |
+| `toolManage create` / `update` / `reload` | REFUSED, no mutation | capability sentence naming the missing runtime compiler |
+| `details` / `source` field window (`field`, `startByte`, `maxBytes` 1-65,536 default 16,384) | executed | `{name, field, form, offset, offsetAligned?, bytes, totalBytes, hasMore, nextOffset?, text}` |
+| an oversized `details` / `source` / list row | executed | largest field ABSENT and named in `fieldsWithheld.<field>` = `{bytes, form, fetch: {tool: "toolManage", arguments: {operation, name, field}}}`, with `budgetTruncated: true` |
+
+The shared bound lives in `src/tools/inspect.rs` (`inspect::{payload_bytes, withhold_fields, window,
+page_cursor}`): the page budget is measured in the escaped `modelPayloadBytes` currency; rows are
+dropped whole, never cut; the lone remaining oversized row is compacted (name kept, cursor advances
+past it, omitted bytes reachable through the marker); a field window is a UTF-8 byte slice with
+forward alignment at a mid-codepoint offset, a one-code-point floor, a terminal empty window exactly
+at EOF and a refusal past it.
+
+**Wire-contract differences, all stated rather than hidden:**
+
+* **No `form: "json"` arm for ill-formed strings.** The reference serves an ill-formed UTF-16 string
+  as its `JSON.stringify` text so a lone surrogate (`\udXXX`) survives UTF-8. A Rust `String` is
+  valid UTF-8 by construction, and `serde_json` REJECTS an unpaired surrogate in a JSON document at
+  parse time (it does not decode it to U+FFFD), so such a document never reaches a tool body; strings
+  are `form: "text"`, everything else `form: "json"`. The marker/window shapes are otherwise
+  identical.
+* **JSON object KEY ORDER** is this crate's row-construction order (`serde_json` runs with
+  `preserve_order`), which is the reference's order for every shape above; key order is semantically
+  irrelevant to both parsers, so it is not claimed byte for byte.
+* **An unknown `toolManage source` name** answers the toolbox's "not registered" sentence rather than
+  the reference's generic "no editable source revision" one. The crate knows the difference between a
+  REGISTERED-but-uncaptured row and an unknown name, and the more precise sentence is the honest one;
+  a registered catalogue row keeps the reference's prepared-definition sentence verbatim, while a
+  catalogue row this build never registers (`MISSING_CAPABILITY`) answers "not registered" too.
+* **`toolRequest`'s scoped-run paragraph is implemented (T14, below).** T13 re-synced the row's
+  prose but left the body unchanged; T14 made the body execute the discovery contract, including
+  `forbidden` and the conversation's withheld set. The T13 table above remains the record of the
+  inspection surface only.
+
+**Unavailable, with the exact reason:** baseline `source` (a catalogue row was registered from a
+prepared definition; no module text was ever captured here), `path` resolution of a caller-supplied
+path (needs the Node source compiler), and every `create`/`update`/`reload` mutation (same compiler).
+No dynamic declaration is claimed callable, and no marker is ever emitted for content the crate
+cannot serve.
+
+## Closed: executable tool discovery and the capped toolbox (T14, 2026-12-01)
+
+`toolRequest` now executes the reference's discovery contract instead of advertising it, ported from
+`packages/underload/harness/src/engine/core/discovery.ts` (`selectTools`, `rankDeclared`,
+`vocabulary`) and `engine/harness.ts` (`requestToolsFor`, `enableTools`, `setActiveTools`,
+`applyToolSwitch`, `declaredForDiscovery`, `launchToolCall`). ONE state serves every view: the
+per-session capped vector `SessionState::discovered_tools` (newest-selection first) plus the
+conversation switch `SessionState::disabled_tools`. Declarations, the launch gate, the toolbox rows
+and the persisted document all read that state, so they cannot disagree.
+
+### The `toolRequest` call
+
+| Contract | State | Wire |
+| --- | --- | --- |
+| `names` / `tags` / `regex` | executed | exact names are case-sensitive and keep caller order; tags are trimmed, lower-cased and de-duplicated; `/source/flags` regex compiles with `i`/`m`/`s` (and the JS-only `g`/`y`/`u`/`d`/`v` flags accepted and ignored); an empty or invalid regex is a FAILED CALL, never an empty success |
+| ranking | executed | each row ranks by its STRONGEST criterion: exact name (caller order) > regex name > tag score; within tags exact 4 > prefix 3 > contains/reverse-contains 2, breadth only breaks a tie; a 3+-character fuzzy name/description rung scores 1 |
+| `limit` | executed | finite numbers are floored and clamped at 0; it narrows THIS answer and slot admission only and can never raise the 32-name bound |
+| base answer | executed | `{enabled, tools, matched, omitted}`; `tools` rows are `{name, description, tags}`; `matched` is the WHOLE union; `omitted` = matched minus returned minus `forbidden` searchable matches (cut by `limit`/the cap, not by denial) |
+| `unmatchedTags` / `unmatchedNames` / `availableTags` | executed | absence-conditional. `unmatchedTags` also probes the declared core view; `unmatchedNames` names exact matches that selected nothing; `availableTags` is the sorted searchable vocabulary and appears only when nothing matched |
+| `alreadyAvailable` | executed | the declared core view matching the query, minus denied names; never selected, never enabled, spends no cap slot |
+| `forbidden` | executed | denied searchable matches plus denied core matches, each `{name, reason, allowed: []}` with the operator sentence and its discovery loop-breaker. Denial is partitioned BEFORE `limit`; the name is never written into the capped set |
+| `evicted` | executed | the previous slots displaced by this call, absence-conditional; retained prior entries fill leftover capacity and are never repeated in `enabled` |
+| `remaining` / `truncated` / `note` | not emitted | the reference emits none of the first two here; `note` only exists for rank-projected core names this build does not have (see deltas) |
+
+### The capped state, the seed, and the switch
+
+* **Cap and order.** At most `MAX_ENABLED_TOOLS = 32` searchable names, newest selection first.
+  Every `toolRequest` round (and every enable switch) runs the same kernel: deduplicate matches, take
+  the leading 32 as the new set, fill leftover capacity from retained previous entries in old order,
+  report the remainder as `omitted` and previous entries that lost their slot as `evicted`. A repeat
+  query is idempotent.
+* **What may hold a slot.** Only a live, executable searchable registration: a catalogue row not in
+  `MISSING_CAPABILITY`, or a created tool whose registered visibility is `searchable`. Core rows are
+  declared on every request and never occupy a slot.
+* **Server posture.** A new session runs the reference's `enableAllTools: true` seed
+  (`seedSwitchableTools`): every executable searchable row in registration order (catalogue order,
+  then created order), minus the deployment deny list and the conversation's switch, capped at 32.
+  A reset forgets the conversation switch and re-runs that seed. A restore does NOT seed: it restores
+  the persisted set, then prunes what no longer resolves.
+* **The conversation switch.** The session PATCH `{enabled}` is accepted for EVERY registered name,
+  core included, with no `protected` refusal and no idle gate. For a searchable name it moves the slot and
+  the withheld set together; for a core/slotless name it moves only the withheld set. Repeating a
+  decision is accepted and is a real (idempotent) write. A withheld name leaves the declarations, the
+  capped set and discovery's searchable pool; a model call answers the conversation sentence
+  `Tool "X" is switched off for this conversation by its user. Calling toolRequest will not find it
+  and asking again will not change this answer.` The operator/manual door still runs it.
+* **Protection is the UNREGISTER axis, not the switch.** `protected` is the live registration's
+  `visibility: "core"` (catalogue or created), not "declared", not "enabled", and not a static union.
+  DELETE refuses a protected name with 403; a name with no session-local registration (a plain
+  inherited catalogue row) with 400; a discovered membership or created revision succeeds with
+  `{deleted: true, tool_id, session_id, removed_created, restored_inherited: false}`.
+* **Row matrix.** `declared` is the core view minus the conversation switch; `enabled` is the call
+  axis (core + the capped set) minus the switch; `origin` is `created` if this session installed a
+  revision, else `discovered` if the capped set holds the name, else `catalogue`; `protected` is the
+  live registration's core visibility. `scope` is `session_required` for the two control-plane names
+  (`toolRequest`, `tasks`) and `session_only` for every other row, including protected `toolCancel`
+  and core `read`.
+
+### The launch gate and the deployment switch
+
+A MODEL call resolves the name, then refuses in the reference's order: deployment deny
+`Tool "X" is disabled on this server by the operator.`, conversation switch (sentence above), then
+the capped set (`Tool "X" is registered but not enabled yet. Call toolRequest with tags like "a", "b",
+"c" to enable it.`). The required-property check runs AFTER those gates, so a guessed withheld name
+reads the gate rather than a schema complaint. A MANUAL/REST call bypasses all three exactly as the
+reference's `harness.executeTool`, nested `context.callTool` and REST execution doors do; the
+deployment switch is not a security boundary, it is a model-reach switch.
+
+The deployment switch (`src/tools/settings.rs`) is one live per-root table seeded from the document's
+`toolSettings` member and read by declarations, the launch gate, the seed and discovery. `PATCH
+{root}/tools/{id}` accepts every LISTED catalogue name (the listed core rows included), one boolean
+field, no idle gate; it applies live, writes the durable member (an empty deny list removes the
+member), and answers the settings counter, which bumps on every accepted switch including an
+idempotent one. A session's own
+row keeps its membership when the deployment denies a name; only the model's reach changes, and
+re-enabling revives it with no rebuild.
+
+### Persistence
+
+`core.discovery` is additive to the v1 envelope and has two members:
+
+* `enabled` — the capped set as an ordered array, newest first; and
+* `withheld` — the conversation switch, sorted.
+
+`core.disabledTools` remains the older spelling of the same switch and is still written (sorted), so a
+v1 reader that predates discovery round-trips the decisions it recorded. Restore READS BOTH and
+unions them. A missing `discovery` member, or the boolean `enabled` an earlier build persisted,
+restores as "no discovery recorded" (empty set); a create then seeds, while a restored session stays
+empty until it discovers. Restore drops duplicate, core, vanished, removed-created and withheld
+entries and trims to 32, preserving the leading (newest) entries. `core.agentTools` stays persisted
+but is no longer read by the discovery state: the reference's discovery state is session-wide.
+
+### Deliberate deltas
+
+* **No per-session registry overlay, so a discovered catalogue DELETE does not remove the row.**
+  The reference unregisters the name from the session's registry. This build only drops the session's
+  membership: the static catalogue row survives as `origin: catalogue, enabled: false`, and a repeat
+  DELETE is the inherited-name refusal. The receipt still states `restored_inherited: false`.
+* **Created tools are declarations, never compiled bodies.** Discovery can select, declare and
+  enable a created tool; a call that passes the launch gate answers
+  `This tool has no Rust implementation in this build.` The reference executes the installed module.
+  A content PATCH on a catalogue row is likewise the capability refusal (403), because replacing a
+  compiled tool needs the runtime compiler this build does not embed.
+* **One fixed bound, no `maxEnabledTools` knob.** The reference can configure the cap; this crate
+  exposes no configuration surface for it, so the library default 32 is the server's only value.
+* **No `note` field.** The reference emits `note` only for rank-projected core names that are
+  registered but undeclared for the caller's rank, and this build has no rank projection at all. A
+  withheld or unknown core name already has its own honest absence (`forbidden`/`unmatchedNames`),
+  so the condition can never arise and the field is never emitted.
+* **`forbidden.allowed` is always `[]`.** That array describes the delegation run's allowed target
+  scope; the delegation runtime is unported, so no run scope exists. The field is still emitted, as
+  the reference emits it, because it is part of the wire shape rather than a claim about this build.
+* **No `remaining`/`truncated` on `toolRequest`.** Those are the T13 inspection PAGE fields, not
+  discovery fields; `omitted` and `evicted` are the discovery arithmetic and remain the only loss
+  fields.
+
+## Corrected: live reads, per-request declarations and strict management schemas (T17, 2026-12-01)
+
+T15/T16 found the T13 inspection surface answering from a TURN-START snapshot, the provider loop
+re-sending one declaration vector forever, and two management surfaces promising more than this build
+registers. The corrections, all pinned by tests:
+
+* **Live per-call registry state.** `ports::ToolLedger` is no longer a snapshot-only seam. The store
+  implements it as `store::tools::LiveToolLedger`, which reads the named session under the store lock
+  on every call (`created_tools`, `policy`, `snapshot`, `declarations`). `TurnInput::tool_ledger` is
+  that live handle; `TurnInput::tools` is only the fallback for a bare executor test. Each turn call
+  resolves ONE `ToolSessionSnapshot` for the entries that read the registry (`toolList`,
+  `toolManage`, a created revision), so the policy used by the launch gate and the rows the call
+  reports cannot straddle a switch, a create, or a `toolRequest` executed earlier in the same turn.
+  `ToolExecCtx::ledger` remains a one-call snapshot (`SnapshotToolLedger`), which is what `toolList` /
+  `toolManage` read. `Store::tool_ctx` (the REST/manual door) already built policy and ledger from the
+  state under its caller's guard; it keeps that one-call posture.
+* **Declarations per provider attempt.** `src/turn.rs::request_with_retries` calls
+  `ToolLedger::declarations()` immediately before EVERY attempt (retries included). A schema-bearing
+  searchable tool enabled by a same-turn `toolRequest` appears in the very next request of that turn;
+  the set is current, never cumulative. `tests/turn.rs` scripts a provider and a live ledger for both
+  the same-turn case and the retry case.
+* **The live inventory.** `toolList` and `toolManage list/details/source` now read the rows this
+  deployment REGISTERS (`tools::registration_of`): a `MISSING_CAPABILITY` name is absent and answers
+  the toolbox's "not registered" sentence; `delegate`, the thread controls and `toolCancel` are no
+  longer listed with a false `enabled: true`. `search` without a credential and `fetch` when the
+  deployment switched it off are kept as DELIBERATE unconfigured rows: their details row carries the
+  explicit `availability` block and `enabled: false`. The catalogue's five management declarations are
+  unchanged, and `tests/tools.rs` pins an executable control (`read`) as still enabled.
+* **Strict management schemas.** `tools/validate.rs` enforces the keywords `toolList`/`toolManage`
+  actually declare: top-level object, `required`, `properties`, `additionalProperties: false`,
+  `type` (an `integer` is a finite zero-fraction JSON number, so `2.0`/`1e2` count and `2.5` does
+  not, exactly as `Number.isInteger`; integer ranges compare through i128 so no lossy cast can move a
+  `u64::MAX`/`i64::MIN` into range), `enum`, `minimum`/`maximum`, `minLength`/`maxLength`,
+  `minItems`/`maxItems`, and nested `items` object rules (the `dependencies: [{path, text}]` member).
+  T21-A1 strips the reference's reserved `async` switch BEFORE this gate (a non-boolean is the
+  readable type refusal; a tool-declared `async` property is the tool's own). A supplied invalid
+  value is a `ToolFailure::Rejected` and reports no duration; defaults remain reachable only for
+  OMITTED fields. Every OTHER entry keeps the `required`-only rule, so this stays a NARROW management
+  gate, not a crate-wide JSON-Schema implementation. Tests drive the REAL dispatch through
+  `tests/tools.rs` plus `src/tools/validate.rs` unit tests.
+* **The toolManage caveat is model-visible.** `ToolRuntime::declarations` and the `toolRequest` rows
+  append `tools::host_caveat` text to `toolManage`'s model-facing description: only
+  `list`/`details`/`source`/`path` and their windows execute; `create`/`update`/`reload` and `path`
+  resolution need the unavailable compiler. `Entry::description` and the `toolManage details` row stay
+  the exact TypeScript mirror.
+* **Small required fixes.** `inspect::window` uses saturating arithmetic, so a direct `usize::MAX`
+  width neither panics nor defeats the delivery budget; `withhold_fields` treats `null` as a
+  four-byte candidate (only `undefined` is filtered in TS, and JSON has none); the lone-surrogate
+  notes now state that `serde_json` REJECTS an unpaired surrogate at parse time instead of claiming a
+  U+FFFD substitution.
+
 ## Deliberate deltas
 
 Each of these is a place where the crate states something the reference states differently. They are
@@ -113,9 +332,10 @@ outside this wave.
 | --- | --- |
 | **Storage root** | THE FORK RUNS THE OTHER WAY from what an earlier draft of this row said: the **reference** writes the v2 shard tree (`server/persistence.ts:15-33` — `harness/index.json`, one `sessions/<id>/session.json`, one `threads/<tid>.json` per transcript, and `events.jsonl` beside them), and it is that reference which deliberately does NOT read, migrate or rewrite a v1 `state.json` (`persistence.ts:31-33`). The **crate** is the v1 side: it checkpoints one `harness/state.json` document (`src/persistence.rs:70-77` — `HARNESS_DATABASE_VERSION = 1`, `HARNESS_DATABASE_FILE = "state.json"`). Neither reads the other's layout, so "same data dir" is not yet a cross-implementation claim; the open work is the crate's shard migration, including the `rollback` journal record kind and the document's byte key order. |
 | **Lane / `worker` execution** | The reference runs conversations in worker lanes (`server/workers/**`). The crate accepts a lane-bearing submit and refuses `worker` execution rather than pretending to run it; the refusal wording names the crate's own limit. |
-| **`delegate` / nested-run execution** | Same shape: the fan-out is refused honestly. The words "validated and accepted" were loose for tool ARGUMENTS and are now scoped: what the crate actually validates on that route is the NAME (`unknown_tool_message` for an unregistered name, `src/tools/mod.rs:502`) and the documented `required` properties (`missing_required`, `:516` + `:644-659`) — and a `delegate` call is refused BEFORE the argument check runs, because a missing capability is not something a model fixes by re-sending better arguments (`:510-512`). What is NOT validated is everything else in the schema: no `type`, `enum`, `additionalProperties` or unknown-key rule runs against tool arguments anywhere (`:638-643`), so a `delegate` body with any extra key still reaches the refusal with the capability sentence. That is the same tolerance the executable rows already have, and it is why the reference's reserved `async` argument is accepted here (next row). Route BODIES are the separate matter covered under "Body refusals that still quote the serialiser" — the manual-execution routes do refuse `async` as a sibling of `parameters` (`Unknown field "async". Allowed fields: parameters.`, `src/api/mod.rs:1205-1216` with the field sets at `src/api/tools.rs:363` and `src/api/session_tools.rs:416`) while accepting it inside `parameters`. |
-| **The catalogue rows describe the REFERENCE, not this runtime** | `src/tools/catalogue.rs` is a byte-for-byte copy of the reference's generated manifest, and it is HAND-MIRRORED — the generator its header names is not a checked-in artifact, so each re-sync is a dated wave recorded in `knowledge.md`. Eight rows (`agentManage`, `agentResult`, `delegate`, `threadFork`, `toolCancel`, `threadSend`, `threadList`, `threadRead`) were re-copied off the 2026-11-27 tree on 2026-11-27 — `threadRead` by a parallel lane between the two passes, and `agentManage` and `threadSend` again later the same day when a correction wave moved their text once more (the `answerMessageIndex` sentence, +339 chars, and the 2-char separator in the `threadSend` stopped-row sentence) — so the advertised rows and schemas now carry the reference's current prose and its two newest arguments (`threadFork.allowFamilyWrites`, `agentResult.message`) — while a call to any of the eight still answers the `MISSING_CAPABILITY` sentence, because the branch, thread, delegation and result-ring runtimes named above are unported. Decoding the Rust rows back against the current TypeScript working copy measures SIXTEEN of the 31 manifest-backed rows matching on `description`, `parameters_json` and `tags` — `search`/`fetch` among them on those fields only, since their `sessionBound` flag follows the SERVER rather than the manifest — and FIFTEEN still lagging by text no wave touched (`toolRequest`, `toolList`, `toolManage`, `toolCreate`, `records`, `tasks`, `profiles`, `chapters`, `locations`, `read`, `write`, `edit`, `files`, `glob`, `grep`); `threadRead` is no longer first among them — it is in sync now. `threadDelete` plus the manifest's two newest names, `knowledge` and `sleep`, have no row here at all — absent by never having been ported, not withheld. Nothing in the mirror changes a count: 36 rows, 4 withheld, 15 capability refusals, 32 listed. |
-| **The reserved `async` argument: strip it, or advertise it** | OPEN, deliberately not touched by this pass. The reference now offers `async` on every tool declaration and reads it off each call, stripping the key before validation and `execute` (`src/engine/types/index.ts:100-123`); this crate neither strips it nor advertises it. Today `{"async":true}` is therefore accepted and silently ignored (no error text), which already matches what the model can observe on the wire, but the crate also keeps advertising the closed `parameters_json` verbatim (`src/transport.rs:639-648`) — the model is offered a schema that does not mention the key the reference tells it about. Two ways to close it, and the crate should pick ONE in a later pass rather than half-doing both: (a) strip the key in `dispatch` at `src/tools/mod.rs:524` before a body reads `ctx.arguments`, so a tool that spreads its arguments can never echo a key it never declared; or (b) inject `async` into the advertised declarations and honor it, which needs the background scheduler this crate does not have (`turn.rs:708` always settles `pending: []`). This pass chose neither on purpose: advertising a switch the crate cannot honor promises an effect it cannot deliver, and a strip changes tool output bytes for no observable gain. Test home when it is decided: `tests/tools.rs` beside the rejection pin at `tests/tools.rs:1934`. |
+| **`delegate` / nested-run execution** | Same shape: the fan-out is refused honestly. The words "validated and accepted" were loose for tool ARGUMENTS and are now scoped: what the crate actually validates on that route is the NAME (`unknown_tool_message` for an unregistered name, `src/tools/mod.rs`) and, on every executable row except the two management entries, only the documented `required` properties (`missing_required`). A `delegate` call is refused BEFORE the argument check runs, because a missing capability is not something a model fixes by re-sending better arguments. The two MANAGEMENT entries are the exception: T15-F4/T21-A1 made `toolList`/`toolManage` enforce their declared `type`/`enum`/`additionalProperties`/ranges through `src/tools/validate.rs` and strip the reserved `async` key before that gate (a declared `async` property is the tool's own). Every OTHER entry still tolerates extra keys, so a `delegate` body with any extra key reaches the capability sentence. This is a NARROW management gate, not a crate-wide JSON-Schema implementation. Route BODIES are the separate matter covered under "Body refusals that still quote the serialiser" — the manual-execution routes do refuse `async` as a sibling of `parameters` (`Unknown field "async". Allowed fields: parameters.`, `src/api/mod.rs:1205-1216` with the field sets at `src/api/tools.rs:363` and `src/api/session_tools.rs:416`) while accepting it inside `parameters`. |
+| **The catalogue rows describe the REFERENCE, not this runtime** | `src/tools/catalogue.rs` is a byte-for-byte copy of the reference's generated manifest, and it is HAND-MIRRORED — the generator its header names is not a checked-in artifact, so each re-sync is a dated wave recorded in `knowledge.md`. Eight rows (`agentManage`, `agentResult`, `delegate`, `threadFork`, `toolCancel`, `threadSend`, `threadList`, `threadRead`) were re-copied off the 2026-11-27 tree on 2026-11-27 — `threadRead` by a parallel lane between the two passes, and `agentManage` and `threadSend` again later the same day when a correction wave moved their text once more (the `answerMessageIndex` sentence, +339 chars, and the 2-char separator in the `threadSend` stopped-row sentence) — so the advertised rows and schemas now carry the reference's current prose and its two newest arguments (`threadFork.allowFamilyWrites`, `agentResult.message`) — while a call to any of the eight still answers the `MISSING_CAPABILITY` sentence, because the branch, thread, delegation and result-ring runtimes named above are unported. Decoding the Rust rows back against the TypeScript working copy AT THAT WAVE measured SIXTEEN of the 31 manifest-backed rows matching on `description`, `parameters_json` and `tags` — `search`/`fetch` among them on those fields only, since their `sessionBound` flag follows the SERVER rather than the manifest — and FIFTEEN still lagging by text no wave touched (`toolRequest`, `toolList`, `toolManage`, `toolCreate`, `records`, `tasks`, `profiles`, `chapters`, `locations`, `read`, `write`, `edit`, `files`, `glob`, `grep`); `threadRead` is no longer first among them — it is in sync now. `threadDelete` plus the manifest's two newest names, `knowledge` and `sleep`, have no row here at all — absent by never having been ported, not withheld. Nothing in that mirror changed a count: 36 rows, 4 withheld, 15 capability refusals, 32 listed. **T13 (below) then re-synced `toolRequest`, `toolList`, `toolManage` and `toolCreate` against the 2026-12-01 tree**, so the lagging set is now eleven rows and `MISSING_CAPABILITY` is fourteen; today's counts are 36 / 4 / **14** / 32. |
+| **The reserved `async` argument: accept it, do not advertise it** | **deviation, management-stripped** | `{"async":true}` launches the call in the background, `false` runs it sync, absence takes the tool's default - and the key is offered on EVERY tool declaration (`src/engine/types/index.ts:100-123`) | `async: true` has no effect here: every call runs inline and awaited, `tool_result` always carries `pending: []`, and there is no turn-mode concept. The key is ALSO never advertised (`parameters_json` stays verbatim), because a switch this build cannot honour would promise an effect it cannot deliver. What T21-A1 fixed is the WIRE acceptance: the two management entries strip the reserved key before `additionalProperties:false` validation (and reject a non-boolean with the reference's type sentence); a tool whose own schema declares `async` keeps that property. Every other entry keeps the old `required`-only gate, so `async` there is ignored as an unknown key. The raw arguments string is not rewritten (parity: the reference does not rewrite it either) | `tools::validate::against_entry`, `tools::missing_required`, `transport::wire_tool` (`src/transport.rs`), `turn::settle`'s `pending: Vec::new()` (`src/turn.rs`) · `tests/tools.rs::the_reserved_async_switch_is_stripped_before_management_validation`, `src/tools/validate.rs` unit tests |
+| **Dynamic tool declarations (`toolManage create`/`update`/`reload`)** | The reference compiles a TypeScript module and publishes it through the same kernel as `toolCreate`/`toolRegistry`; this crate embeds no runtime compiler, so the three operations answer a scoped capability sentence and change nothing (`src/tools/manage.rs::tool_manage`). A created tool is a DECLARATION here: `details`/`source` report what the session submitted (and can window it), never a compiled body. Baseline catalogue rows never captured source, so `source` on one says exactly that. |
 | **Programmatic engine barrel** | The reference's `createHarnessServer` entry is out of scope for the delivery surface, and the crate's in-process `api` barrel is not claimed as its equivalent. |
 | **`body.messages` on `POST {root}/sessions`** | The reference accepts a SEEDED TRANSCRIPT on session create (`api.ts:3344-3352`: it runs the value through the runtime's own `readHarnessMessages`, then writes it to the entry agent's default conversation `agent:<entry>`). The crate's create route admits only `harness`/`title`/`settings`, so the field answers `Unknown field "messages". Allowed fields: harness, title, settings.` — a clean sentence, but a refusal where the reference has a 201. It needs default-conversation materialization (see the cap delta above), so it is open work, not a wording fix. |
 
@@ -196,3 +416,40 @@ that already happened is the kind of claim that goes stale silently.
 * A new `update` kind goes in `contract::HARNESS_WS_UPDATE_KINDS` **first** —
   `src/events.rs::publish_with_ops` debug-asserts against that list, so an invented kind fails in the
   suite instead of reaching a client that never promised it.
+
+## Corrected: durability, atomic toolbox writes, created-tool deny, live inventory (T18, 2026-12-01)
+
+* **`toolSettings` is carried by every save.** The durable document's deny list is rebuilt from the
+  live per-root switch table on every `Store::commit`/`Store::save` and every host save, not only by
+  the `PATCH {root}/tools/{id}` route. A session create, a turn settle or a `toolRequest` commit can
+  no longer erase it, and a genuinely fresh process (not a warm-static `evict_runtime`) seeds the
+  same deny list. Durable re-enable is pinned the same way. The route no longer re-inserts its
+  earlier read, which closes a stale-write race between two concurrent switches.
+* **A replacement keeps the conversation's switch.** Re-registering a created tool reconciles the
+  capped set exactly like `acceptTool`; it never re-enables a name the user withheld.
+* **A combined PATCH is atomic.** All fallible registration checks run before the switch is applied,
+  so a 409 leaves the created revision, the counter, the withheld/capped sets, the declarations, the
+  launch gate and the document unchanged. The accepted metadata+gate arm applies both halves.
+* **Created revisions obey the deployment deny.** `declarations_for` and the seed/reset grant vet a
+  created core or searchable name with `globally_enabled`, matching the model launch gate. The
+  created ledger itself stays session-scoped.
+* **`declared` is frozen membership.** A core row the conversation withheld, or the deployment
+  denied, still reads `declared: true` and states the gate in `enabled: false` / the declaration
+  list; a created core revision reads `declared: false` because the frozen `coreTools` never names
+  it. The reference's rule is `declared: record.definition.coreTools.has(name)`.
+* **The operator `/tools` inventory is the live registry.** Withheld, evicted and deployment-disabled
+  names stay listed, an unconfigured conditional row stays listed, and only `Registration::Absent`
+  names (the missing capabilities) are omitted. The list is sorted by ASCII name.
+* **`toolCancel` has no invented row.** This build never registers the pending-only control (no
+  background scheduler or pending list), so the session toolbox omits it and its detail/PATCH/DELETE
+  answer the shared `Unknown tool "…" in session "…".` 404. The global catalogue row remains, with
+  its availability hint. The missing pending-tool capability is the delta.
+* **Restore prunes against the live registry.** Unknown names, no-longer-registered conditional rows,
+  core names in the capped list and removed created names lose their persisted membership; a valid
+  created revision keeps its switch. The pre-T14 boolean `discovery.enabled` still restores as "no
+  capped set", and `disabledTools` remains the older spelling of `discovery.withheld`.
+* **The definition resource states the capped set.** `GET …/sessions/{id}/definition` emits
+  `discovered_tools` from the live capped set and omits it when empty.
+* **Regex is native Rust, not V8.** Lookaround and backreferences are refused by the `regex` crate,
+  a Rust-only inline flag such as `(?i)` compiles, and a repeated flag (JavaScript's `Invalid flags`)
+  is refused by both `grep` and the `toolRequest` name regex.

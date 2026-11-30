@@ -96,8 +96,9 @@ pub fn builtin_commands() -> Vec<CommandSpec> {
         },
         CommandSpec {
             name: "tools".into(),
-            description: "List enabled tools, search the catalogue (`/tools <query>`), or inspect one tool (`/tools <name>`).".into(),
-            usage: Some("/tools [query|tool-name]".into()),
+            // `command-builtins.ts:571-573`: the LIVE REGISTRY inventory, not the enabled grant.
+            description: "List the tools registered in this harness.".into(),
+            usage: Some("/tools [filter]".into()),
         },
         CommandSpec {
             name: "task".into(),
@@ -262,53 +263,124 @@ pub fn help_text(args: &str) -> String {
     format!("Available commands:\n{}", lines.join("\n"))
 }
 
-/// `/tools [query]` (`command-builtins.ts:41-66`): the enabled list, a catalogue search, or one tool's
-/// schema card.
+/// One `/tools` inventory row: the LIVE registry, never the declaration grant.
+struct LiveTool {
+    name: String,
+    description: String,
+    parameters: Option<Value>,
+}
+
+/// The live tool inventory behind `/tools` (`command-builtins.ts:571-610`): every name in the live
+/// registry, sorted, including names this conversation withheld or evicted and names the deployment
+/// switched off. T17's registration gate decides what exists: a `MISSING_CAPABILITY` row is ABSENT
+/// and is omitted, while an UNCONFIGURED conditional row remains a deliberate listing (the same
+/// `Registration::Unconfigured` posture `toolManage`'s inventory keeps). Reading the catalogue grant
+/// instead would hide a name the operator can still see and switch (T18-F6).
+fn live_tools(store: &Store, state: &SessionState) -> Vec<LiveTool> {
+    let runtime = store.runtime();
+    let mut tools: Vec<LiveTool> = runtime
+        .catalogue_summaries()
+        .into_iter()
+        // `Registration::Absent` is exactly "this build has no capability for the name"
+        // (`tools::registration_of` checks `missing_capability` first), so the advertised-but-
+        // unusable `Unconfigured` rows stay listed while the 14 absent controls do not.
+        .filter(|summary| crate::tools::missing_capability(&summary.name).is_none())
+        .map(|summary| LiveTool {
+            parameters: runtime
+                .detail(&summary.name)
+                .and_then(|detail| detail.parameters),
+            name: summary.name,
+            description: summary.description,
+        })
+        .collect();
+
+    for tool in state.created_tools_in_order() {
+        if tools.iter().any(|row| row.name == tool.name) {
+            continue;
+        }
+
+        tools.push(LiveTool {
+            name: tool.name.clone(),
+            description: tool.description.clone(),
+            parameters: tool.parameters.clone(),
+        });
+    }
+
+    // `Object.keys(...).sort()` is a code-unit sort; every wire name is ASCII, so Rust's byte order
+    // is the same order without a locale-dependent comparator.
+    tools.sort_by(|left, right| left.name.cmp(&right.name));
+    tools
+}
+
+/// The description preview `/tools` prints (`command-builtins.ts:112-116,605-607`): whitespace
+/// collapsed, then a bounded character cut with an explicit ellipsis. Character rather than byte
+/// clipping keeps a multi-byte glyph whole; the reference's pair-safe clip is the same intent.
+fn tool_description_preview(description: &str) -> String {
+    let text: String = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let characters: Vec<char> = text.chars().collect();
+
+    if characters.len() <= 200 {
+        text
+    } else {
+        format!("{}…", characters.into_iter().take(200).collect::<String>())
+    }
+}
+
+/// `/tools [query]` (`command-builtins.ts:571-610`): the full live registry, a filtered list, or one
+/// tool's schema card. The inventory is deliberately independent of `declarations_for`/`tools_for`:
+/// a withheld or evicted name is still registered, so the operator must still see it.
 #[must_use]
 pub fn tools_text(store: &Store, state: &SessionState, args: &str) -> String {
     let query = args.trim();
-    let declarations = store.declarations_for(state);
-    let enabled: Vec<String> = declarations.iter().map(|decl| decl.name.clone()).collect();
+    let inventory = live_tools(store, state);
+    let enabled = store.tools_for(state);
 
     if query.is_empty() {
-        let names = store.tools_for(state);
-        if names.is_empty() {
-            return "No tools are available in this session.".to_owned();
+        if inventory.is_empty() {
+            return "No tools are registered in this session.".to_owned();
         }
-        let listing = format_tool_lines(&names);
-        return format!(
-            "Enabled tools ({}):\n{listing}\nSearch the catalogue with `/tools <query>`; inspect one with `/tools <name>`.",
-            names.len()
-        );
+
+        let lines: Vec<String> = inventory
+            .iter()
+            .map(|tool| {
+                format!(
+                    "{} — {}",
+                    tool.name,
+                    tool_description_preview(&tool.description)
+                )
+            })
+            .collect();
+
+        return lines.join("\n");
     }
 
     // An exact name wins over a fuzzy match (`command-builtins.ts:55-58`).
-    if let Some(decl) = declarations.iter().find(|decl| decl.name == query) {
-        let parameters = decl
+    if let Some(tool) = inventory.iter().find(|tool| tool.name == query) {
+        let parameters = tool
             .parameters
             .as_ref()
             .map(|schema| serde_json::to_string(schema).unwrap_or_else(|_| "{}".into()))
             .unwrap_or_else(|| "{}".into());
-        let availability = if enabled.contains(&decl.name) {
+        let availability = if enabled.contains(&tool.name) {
             "enabled"
         } else {
             "not enabled for this session"
         };
         return format!(
             "{name}\nDescription: {description}\nStatus: {availability}\nInputSchema: {parameters}",
-            name = decl.name,
-            description = decl.description,
+            name = tool.name,
+            description = tool.description,
         );
     }
 
     let needle = query.to_lowercase();
-    let matches: Vec<String> = declarations
+    let matches: Vec<String> = inventory
         .iter()
-        .filter(|decl| {
-            decl.name.to_lowercase().contains(&needle)
-                || decl.description.to_lowercase().contains(&needle)
+        .filter(|tool| {
+            tool.name.to_lowercase().contains(&needle)
+                || tool.description.to_lowercase().contains(&needle)
         })
-        .map(|decl| decl.name.clone())
+        .map(|tool| tool.name.clone())
         .collect();
 
     if matches.is_empty() {
@@ -316,20 +388,10 @@ pub fn tools_text(store: &Store, state: &SessionState, args: &str) -> String {
     }
 
     format!(
-        "Found {count} matching tools (use /toolRequest to enable): {list}",
+        "Found {count} matching tools: {list}",
         count = matches.len(),
         list = matches.join(", ")
     )
-}
-
-/// `/tools`' compact two-per-line listing (`command-builtins.ts:45-50`).
-#[must_use]
-fn format_tool_lines(names: &[String]) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for pair in names.chunks(2) {
-        lines.push(format!("  {}", pair.join("  ")));
-    }
-    lines.join("\n")
 }
 
 /// The bridge text for a command that must run a real tool body (`/websearch`, `/webfetch`).

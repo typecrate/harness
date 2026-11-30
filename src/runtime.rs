@@ -30,8 +30,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use serde_json::Map;
-
 use crate::agents::AgentCatalogue;
 use crate::config::{self, HarnessRuntimeSettings, ServerConfig};
 use crate::contract::RunnerSettingsInput;
@@ -39,7 +37,7 @@ use crate::environment;
 use crate::error::ApiError;
 use crate::events::EventHub;
 use crate::package_root;
-use crate::persistence::{self, HarnessGlobalSettingsRecord};
+use crate::persistence;
 use crate::ports::{ProjectorFactory, StreamExists, ToolRuntime, TurnExecutor};
 use crate::projector::TurnProjectorFactory;
 use crate::registry::HarnessRegistry;
@@ -107,6 +105,14 @@ pub struct HarnessRuntime {
     /// The credential channels `api.ts:795-833` keeps separate (`globalSettings.apiKey`,
     /// `globalSettings.hasKey`, `credentialBaseURL`) plus the boot document they reset to.
     pub credentials: Mutex<CredentialState>,
+    /// Serializes host-view publication (T21-B7): cloning `registry`/`agents`/`settings`, assigning
+    /// the result into the store, and writing the document are ONE unit. Without it a save could
+    /// clone an older host view, lose the store-lock race to a newer save, and then publish the
+    /// older host members after it, erasing a completed host write.
+    ///
+    /// Lock order is unchanged: this gate is taken OUTSIDE the three host locks and the store lock,
+    /// and no path takes it while holding either. `save`/`sync_store` are its only takers.
+    save_gate: Mutex<()>,
 }
 
 /// The three credential channels of `api.ts:795-838`, in one lock.
@@ -558,6 +564,12 @@ fn build_runtime(
     // reference's same rule, supplied by its host).
     let tools = ToolRegistry::with_options(crate::tools::Options {
         downloads_root: Some(persistence::sessions_dir(root)),
+        // R3: the live per-root deployment switch, so a PATCH reaches an already-running session's
+        // very next declaration (`tool-settings.ts` "THREE consumers, one live provider"). The key is
+        // the same normalized root the REST route uses (`HarnessRuntime::root`).
+        tool_settings: crate::tools::settings::ToolSettings::at(package_root::normalize_lexically(
+            root,
+        )),
         ..crate::tools::Options::default()
     });
     let executor = AgentExecutor::new();
@@ -619,6 +631,7 @@ fn build_runtime(
         stream_broker,
         // The boot document, not the merged one: see the `boot_config` note above.
         credentials: Mutex::new(CredentialState::boot(&boot_config)),
+        save_gate: Mutex::new(()),
     })
 }
 
@@ -646,84 +659,106 @@ impl HarnessRuntime {
         guard.clone()
     }
 
-    /// Commits the HOST half of the durable state: every live session (which only the store can
-    /// serialize) plus the registry rows, the built-in tombstones and the operator's saved
-    /// provider pair, in one `state.json` write.
+    /// Commits the WHOLE durable state - every live session plus the host registry rows, the
+    /// built-in tombstones and the operator's saved provider pair - in one `state.json` write. The
+    /// store serializes all of it; this method supplies the runtime's live host snapshot.
     ///
-    /// This is `sessions.ts:2675-2691 databaseRecord`, which is what the store's own `save`
-    /// serializes EXCEPT for three members it cannot see from inside: `registry` (it writes the
-    /// per-session frozen copies), `deleted`, and `globalSettings`. Adding those is exactly the
-    /// host write's job, and the store still owns the session half, so no route ever hand-builds a
-    /// document.
+    /// WHAT THE DOCUMENT CONTAINS (T21-B6, T24): the STORE is the canonical whole-document writer.
+    /// `Store::database_of` builds it from ONE `StoreInner` view - the live session rows, that view's
+    /// `host_registry` rows and tombstones, `host_config` as `globalSettings`, the plugin overrides,
+    /// and the live `toolSettings` member - so this method no longer adds host members from outside.
+    /// Its job is to move the runtime's live registry/agents/config into the store
+    /// (`Store::commit_host_view`) and let that call write the whole document under one store guard.
+    /// No route hand-builds a document, and an ordinary session/tool commit carries the same host
+    /// members because it reads the same canonical view.
+    ///
+    /// PUBLICATION GATING (T21-B7): `save_gate` serializes every host publication from snapshot to
+    /// write, so a save that cloned an older live view cannot publish it after a newer save. A
+    /// session/tool commit does not take the gate; it reads host members and sessions under the store
+    /// guard at write time, which is enough for it to publish one consistent state.
     ///
     /// TS's commit order is the same unit (`api.ts:765-779 commitAgentEdit`): the document first,
     /// the overlay file second. `save_agents` is therefore the second call.
     ///
     /// # Errors
     ///
-    /// The persistence writer's refusal (an unwritable root), which the caller surfaces as a 500
-    /// after rolling back whatever it mutated in memory.
+    /// The persistence writer's refusal (an unwritable root). `commit_host_view` restores the previous
+    /// store host view under the same guard before this returns, so a concurrent session commit can
+    /// never publish the failed value; a route that also holds an undo point may roll its own live
+    /// state back afterwards, which converges on the same previous values.
     pub fn save(&self) -> Result<(), ApiError> {
+        // ONE PUBLICATION AT A TIME (T21-B7). The gate is held across the clone, the store assign
+        // and the write, so a save that cloned an older host view cannot publish it AFTER a newer
+        // save has already published: the later taker always clones the live state the earlier one
+        // left. A session/tool commit needs no gate - it reads host and sessions from the SINGLE
+        // store guard at write time.
+        let _gate = self
+            .save_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
         if !self.store.config().persist {
             // An in-memory root still has to see the host's live view; only the document is skipped.
-            self.sync_store();
+            self.sync_store_locked();
 
             return Ok(());
         }
 
-        // Registry first, and the store lock LAST: `store/session.rs:72-74` states the order every
-        // path in this crate uses (registry -> store) so two writes can never invert and deadlock.
-        let (records, deleted) = {
-            let registry = self
+        // ONE CONSISTENT SNAPSHOT (T21-B7). Each host lock is taken and released before the store
+        // lock, preserving the documented host -> store order; the store then assigns that snapshot
+        // and writes the document under the SAME guard. The old shape released the store lock before
+        // `write_harness_database`, so a newer session/tool commit could land in the gap and be
+        // overwritten by the older document. `commit_host_view` is the one writer now.
+        let registry = {
+            let guard = self
                 .registry
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            (registry.to_records(), registry.deleted_names())
+            guard.clone()
         };
 
-        let global_settings = {
-            let settings = self
+        let agents = {
+            let guard = self
+                .agents
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            guard.clone()
+        };
+
+        let config = {
+            let guard = self
                 .settings
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            HarnessGlobalSettingsRecord {
-                base_url: Some(settings.base_url.clone()),
-                model: Some(settings.model.clone()),
-                extra: Map::new(),
-            }
+            guard.clone()
         };
 
-        let mut database = {
-            let inner = self.store.lock();
-            self.store.database_of(&inner)
-        };
-
-        database.registry = records;
-        // TS writes the key only when a deletion exists (`sessions.ts:2688`), so an empty list
-        // stays absent rather than becoming `[]`.
-        database.deleted = (!deleted.is_empty()).then_some(deleted);
-        // The credential is never in this document; the pair is the whole saved state.
-        database.global_settings = Some(global_settings);
-
-        persistence::write_harness_database(&self.root, &database, &Store::write_owner())?;
-
-        // The document holds the state the runtime just committed, so the store's host view moves to
-        // the SAME values: the next `POST /sessions` resolves the harness, the settings and the agent
-        // decisions this write made durable (`sessions.ts:1827` / `api.ts:1974` read live store
-        // state). A failed write never gets here, and the caller's rollback re-syncs instead.
-        self.sync_store();
-
-        Ok(())
+        self.store
+            .commit_host_view(Arc::new(registry), Arc::new(agents), config)
     }
 
     /// Copies the runtime's live host view into the store, in the order the lock rules require.
     ///
+    /// Takes the publication gate first (T21-B7), so a sync cannot publish an older host view after
+    /// a newer save. See [`HarnessRuntime::save`].
+    pub fn sync_store(&self) {
+        let _gate = self
+            .save_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        self.sync_store_locked();
+    }
+
+    /// [`HarnessRuntime::sync_store`] with the publication gate already held.
+    ///
     /// Each value is CLONED out of its own lock and every lock is released BEFORE `set_host_view`
     /// takes the store mutex: the documented order is host lock -> store lock, and taking a host
     /// lock while holding the store lock is the inversion that deadlocks (`store/mod.rs` "THE LOCK").
-    pub fn sync_store(&self) {
+    fn sync_store_locked(&self) {
         let registry = {
             let guard = self
                 .registry

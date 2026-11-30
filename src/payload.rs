@@ -37,16 +37,14 @@
 //!
 //! WHERE THIS CRATE AND THE REFERENCE CANNOT AGREE (stated, not hidden)
 //! -------------------------------------------------------------------
-//! 1. **Lone surrogates are unrepresentable here.** A Rust `String` is valid UTF-8, so a
-//!    surrogate half arriving in a JSON string (TS writes `"\ud800"`) is decoded by
-//!    `serde_json` into U+FFFD (3 bytes) before this crate ever sees it, and it is priced at
-//!    3 rather than at the reference's 6. No text this build produces can hold a lone
-//!    surrogate, so the pricing never diverges on the crate's own output; it diverges only
-//!    against a TS-written document that carried one. [`crate::payload::model_payload_bytes_units`]
-//!    still
-//!    ports the surrogate arms verbatim, because the reference's contract is written in
-//!    UTF-16 code units and that twin is where those arms live (and what its vectors are
-//!    pinned against).
+//! 1. **Lone surrogates never reach a value here.** A Rust `String` is valid UTF-8, and
+//!    `serde_json` REJECTS an unpaired surrogate in a JSON document at parse time (a
+//!    `"\ud800"` is an error, not U+FFFD), so no such string can enter this crate. No text this
+//!    build produces can hold one, so the pricing never diverges on the crate's own output;
+//!    the reference's six-byte arm is simply unreachable input here.
+//!    [`crate::payload::model_payload_bytes_units`] still ports the surrogate arms verbatim,
+//!    because the reference's contract is written in UTF-16 code units and that twin is where
+//!    those arms live (and what its vectors are pinned against).
 //! 2. **The crate measures its own serializer.** [`crate::payload::document_wire_bytes`] /
 //!    [`crate::payload::entry_wire_bytes`] price a value's `serde_json` form, which is what actually goes on
 //!    this server's wire. `serde_json` and `JSON.stringify` agree on every character class
@@ -109,14 +107,14 @@ pub fn char_payload_bytes(character: char) -> usize {
 }
 
 /// The reference's walk, over UTF-16 CODE UNITS (`payload-bytes.ts:72-132` verbatim,
-/// including the surrogate arms the `&str` walk cannot reach).
+/// including the surrogate arms the `&str` walk cannot represent).
 ///
 /// WHY THIS IS KEPT. The reference counts code units precisely so a LONE surrogate is
 /// priced at the six-byte `\udXXX` literal ES2019 `JSON.stringify` writes for it; anything
-/// less under-counts a payload about to be truncated. A Rust `&str` cannot hold one (see
-/// the module header), so this twin is the executable statement of that half of the
-/// contract, and the place the reference's surrogate vectors are pinned. It is not on the
-/// turn path.
+/// less under-counts a payload about to be truncated. A Rust `&str` cannot hold one, and
+/// `serde_json` rejects an unpaired surrogate before a value exists (see the module header),
+/// so this twin is the executable statement of that half of the contract and the place the
+/// reference's surrogate vectors are pinned. It is not on the turn path.
 #[must_use]
 pub fn model_payload_bytes_units(units: &[u16]) -> usize {
     let mut bytes = 0_usize;

@@ -2997,7 +2997,7 @@ async fn a_command_turn_is_terminal_in_its_own_receipt_and_never_reaches_the_mod
     };
     let expected: Vec<String> = [
         ("help", "/help [command]"),
-        ("tools", "/tools [query|tool-name]"),
+        ("tools", "/tools [filter]"),
         (
             "task",
             "/task list | /task create <subject> [-d <description>] [-b \"blocked by\"] | /task get <id> | /task update <id> [-s <status>] [-o <owner>] [-m key=value ...] | /task delete <id>",
@@ -3021,7 +3021,7 @@ async fn a_command_turn_is_terminal_in_its_own_receipt_and_never_reaches_the_mod
     };
     assert_eq!(
         card,
-        "/tools - List enabled tools, search the catalogue (`/tools <query>`), or inspect one tool (`/tools <name>`).\nUsage: /tools [query|tool-name]"
+        "/tools - List the tools registered in this harness.\nUsage: /tools [filter]"
     );
 
     // `/websearch` cannot run a tool body in this build, so it answers with the bridge note - a
@@ -3434,8 +3434,9 @@ async fn a_created_tool_is_listed_reported_and_removed_with_the_budget() {
     );
 
     // The catalogue rows are the runtime's, projected with this session's facts. `declared` is the
-    // FROZEN definition's say-so; `enabled` is the runtime offer minus what this session switched
-    // off (`tools.rs:106 tools_for`) - so an unclaimed catalogue tool is enabled but not declared.
+    // CORE view; `enabled` is the call axis, and both of these searchable fixture rows are ENABLED
+    // by the server's full-toolbox seed (`seed_discovered_tools`), which is why `origin` is
+    // `discovered` rather than `catalogue`.
     let (rows, total) = {
         let inner = store.lock();
         let state = inner.session(&id).expect("the session");
@@ -3450,13 +3451,13 @@ async fn a_created_tool_is_listed_reported_and_removed_with_the_budget() {
         vec![
             (
                 "probe".to_owned(),
-                SessionToolOrigin::Catalogue,
+                SessionToolOrigin::Discovered,
                 false,
                 true
             ),
             (
                 "gizmo".to_owned(),
-                SessionToolOrigin::Catalogue,
+                SessionToolOrigin::Discovered,
                 false,
                 true
             ),
@@ -3565,6 +3566,36 @@ async fn a_created_tool_is_listed_reported_and_removed_with_the_budget() {
             .tools_for(store.lock().session(&id).expect("the session"))
             .contains(&"toolCounter".to_owned())
     );
+
+    // T13: the ledger seam `toolList`/`toolManage` read is populated by `tool_ctx`, with the same
+    // revision the toolbox reports. A GLOBAL manual call (`api::tools`) carries `None` instead,
+    // because it has no session registry to reach.
+    let ledger = {
+        let inner = store.lock();
+        let state = inner.session(&id).expect("the session");
+
+        store
+            .tool_ctx(
+                state,
+                "toolManage",
+                json!({ "operation": "source", "name": "toolCounter" }),
+                "call-ledger",
+            )
+            .ledger
+            .expect("a session call carries the created-tool ledger")
+    };
+    let ledger_rows = ledger.created_tools();
+
+    assert_eq!(ledger_rows.len(), 1);
+    assert_eq!(ledger_rows[0].name, "toolCounter");
+    assert_eq!(ledger_rows[0].description, "Counts things.");
+    assert_eq!(ledger_rows[0].tags, vec!["fixture".to_owned()]);
+    assert_eq!(ledger_rows[0].source_revision, registration.source_revision);
+    assert_eq!(
+        ledger_rows[0].module_text.as_deref(),
+        Some("export const tool = 1;")
+    );
+    assert!(ledger_rows[0].enabled);
 
     // The source route answers with the installed revision and the text, and nothing else.
     let source = {
@@ -3684,26 +3715,43 @@ async fn a_created_tool_is_listed_reported_and_removed_with_the_budget() {
     assert_eq!(detail_status, 404);
     assert_eq!(source_status, 404);
 
-    // The harness's own control tools can never be switched off, and the frozen definition's tools
-    // are protected with them (`api-reads.ts:104-106`).
+    // `protected` is the LIVE registration's `visibility: "core"` (`api-reads.ts:1347`), never the
+    // frozen definition's membership: these two fixture rows are searchable, so neither is
+    // protected, and the execution-scope list is a DIFFERENT predicate (`CORE_TOOL_NAMES`) that the
+    // scheduler pair alone answers.
     assert!(store::read::is_protected_tool_name("toolRequest"));
     assert!(store::read::is_protected_tool_name("tasks"));
     assert!(!store::read::is_protected_tool_name("probe"));
-    let protected = {
+    let (protected, protected_names) = {
         let inner = store.lock();
         let state = inner.session(&id).expect("the session");
 
-        store::tools::protected_names(store, state)
+        (
+            is_protected_row(store, state, "probe"),
+            store::tools::protected_names(store, state),
+        )
     };
-    assert!(protected.contains(&"toolRequest".to_owned()));
-    // Deleting one is refused rather than silently hiding a control the model still sees.
+    assert!(!protected, "a searchable fixture row is switchable");
+    assert_eq!(protected_names, Vec::<String>::new());
+    // Removing a name no registry holds is the store's unknown-name 404, not a protected 409: this
+    // mock catalogue has no core rows at all.
     let error = {
         let mut inner = store.lock();
         let state = inner.session_mut(&id).expect("the session");
 
         Store::delete_session_tool(state, store, "toolRequest").unwrap_err()
     };
-    assert_eq!(refused(error).0, 409);
+    assert_eq!(refused(error).0, 404);
+}
+
+/// A row's `protected` figure, read from the same toolbox projection a client sees.
+fn is_protected_row(store: &Store, state: &store::SessionState, name: &str) -> bool {
+    let (rows, _) = store.session_tool_rows(state, &Query::new(), u64::MAX, 0);
+
+    rows.into_iter()
+        .find(|row| row.tool.name == name)
+        .map(|row| row.r#protected)
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------

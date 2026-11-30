@@ -114,11 +114,12 @@ pub const MAX_CREATED_TOOLS: usize = 32;
 ///    a page the cutter refuses. The numbers an envelope QUOTES stay UTF-8 bytes
 ///    ([`crate::tools::result::utf8_byte_length`]), exactly TS's split (`result-budget.ts` gates
 ///    with `modelPayloadBytes` and reports with `utf8ByteLength`). RESIDUALS:
-///      * a LONE surrogate cannot exist in a Rust `String`. TS prices one at the six-byte
-///        `\udXXX` literal ES2019 `JSON.stringify` writes; this crate's decoder turns it into
-///        U+FFFD, which costs 3 and is billed as 3 - always UNDER TS, never over, because the
-///        crate bills the bytes it actually writes. The reference's surrogate vectors are pinned
-///        on the code-unit twin [`crate::payload::model_payload_bytes_units`].
+///      * a LONE surrogate cannot exist in a Rust `String`, and `serde_json` REJECTS an unpaired
+///        surrogate in a JSON document at parse time (it does not decode it to U+FFFD), so no such
+///        value reaches a tool body. TS prices one at the six-byte `\udXXX` literal ES2019
+///        `JSON.stringify` writes; that input is unreachable here rather than priced differently.
+///        The reference's surrogate vectors are pinned on the code-unit twin
+///        [`crate::payload::model_payload_bytes_units`].
 ///      * the crate prices what its OWN serializer writes (the identity, and the test that asserts
 ///        the walk equals `serde_json`'s rendering on every escape class, are in
 ///        [`crate::payload`]), where TS prices `JSON.stringify`. The two agree on every class the

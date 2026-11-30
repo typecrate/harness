@@ -611,10 +611,11 @@ pub fn session_definition_of(
         source_revision: live_revision,
         current_revision: live_revision,
         current,
-        // Only the names the RUN enabled through `toolRequest` (`:1285-1287`); this port tracks
-        // discovery as the session's enabled set, and a created tool is listed under `origin`, not
-        // here.
-        discovered_tools: None,
+        // F10: the ACTUAL capped discovery set, not a hard-coded absence. `sessionDefinitionOf`
+        // emits the field only when non-empty (`api-reads.ts:2045-2047`), which is why the empty
+        // case still serializes exactly as the pre-T14 document did.
+        discovered_tools: (!state.discovered_tools.is_empty())
+            .then(|| state.discovered_tools.clone()),
     }
 }
 
@@ -1641,33 +1642,49 @@ pub fn budget_of(used: usize) -> ResourceBudget {
     }
 }
 
-/// The session tool row's `enabled` decision (`sessionToolRowsOf`, `api-reads.ts:803-828`): the
-/// frozen definition's declarations, the core set the harness always registers, and every name
-/// this session created or explicitly enabled - minus anything this session switched off.
+/// The session's EFFECTIVE call axis (`api-reads.ts:1330-1337` `sessionToolRowsOf`): every name an
+/// agent of THIS conversation may call right now, core declarations first and then the capped set.
+///
+/// The rule is the reference's, in two halves:
+///
+///   * a CORE declaration is in context on every request, so it is on unless this conversation
+///     switched it off;
+///   * a SEARCHABLE name holds one of the capped slots (`state.discovered_tools`), so it is on
+///     exactly while the capped set holds it - and only while it still resolves to a live searchable
+///     registration (`searchable_registry`), which is what makes a removed/renamed row drop out of
+///     the policy instead of being promised to a model;
+///   * every name the conversation switched off (`disabled_tools`, the reference's `withheldTools`)
+///     is out of both halves.
+///
+/// This deliberately does NOT consult the deployment switch: the reference states the same fact when
+/// it says a session row is "a statement about this conversation, not a capability promise"
+/// (`api-reads.ts:1268-1276`; `session-tools-deployment-deny.test.ts` pins that a deny rewrites no
+/// session row). The deny is applied at the DECLARATION and LAUNCH gates instead.
 #[must_use]
 pub fn enabled_tool_names_of(
     state: &SessionState,
-    registry_names: &[String],
+    searchable_registry: &[String],
     core_names: &[String],
 ) -> Vec<String> {
     let mut enabled: Vec<String> = Vec::new();
 
-    for name in registry_names {
-        if state.disabled_tools.contains(name) {
-            continue;
-        }
-
-        if core_names.contains(name) || enabled.contains(name) {
+    for name in core_names {
+        if state.disabled_tools.contains(name) || enabled.iter().any(|seen| seen == name) {
             continue;
         }
 
         enabled.push(name.clone());
     }
 
-    for tool in state.created_tools.values() {
-        if tool.enabled && !enabled.contains(&tool.name) {
-            enabled.push(tool.name.clone());
+    for name in &state.discovered_tools {
+        if state.disabled_tools.contains(name)
+            || enabled.iter().any(|seen| seen == name)
+            || !searchable_registry.contains(name)
+        {
+            continue;
         }
+
+        enabled.push(name.clone());
     }
 
     enabled

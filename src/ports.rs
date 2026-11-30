@@ -52,6 +52,13 @@ pub struct ToolPolicy {
     pub declared: Vec<String>,
     pub created: Vec<String>,
     pub subagents: Vec<String>,
+    /// THE CONVERSATION'S SWITCHES (`harness.ts` `withheldTools`).
+    ///
+    /// A runtime that only unions `declared`/`enabled`/`created` cannot drop a core declaration the
+    /// user switched off: the core rule is a CONFIGURATION gate, and the switch is session state the
+    /// registry does not own. This list is the registry's one read of that decision, which is what
+    /// makes a withheld core row disappear from the very next request with no rebuild.
+    pub withheld: Vec<String>,
 }
 
 /// Everything one executed turn needs.
@@ -68,6 +75,12 @@ pub struct TurnInput {
     pub thread_id: String,
     pub system_instruction: String,
     pub transcript: Vec<contract::HarnessMessage>,
+    /// The turn's SEEDED declarations: what the store projected when it claimed the run.
+    ///
+    /// A REAL RUN DOES NOT SEND THESE ON EVERY REQUEST. The store also hands in
+    /// [`TurnInput::tool_ledger`], and `src/turn.rs` resolves the declarations for every provider
+    /// attempt from that live port, so a `toolRequest` executed in the same turn is offered on the
+    /// very next request. This list is the fallback for a bare executor test with no session port.
     pub tools: Vec<contract::ToolDecl>,
     pub provider: contract::ProviderConfig,
     pub attachments: Vec<contract::HarnessAttachment>,
@@ -97,6 +110,23 @@ pub struct TurnInput {
     /// keeps `actionRequest` unregistered in TS (`src/harness.ts`: presence registers the tool).
     pub action_host: Option<Arc<dyn ActionHost>>,
     pub task_host: Option<Arc<dyn TaskHost>>,
+    /// The session's LIVE tool-registry handle, read at every call and every provider attempt.
+    ///
+    /// It serves three jobs, all of them the same freshness rule:
+    ///   * `toolList`/`toolManage` describe the created tools the session holds AT THE CALL;
+    ///   * the policy a call executes under is the conversation's current switch/enabled/created
+    ///     state, never the turn-start projection;
+    ///   * the declarations offered to each provider attempt are the current set, so a same-turn
+    ///     `toolRequest` reaches the very next request.
+    ///
+    /// `None` is a run with no session registry (a bare executor test); the two entries then answer
+    /// from the static catalogue alone and the declarations fall back to [`TurnInput::tools`].
+    pub tool_ledger: Option<Arc<dyn ToolLedger>>,
+    /// The session discovery state this run's tool calls share (`harness.ts` `runtime`): the
+    /// `toolRequest` body mutates the capped enabled set through it, and the launch gate reads the
+    /// same conversation switch. `None` is a run outside a session (a bare executor test), where
+    /// `toolRequest` answers the session-required refusal.
+    pub tool_discovery: Option<Arc<dyn ToolDiscovery>>,
     /// The tool-loop budget (`harnesses/toolbox.ts` `PRESET_MAX_ITERATIONS`) — `u64::MAX` is
     /// "no limit", which is what the store hands in; `0` falls back to the library default.
     pub max_iterations: u64,
@@ -108,6 +138,22 @@ pub struct TurnInput {
 /// future must outlive the call (a cancelled turn is still draining).
 pub trait TurnExecutor: Send + Sync {
     fn run(&self, input: TurnInput) -> BoxFuture<'static, contract::TurnOutcome>;
+}
+
+/// Which door a tool call came through.
+///
+/// THE TWO DOORS ARE GATED DIFFERENTLY ON PURPOSE (`harness.ts:13083-13123` and its manual arms):
+///
+///   * [`ToolCallOrigin::Model`] is a call a model requested inside a turn. The launch gate applies
+///     the deployment switch, the conversation's switch, and the capped discovery set to it.
+///   * [`ToolCallOrigin::Manual`] is a host/operator call (`harness.executeTool`, the REST execution
+///     routes, and a tool calling a sibling). It bypasses those three gates - an operator may run a
+///     tool the model cannot - which is why the adapter must know which door it is serving.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolCallOrigin {
+    #[default]
+    Model,
+    Manual,
 }
 
 /// One tool invocation, as the runtime hands it to an implementation
@@ -122,8 +168,179 @@ pub struct ToolExecCtx {
     pub cwd: PathBuf,
     pub signal: CancellationToken,
     pub policy: ToolPolicy,
+    /// Which door this call came through. The launch gate reads it; a body never does.
+    pub origin: ToolCallOrigin,
     pub action_host: Option<Arc<dyn ActionHost>>,
     pub task_host: Option<Arc<dyn TaskHost>>,
+    /// The session's created-tool ledger, when this call runs inside one (`None` for a GLOBAL
+    /// manual call, which has no session registry to read).
+    ///
+    /// WHY THE READ SIDE NEEDS IT: `toolList` answers "what is registered in THIS harness" and
+    /// `toolManage details|source|path` inspect one registration, and a session's registry is the
+    /// catalogue PLUS the tools it created at runtime (`harness.ts` `tools` map, which `listTools`
+    /// and `toolDetailsFor` both read). Without this seam those two entries could only see the
+    /// static catalogue, and a created tool would be invisible to the very tools whose job is to
+    /// describe it. The trait is READ-ONLY on purpose: the management MUTATIONS compile a module
+    /// and publish it, which this build cannot do, so no caller of this seam can change state.
+    pub ledger: Option<Arc<dyn ToolLedger>>,
+    /// The SESSION discovery state, when this call runs inside one (`None` for a GLOBAL manual
+    /// call). It answers `toolRequest` AND the launch gate's session-switch/discovery refusals, so
+    /// both read the same live state (`harness.ts` `withheldTools` + `activeTools`).
+    pub discovery: Option<Arc<dyn ToolDiscovery>>,
+}
+
+/// The live session discovery state (`harness.ts` `activeTools` / `withheldTools`, and
+/// `requestToolsFor`).
+///
+/// A TRAIT RATHER THAN A STORE TYPE because the tool runtime must not import the store, and a test
+/// may script one. The store implements it over the session it names, under the store lock; the tool
+/// body runs AFTER that lock is released (`store/tools.rs` "THE LOCK"), so an implementation may
+/// take it without a nested-lock deadlock.
+pub trait ToolDiscovery: Send + Sync {
+    /// One `toolRequest` round: read the catalogue and the session's state, apply the query, persist
+    /// the new capped set, and answer the model-facing document.
+    ///
+    /// # Errors
+    ///
+    /// The refusal text a failed call reports - an invalid regex, or a session that vanished while
+    /// the call was in flight.
+    fn request(&self, parameters: &Value) -> Result<Value, String>;
+
+    /// Why an agent of this conversation may not call `name` RIGHT NOW, or `None` when it may.
+    ///
+    /// The reference's launch gate asks the conversation switch first, then the capped set
+    /// (`harness.ts:13120-13123`, `:13377-13387`). A core/created-core name is declared unless
+    /// withheld, so only the switch can refuse it. An UNKNOWN name is not this seam's answer: the
+    /// registry's own lookup decides that.
+    fn call_refusal(&self, name: &str) -> Option<String>;
+
+    /// Whether the conversation switched this name off. The unknown-tool sentence reads it so it
+    /// never tells a model to call a tool this session cannot call.
+    fn is_withheld(&self, name: &str) -> bool;
+}
+
+/// One session-authored tool as the read-only management surface sees it
+/// (`harness.ts` `ActiveToolRegistry`'s `CreatedToolInfo`, narrowed to the fields
+/// `toolDetailsFor`/`toolSourceForManage` report).
+///
+/// A SNAPSHOT RATHER THAN A BORROW: `ToolExecCtx` crosses an `await` (and `Arc<dyn ToolRuntime>`
+/// is shared), so the context cannot hold a `&SessionState`. The store copies the ledger when it
+/// builds the context and the tool runtime reads that copy; nothing here can mutate the session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LedgerTool {
+    pub name: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub parameters: Option<Value>,
+    /// The legacy async function BODY form (`toolCreate`), when the revision used it.
+    pub source: Option<String>,
+    /// The full module text, when the revision was registered from source.
+    pub module_text: Option<String>,
+    pub source_path: Option<String>,
+    pub dependencies: Vec<contract::ToolSourceDependency>,
+    pub visibility: contract::ToolVisibility,
+    /// Whether this conversation can call it right now (the session switch, not a cap slot).
+    pub enabled: bool,
+    pub source_revision: String,
+}
+
+impl Default for LedgerTool {
+    /// An empty declaration: a searchable, disabled, unsourced name. `ToolVisibility` has no
+    /// `Default` of its own (it is a contract enum whose two values both mean something), and
+    /// `Searchable` is the only safe neutral value - a blank tool is never core.
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            tags: Vec::new(),
+            parameters: None,
+            source: None,
+            module_text: None,
+            source_path: None,
+            dependencies: Vec::new(),
+            visibility: contract::ToolVisibility::Searchable,
+            enabled: false,
+            source_revision: String::new(),
+        }
+    }
+}
+
+/// One consistent read of a session's tool state, taken for ONE tool call.
+///
+/// WHY BOTH FIELDS TOGETHER: `toolList`/`toolManage` answer `enabled` from the policy and their
+/// rows from the created-tool ledger. Reading those through two separate locks could describe a
+/// row the policy had already forgotten (or the reverse), which is exactly the class of stale
+/// metadata T17 removes. The store's live implementation takes its lock once and copies both, and
+/// the turn engine uses the same snapshot to pick the policy a call executes under - so the launch
+/// gate and the row that call later reports are one state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolSessionSnapshot {
+    /// The registration/enablement state in force when the snapshot was taken.
+    pub policy: ToolPolicy,
+    /// Every created tool in CREATION order, as of the same instant.
+    pub created: Vec<LedgerTool>,
+}
+
+/// The per-call read surface of one session's tool registry (`toolList`/`toolManage` read it).
+///
+/// TWO IMPLEMENTATIONS, ONE CONTRACT:
+///
+///   * the STORE's live handle (`Store::tool_ledger`'s return value) reads the session under its
+///     lock on EVERY call, so a `toolRequest`, a REST create/update, or an
+///     operator switch that landed between two calls is visible to the second one. A turn-start
+///     snapshot must never govern response metadata;
+///   * [`SnapshotToolLedger`] is the one-call copy the [`ToolExecCtx`] carries, built from the
+///     snapshot above. It is what keeps a single call's policy and rows consistent even if the
+///     session changes while the tool body runs.
+///
+/// A test may implement the trait too, which is why it lives in the data-plane seams rather than
+/// the store: the tool runtime must not import the store.
+pub trait ToolLedger: Send + Sync {
+    /// Every created tool this session holds, in CREATION order - the order `toolList` and
+    /// `toolManage list` enumerate after the catalogue. Read NOW, not at construction.
+    fn created_tools(&self) -> Vec<LedgerTool>;
+
+    /// The registration/enablement state in force NOW. The default is the library/test double
+    /// posture: no session switches and no enabled set. The store overrides it with the live
+    /// `tool_policy` of the session it names.
+    fn policy(&self) -> ToolPolicy {
+        ToolPolicy::default()
+    }
+
+    /// ONE consistent read for ONE call. The default combines [`Self::policy`] and
+    /// [`Self::created_tools`]; the store overrides it so both are copied under one guard. A caller
+    /// that needs both halves of a call's metadata must use this, never the two methods in
+    /// sequence.
+    fn snapshot(&self) -> ToolSessionSnapshot {
+        ToolSessionSnapshot {
+            policy: self.policy(),
+            created: self.created_tools(),
+        }
+    }
+
+    /// The declarations a model request is offered NOW, in catalogue order. The store overrides it
+    /// with `declarations_for`, which is the same projection `ToolRuntime::declarations` sees; a
+    /// bare test double has no runtime, so the honest default is empty.
+    fn declarations(&self) -> Vec<contract::ToolDecl> {
+        Vec::new()
+    }
+}
+
+/// A one-call ledger snapshot owned by [`ToolExecCtx`].
+///
+/// WHY A CONCRETE TYPE: the context crosses an `await` and is moved into the runtime, so it cannot
+/// hold the store's live handle without re-reading state the call was not promised. The turn
+/// engine and `Store::tool_ctx` build this from their own snapshot and the body sees exactly that
+/// registry for the life of the call.
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotToolLedger {
+    pub tools: Vec<LedgerTool>,
+}
+
+impl ToolLedger for SnapshotToolLedger {
+    fn created_tools(&self) -> Vec<LedgerTool> {
+        self.tools.clone()
+    }
 }
 
 /// What a tool call settled with.
@@ -161,6 +378,32 @@ pub trait ToolRuntime: Send + Sync {
     /// even though the global catalogue does not advertise them.
     fn catalogue_summaries(&self) -> Vec<contract::ToolSummary>;
     fn detail(&self, name: &str) -> Option<contract::ToolDetail>;
+    /// R3: whether this DEPLOYMENT may reach one name (`harness.ts::isToolGloballyDisabled`).
+    ///
+    /// The default is "yes", which is the reference's absent-provider posture and every test double's
+    /// honest answer. `ToolRegistry` overrides it with the live per-root switch.
+    fn globally_enabled(&self, _name: &str) -> bool {
+        true
+    }
+    /// Whether this deployment actually REGISTERS a catalogue name in its live tool set
+    /// (T15-F3). Underload builds its registry from the capabilities it has: a row this build
+    /// cannot execute, or an environment row whose provider is not configured, is not there.
+    ///
+    /// The default is `true` (a test double that scripts no registry registers what it lists).
+    /// `ToolRegistry` overrides it from [`crate::tools::Registration::Live`]; discovery and the
+    /// server's toolbox seed read it so they cannot enable a name the live inventory would omit.
+    fn is_registered(&self, _name: &str) -> bool {
+        true
+    }
+    /// The CORE names this deployment is configured to declare, before any session membership and
+    /// before the operator's switch (`harness.ts` `visibleCoreTools`).
+    ///
+    /// The default is empty: a test double that registers no core rows has no always-declared view,
+    /// which is what keeps `alreadyAvailable` honest for a mock catalogue made entirely of searchable
+    /// rows.
+    fn configured_core_names(&self, _subagents: &[String]) -> Vec<String> {
+        Vec::new()
+    }
     fn execute(&self, ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome>;
 }
 

@@ -21,11 +21,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use typecrate_harness::contract::{AttachmentKind, ToolAvailabilityState, ToolVisibility};
-use typecrate_harness::ports::{
-    ActionHost, TaskHost, ToolExecCtx, ToolExecOutcome, ToolPolicy, ToolRuntime,
+use typecrate_harness::contract::{
+    AttachmentKind, ToolAvailabilityState, ToolSourceDependency, ToolVisibility,
 };
-use typecrate_harness::tools::{Options, ToolRegistry, catalogue, result};
+use typecrate_harness::ports::{
+    ActionHost, LedgerTool, TaskHost, ToolCallOrigin, ToolDiscovery, ToolExecCtx, ToolExecOutcome,
+    ToolLedger, ToolPolicy, ToolRuntime,
+};
+use typecrate_harness::tools::{Options, ToolRegistry, catalogue, inspect, manage, result};
 
 /// Unique per process AND per test, so a parallel `cargo test` never shares a directory.
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -90,6 +93,26 @@ fn registry() -> std::sync::Arc<ToolRegistry> {
     })
 }
 
+/// The catalogue rows THIS deployment registers, in catalogue order (T15-F3: the management
+/// inventory is the live registry, not the static manifest - a missing-capability row is absent,
+/// while the keyless `search` row is deliberately kept as an unconfigured listing).
+fn live_entries() -> Vec<&'static catalogue::Entry> {
+    let options = Options {
+        web_keys: Default::default(),
+        fetch_enabled: true,
+        downloads_root: None,
+        tool_settings: Default::default(),
+    };
+
+    catalogue::ENTRIES
+        .iter()
+        .filter(|entry| {
+            typecrate_harness::tools::registration_of(&options, entry)
+                != typecrate_harness::tools::Registration::Absent
+        })
+        .collect()
+}
+
 /// Runs one call and returns the outcome, with the fixture's directory as `cwd`.
 async fn call(runtime: &ToolRegistry, name: &str, arguments: Value, cwd: &Path) -> ToolExecOutcome {
     runtime
@@ -103,8 +126,106 @@ async fn call(runtime: &ToolRegistry, name: &str, arguments: Value, cwd: &Path) 
             policy: ToolPolicy::default(),
             action_host: None,
             task_host: None,
+            ledger: None,
+            origin: ToolCallOrigin::Manual,
+            discovery: None,
         })
         .await
+}
+
+/// A port of the production `ports::ToolLedger` seam: the REAL dispatch path answers from it, so
+/// these tests exercise `toolList`/`toolManage` themselves rather than a stand-in for them.
+struct TestLedger {
+    tools: Vec<LedgerTool>,
+}
+
+impl ToolLedger for TestLedger {
+    fn created_tools(&self) -> Vec<LedgerTool> {
+        self.tools.clone()
+    }
+}
+
+/// Wraps created-tool rows in the trait object a `ToolExecCtx` takes.
+fn ledger(tools: Vec<LedgerTool>) -> std::sync::Arc<dyn ToolLedger> {
+    std::sync::Arc::new(TestLedger { tools })
+}
+
+/// Runs one call with a session created-tool ledger attached (the RUN path's shape: a real
+/// session always has one, even when it is empty).
+async fn call_with_ledger(
+    runtime: &ToolRegistry,
+    name: &str,
+    arguments: Value,
+    cwd: &Path,
+    ledger: std::sync::Arc<dyn ToolLedger>,
+) -> ToolExecOutcome {
+    runtime
+        .execute(ToolExecCtx {
+            name: name.to_owned(),
+            arguments,
+            call_id: format!("call-{name}"),
+            session_id: Some("session-1".to_owned()),
+            cwd: cwd.to_path_buf(),
+            signal: CancellationToken::new(),
+            policy: ToolPolicy::default(),
+            action_host: None,
+            task_host: None,
+            ledger: Some(ledger),
+            origin: ToolCallOrigin::Manual,
+            discovery: None,
+        })
+        .await
+}
+
+/// One created-tool ledger row: description/tags/visibility/revision plus whatever body the test
+/// supplies. `enabled` is true because a tool the model just created is enabled
+/// (`harness.ts toolCreate`).
+fn created_tool(name: &str, description: &str) -> LedgerTool {
+    LedgerTool {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        tags: vec!["fixture".to_owned()],
+        visibility: ToolVisibility::Searchable,
+        enabled: true,
+        source_revision: format!("rev-1-{name}"),
+        ..LedgerTool::default()
+    }
+}
+
+/// The `{bytes, form, fetch}` marker both entries emit, spelled once so every expectation states
+/// the same executable envelope.
+fn withheld(operation: &str, name: &str, field: &str, bytes: usize, form: &str) -> Value {
+    json!({
+        "bytes": bytes,
+        "form": form,
+        "fetch": {
+            "tool": "toolManage",
+            "arguments": { "operation": operation, "name": name, "field": field }
+        }
+    })
+}
+
+/// A 40-property schema of ~1 KB each: over the 32,768-byte delivery cap BY ITSELF, so no
+/// assertion depends on the page order accidentally isolating a row.
+fn huge_schema() -> Value {
+    let mut properties = serde_json::Map::new();
+
+    for index in 0..40 {
+        properties.insert(
+            format!("p{index}"),
+            json!({
+                "type": "string",
+                "description": format!("huge field {index} {}", "s".repeat(1_000))
+            }),
+        );
+    }
+
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": [],
+        "additionalProperties": false
+    })
 }
 
 /// The same, with a task host wired in (the `task` pass-through).
@@ -126,6 +247,9 @@ async fn call_with_task(
             policy: ToolPolicy::default(),
             action_host: None,
             task_host: Some(task_host),
+            ledger: None,
+            origin: ToolCallOrigin::Manual,
+            discovery: None,
         })
         .await
 }
@@ -149,6 +273,9 @@ async fn call_with_action(
             policy: ToolPolicy::default(),
             action_host: Some(action_host),
             task_host: None,
+            ledger: None,
+            origin: ToolCallOrigin::Manual,
+            discovery: None,
         })
         .await
 }
@@ -263,8 +390,9 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
     // advertises a capability this server does not have was the defect the audit found.
     let session_hint = "Runs inside a session harness: send a sessionId with the call.";
 
-    // The four core names the runtime stage actually executes (the rest of the group is
-    // catalogued-only), so the split below is a stated set rather than an inference.
+    // The five core names the runtime stage actually executes (the rest of the group is
+    // catalogued-only; T13 added `toolManage`), so the split below is a stated set rather than an
+    // inference.
     let executable_core: Vec<&str> = rows
         .iter()
         .filter(|row| row.group == "Core tools")
@@ -276,7 +404,13 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
 
     assert_eq!(
         executable_core,
-        vec!["toolRequest", "toolList", "tasks", "actionRequest"],
+        vec![
+            "toolRequest",
+            "toolList",
+            "toolManage",
+            "tasks",
+            "actionRequest"
+        ],
         "exactly the core rows this build executes keep the session-bound hint"
     );
 
@@ -324,7 +458,6 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
         stated_only,
         vec![
             "toolRegistry",
-            "toolManage",
             "toolCreate",
             "records",
             "profiles",
@@ -555,6 +688,7 @@ fn declarations_are_catalogue_ordered_and_follow_the_policy() {
         declared: vec!["read".to_owned(), "grep".to_owned()],
         created: vec!["customTool".to_owned()],
         subagents: vec!["summarizer".to_owned()],
+        withheld: Vec::new(),
     };
 
     let declarations = runtime.declarations(&policy);
@@ -1243,6 +1377,53 @@ async fn grep_answers_all_three_output_modes_with_context() {
         )
     );
 
+    // T18-F9: a repeated flag is `Invalid flags` in JavaScript, so it is refused rather than
+    // silently collapsed into one inline flag.
+    let duplicate_flag = call(
+        &runtime,
+        "grep",
+        json!({ "pattern": "x", "flags": "ii" }),
+        &fixture.directory,
+    )
+    .await;
+
+    assert!(!duplicate_flag.ok);
+    assert_eq!(
+        duplicate_flag.error.as_deref(),
+        Some(
+            "Tool \"grep\" failed: grep flags repeats the \"i\" flag; a JavaScript flag letter \
+             may appear at most once (got \"ii\")."
+        )
+    );
+
+    // THE ENGINE IS RUST'S `regex`, NOT V8 (stated in knowledge.md / docs/parity.md): lookaround and
+    // backreferences are unsupported, so the call FAILS with the engine's parse error instead of
+    // matching something subtly different. This is a deliberate, documented delta.
+    for javascript_only in ["(?=x)", "(?<=x)", "(x)\\1"] {
+        let refused = call(
+            &runtime,
+            "grep",
+            json!({ "pattern": javascript_only }),
+            &fixture.directory,
+        )
+        .await;
+
+        assert!(
+            !refused.ok,
+            "`{javascript_only}` cannot compile on the Rust engine"
+        );
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(&format!(
+                    "Tool \"grep\" failed: grep could not compile pattern \"{javascript_only}\": regex parse error:"
+                ))),
+            "the refusal names the pattern and the parser: {:?}",
+            refused.error
+        );
+    }
+
     // Every letter TS admits is admitted here, including the ones that change nothing for
     // a per-line test (`d`, `v`), so a ripgrep-trained caller is not punished for them.
     for flags in ["d", "g", "i", "m", "s", "u", "y", "v", "gi"] {
@@ -1807,114 +1988,329 @@ async fn the_counting_search_and_condensing_tools_answer_their_documents() {
 }
 
 #[tokio::test]
-async fn tool_list_and_tool_request_answer_from_the_catalogue_and_the_policy() {
+async fn tool_list_pages_the_live_registry_by_name_and_description() {
     let runtime = registry();
-    let fixture = Fixture::new("discovery");
+    let fixture = Fixture::new("tool-list");
+    let registry_names: Vec<&str> = live_entries().iter().map(|entry| entry.name).collect();
 
-    let listed = runtime
+    // THE NAMES-ONLY PROJECTION: the whole roster in one page, each row exactly `{name}` - no
+    // empty description string to skip over, no marker, and no second call needed.
+    let names_only = call(
+        &runtime,
+        "toolList",
+        json!({ "fields": "name", "limit": 100 }),
+        &fixture.directory,
+    )
+    .await;
+    assert!(names_only.ok, "{names_only:?}");
+
+    let names_document: Value = serde_json::from_str(&names_only.content).expect("JSON");
+    let expected_rows: Vec<Value> = registry_names
+        .iter()
+        .map(|name| json!({ "name": name }))
+        .collect();
+
+    assert_eq!(
+        names_document,
+        json!({
+            "tools": expected_rows,
+            "page": { "offset": 0, "limit": 100, "hasMore": false }
+        })
+    );
+    assert!(inspect::payload_bytes(&names_document) <= manage::TOOL_LIST_PAGE_BUDGET_BYTES);
+
+    // THE DEFAULT PAGE is registration order and only `name` + `description`. The envelope says
+    // which bound ended it (`budgetTruncated` only when the 24 KiB byte cap did) and where to
+    // resume; the walk below proves the cursor never skips a row either way.
+    let default_page = call(&runtime, "toolList", json!({}), &fixture.directory).await;
+    assert!(default_page.ok);
+
+    let default_document: Value = serde_json::from_str(&default_page.content).expect("JSON");
+    let carried = default_document["tools"]
+        .as_array()
+        .expect("a page")
+        .clone();
+
+    assert!(!carried.is_empty());
+    assert!(carried.len() <= manage::TOOL_LIST_DEFAULT_LIMIT);
+    assert_eq!(default_document["page"]["offset"], json!(0));
+    assert_eq!(
+        default_document["page"]["limit"],
+        json!(manage::TOOL_LIST_DEFAULT_LIMIT)
+    );
+    assert_eq!(default_document["page"]["hasMore"], json!(true));
+    assert_eq!(
+        default_document["page"]["nextOffset"],
+        json!(carried.len()),
+        "the cursor is the index AFTER the last row actually carried"
+    );
+    assert_eq!(
+        default_document["page"].get("budgetTruncated").is_some(),
+        carried.len() < manage::TOOL_LIST_DEFAULT_LIMIT,
+        "budgetTruncated means the BYTE CAP ended the page, never `limit`"
+    );
+    assert!(inspect::payload_bytes(&default_document) <= manage::TOOL_LIST_PAGE_BUDGET_BYTES);
+
+    for (row, name) in carried.iter().zip(registry_names.iter()) {
+        let entry = catalogue::find(name).expect("a catalogue row");
+        let keys: Vec<&str> = row
+            .as_object()
+            .expect("a row")
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        assert_eq!(keys, vec!["name", "description"]);
+        assert_eq!(row["name"], json!(name));
+        assert_eq!(row["description"], json!(entry.description));
+    }
+
+    // THE WALK: following `nextOffset` (never `offset + limit`) reaches every row exactly once, in
+    // registration order, with a strictly advancing cursor and no silent gap.
+    let mut walked: Vec<String> = Vec::new();
+    let mut offset = 0_usize;
+    let mut pages = 0_usize;
+
+    loop {
+        let page = call(
+            &runtime,
+            "toolList",
+            json!({ "offset": offset, "limit": 7 }),
+            &fixture.directory,
+        )
+        .await;
+        assert!(page.ok, "{page:?}");
+
+        let document: Value = serde_json::from_str(&page.content).expect("JSON");
+        assert!(inspect::payload_bytes(&document) <= manage::TOOL_LIST_PAGE_BUDGET_BYTES);
+        assert_eq!(document["page"]["offset"], json!(offset));
+
+        for row in document["tools"].as_array().expect("rows") {
+            walked.push(row["name"].as_str().expect("a name").to_owned());
+        }
+
+        if document["page"]["hasMore"] != json!(true) {
+            assert!(
+                document["page"].get("nextOffset").is_none(),
+                "a terminal page has no cursor"
+            );
+            break;
+        }
+
+        let next = document["page"]["nextOffset"]
+            .as_u64()
+            .expect("a cursor")
+            .try_into()
+            .expect("a row index");
+        assert!(next > offset, "the cursor must advance");
+        offset = next;
+        pages += 1;
+        assert!(pages <= live_entries().len(), "the walk must terminate");
+    }
+
+    assert_eq!(walked, registry_names);
+
+    // AN OFFSET PAST THE END is a terminal empty page whose `offset` reports the clamped start.
+    let past = call(
+        &runtime,
+        "toolList",
+        json!({ "offset": 999 }),
+        &fixture.directory,
+    )
+    .await;
+    let past_document: Value = serde_json::from_str(&past.content).expect("JSON");
+
+    assert_eq!(
+        past_document,
+        json!({
+            "tools": [],
+            "page": {
+                "offset": live_entries().len(),
+                "limit": manage::TOOL_LIST_DEFAULT_LIMIT,
+                "hasMore": false
+            }
+        })
+    );
+}
+
+/// The discovery seam's test double: it answers one fixed document and records what it was asked,
+/// so the registry's half of the contract (the missing-session refusal, the manual/model split and
+/// the launch gate) is pinned without a store. The STATE matrix lives in `tests/discovery.rs`.
+struct TestDiscovery {
+    document: Value,
+    refusal: Option<String>,
+    withheld: bool,
+    seen: std::sync::Mutex<Vec<Value>>,
+}
+
+impl TestDiscovery {
+    fn new(document: Value) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            document,
+            refusal: None,
+            withheld: false,
+            seen: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl ToolDiscovery for TestDiscovery {
+    fn request(&self, parameters: &Value) -> Result<Value, String> {
+        self.seen
+            .lock()
+            .expect("the argument log is uncontended")
+            .push(parameters.clone());
+
+        Ok(self.document.clone())
+    }
+
+    fn call_refusal(&self, _name: &str) -> Option<String> {
+        self.refusal.clone()
+    }
+
+    fn is_withheld(&self, _name: &str) -> bool {
+        self.withheld
+    }
+}
+
+/// Runs one call through a chosen door with a discovery seam attached.
+async fn call_with_discovery(
+    runtime: &ToolRegistry,
+    name: &str,
+    arguments: Value,
+    origin: ToolCallOrigin,
+    discovery: std::sync::Arc<dyn ToolDiscovery>,
+) -> ToolExecOutcome {
+    runtime
         .execute(ToolExecCtx {
-            name: "toolList".to_owned(),
-            arguments: json!({}),
-            call_id: "call-list".to_owned(),
+            name: name.to_owned(),
+            arguments,
+            call_id: format!("call-{name}"),
             session_id: Some("session-1".to_owned()),
-            cwd: fixture.directory.clone(),
+            cwd: std::env::current_dir().unwrap_or_default(),
             signal: CancellationToken::new(),
-            policy: ToolPolicy {
-                declared: vec!["read".to_owned(), "grep".to_owned()],
-                enabled: vec!["shell".to_owned()],
-                created: vec![],
-                subagents: vec![],
-            },
+            policy: ToolPolicy::default(),
             action_host: None,
             task_host: None,
+            ledger: None,
+            origin,
+            discovery: Some(discovery),
         })
-        .await;
-    let entries: Value = serde_json::from_str(&listed.content).expect("JSON");
-    let names: Vec<&str> = entries
-        .as_array()
-        .expect("an array")
-        .iter()
-        .filter_map(|entry| entry.get("name").and_then(Value::as_str))
-        .collect();
+        .await
+}
 
-    assert_eq!(
-        entries.as_array().expect("an array")[0]["description"],
-        json!(catalogue::find("toolRequest").expect("row").description)
-    );
-    assert!(names.contains(&"read"));
-    assert!(names.contains(&"shell"));
-    assert!(names.contains(&"tasks"));
+#[tokio::test]
+async fn tool_request_requires_a_session_and_delegates_to_the_session_seam() {
+    let runtime = registry();
 
-    let requested = call(
+    // NO SESSION: the reference's entry needs `context.harness`, and the global route refuses the
+    // session-bound row with a 403 before the runtime is reached (`toolRequest.tool.ts:72-77`);
+    // a direct runtime call answers the same fact as a readable rejection.
+    let orphan = call(
         &runtime,
         "toolRequest",
-        json!({ "names": ["files"], "tags": ["git", "diff"], "regex": "^shell$" }),
-        &fixture.directory,
+        json!({ "tags": ["files"] }),
+        &std::env::current_dir().unwrap_or_default(),
     )
     .await;
-    let document: Value = serde_json::from_str(&requested.content).expect("JSON");
-    let tools: Vec<&str> = document["tools"]
-        .as_array()
-        .expect("an array")
-        .iter()
-        .filter_map(|entry| entry.get("name").and_then(Value::as_str))
-        .collect();
 
-    // Ranked by each row's STRONGEST criterion (`discovery.ts:373-378`): the exact requested
-    // name first (in the caller's own order), then the regex hit, then the tag-only match.
-    assert_eq!(tools, vec!["files", "shell", "gitDiff"]);
-    assert_eq!(document["matched"], json!(3));
-    assert_eq!(document["remaining"], json!(0));
-    assert!(
-        document["enabled"]
-            .as_array()
-            .expect("an array")
-            .contains(&json!("files"))
-    );
-    assert!(
-        document["availableTags"]
-            .as_array()
-            .expect("a vocabulary")
-            .contains(&json!("files"))
+    assert!(!orphan.ok);
+    assert_eq!(orphan.duration_ms, 0);
+    assert_eq!(
+        orphan.content,
+        "toolRequest needs a session harness, and this call has none. Send the call through a session's tool route."
     );
 
-    // A capability the run ALREADY has is reported, not enabled.
-    let already = call(
+    // WITH THE SEAM: the body hands the arguments over and returns the seam's document verbatim.
+    let discovery = TestDiscovery::new(json!({
+        "enabled": ["files"],
+        "tools": [{"name": "files", "description": "List files.", "tags": ["files", "list"]}],
+        "matched": 1,
+        "omitted": 0
+    }));
+    let answered = call_with_discovery(
         &runtime,
         "toolRequest",
-        json!({ "names": ["read"] }),
-        &fixture.directory,
+        json!({ "tags": ["files"] }),
+        ToolCallOrigin::Manual,
+        discovery.clone(),
     )
     .await;
-    let already_document: Value = serde_json::from_str(&already.content).expect("JSON");
+    let document: Value = serde_json::from_str(&answered.content).expect("JSON");
 
-    assert_eq!(already_document["tools"], json!([]));
+    assert!(answered.ok, "{}", answered.content);
+    assert_eq!(document["enabled"], json!(["files"]));
     assert_eq!(
-        already_document["alreadyAvailable"][0]["name"],
-        json!("read")
+        discovery
+            .seen
+            .lock()
+            .expect("the argument log is uncontended")
+            .as_slice(),
+        &[json!({ "tags": ["files"] })]
     );
-    assert!(
-        !already_document["enabled"]
-            .as_array()
-            .expect("an array")
-            .contains(&json!("read"))
-    );
+}
 
-    let limited = call(
+#[tokio::test]
+async fn the_launch_gate_refuses_a_model_call_and_the_manual_door_bypasses_it() {
+    let runtime = registry();
+
+    // A MODEL call reads the conversation switch / capped set (`harness.ts:13120-13123`).
+    let seam = std::sync::Arc::new(TestDiscovery {
+        document: Value::Null,
+        refusal: Some(
+            "Tool \"shell\" is switched off for this conversation by its user. Calling toolRequest will not find it and asking again will not change this answer."
+                .to_owned(),
+        ),
+        withheld: false,
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let refused = call_with_discovery(
         &runtime,
-        "toolRequest",
-        json!({ "regex": "^t", "limit": 2 }),
-        &fixture.directory,
+        "shell",
+        json!({ "command": "echo hi" }),
+        ToolCallOrigin::Model,
+        seam.clone(),
     )
     .await;
-    let limited_document: Value = serde_json::from_str(&limited.content).expect("JSON");
 
+    assert!(!refused.ok);
+    assert_eq!(refused.duration_ms, 0, "a refused launch executed nothing");
     assert_eq!(
-        limited_document["tools"].as_array().expect("a page").len(),
-        2
+        refused.content,
+        "Tool \"shell\" is switched off for this conversation by its user. Calling toolRequest will not find it and asking again will not change this answer."
     );
-    assert_eq!(limited_document["truncated"], json!(true));
-    assert!(limited_document["remaining"].as_u64().expect("a count") > 0);
+
+    // The SAME call through the operator door runs: `harness.executeTool` and the REST execution
+    // routes bypass discovery by design (`harness.ts:13116-13119`).
+    let executed = call_with_discovery(
+        &runtime,
+        "shell",
+        json!({ "command": "echo hi" }),
+        ToolCallOrigin::Manual,
+        seam,
+    )
+    .await;
+
+    assert!(executed.ok, "{}", executed.content);
+    assert!(executed.content.contains("hi"));
+
+    // And a withheld `toolRequest` removes the discovery pointer from the unknown-tool sentence: the
+    // model must not be told to call a name this conversation switched off (`harness.ts:13053-13060`).
+    let withheld = std::sync::Arc::new(TestDiscovery {
+        document: Value::Null,
+        refusal: None,
+        withheld: true,
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let unknown =
+        call_with_discovery(&runtime, "nope", json!({}), ToolCallOrigin::Model, withheld).await;
+
+    assert!(!unknown.ok);
+    assert!(
+        !unknown.content.contains("Call toolRequest"),
+        "{}",
+        unknown.content
+    );
 }
 
 #[tokio::test]
@@ -2019,7 +2415,6 @@ async fn a_catalogued_only_tool_fails_well_formed_and_never_panics() {
 
     for name in [
         "toolRegistry",
-        "toolManage",
         "toolCreate",
         "profiles",
         "chapters",
@@ -2587,4 +2982,1689 @@ async fn a_glob_whose_patterns_fill_the_delivery_budget_is_refused_not_emptied()
         !outcome.content.contains("never-created"),
         "the walk never ran, so the doomed call never paid for it: {refusal}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// toolManage's READ surface (T13): list / details / source / path over the
+// static catalogue plus the session's created-tool ledger, and the bounded
+// inspection contract both entries share (D1/D2).
+// ---------------------------------------------------------------------------
+
+/// The details row of one catalogue entry, spelled from the table itself so the expectation is
+/// derived from the catalogue rather than echoed from the call under test.
+fn catalogue_details(entry: &typecrate_harness::tools::catalogue::Entry, enabled: bool) -> Value {
+    json!({
+        "name": entry.name,
+        "description": entry.description,
+        "tags": entry.tags,
+        "visibility": entry.visibility,
+        "enabled": enabled,
+        "hasSource": false,
+        "parameters": serde_json::from_str::<Value>(entry.parameters_json).expect("the schema parses"),
+    })
+}
+
+#[tokio::test]
+async fn tool_manage_lists_details_rows_and_inspects_one_registration() {
+    let runtime = registry();
+    let fixture = Fixture::new("tool-manage-read");
+
+    // `list` answers a page of DETAILS rows in registration order: five by default, because a
+    // details row carries the whole argument schema.
+    let listed = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "list" }),
+        &fixture.directory,
+    )
+    .await;
+    assert!(listed.ok, "{listed:?}");
+
+    let listed_document: Value = serde_json::from_str(&listed.content).expect("JSON");
+    let rows = listed_document["tools"].as_array().expect("rows");
+    let names: Vec<&str> = rows
+        .iter()
+        .map(|row| row["name"].as_str().expect("a name"))
+        .collect();
+
+    assert_eq!(
+        names,
+        live_entries()[..manage::TOOL_MANAGE_LIST_DEFAULT_LIMIT]
+            .iter()
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        listed_document["page"],
+        json!({ "offset": 0, "limit": 5, "hasMore": true, "nextOffset": 5 })
+    );
+
+    // A page row is NOT a projection: it equals the `details` answer for the same name, key for key.
+    let details = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "actionRequest" }),
+        &fixture.directory,
+    )
+    .await;
+    assert!(details.ok, "{details:?}");
+
+    let details_document: Value = serde_json::from_str(&details.content).expect("JSON");
+    let entry = catalogue::find("actionRequest").expect("a catalogue row");
+
+    assert_eq!(rows[4], details_document);
+    assert_eq!(details_document, catalogue_details(entry, false));
+    // A SMALL answer is BYTE FOR BYTE the unbounded row: the content string is the value's own
+    // compact serialization, with no marker and no extra key.
+    assert_eq!(details.content, details_document.to_string());
+
+    // The largest registered details row still fits the delivery cap here (`toolManage`), so it is
+    // returned whole. A marker on this row would mean the budget started withholding content that
+    // fits.
+    let large = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "toolManage" }),
+        &fixture.directory,
+    )
+    .await;
+    let large_document: Value = serde_json::from_str(&large.content).expect("JSON");
+    let large_entry = catalogue::find("toolManage").expect("a catalogue row");
+
+    assert_eq!(large_document, catalogue_details(large_entry, false));
+    assert!(large_document.get("fieldsWithheld").is_none());
+    assert!(inspect::payload_bytes(&large_document) <= 32_768);
+
+    // A core-visibility row is usable whatever the enabled set says.
+    let core = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "toolRequest" }),
+        &fixture.directory,
+    )
+    .await;
+    let core_document: Value = serde_json::from_str(&core.content).expect("JSON");
+    assert_eq!(core_document["enabled"], json!(true));
+
+    // An unknown name is the toolbox's own sentence, naming the operation that lists what exists.
+    let unknown = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "definitelyNotATool" }),
+        &fixture.directory,
+    )
+    .await;
+    assert!(!unknown.ok);
+    assert_eq!(
+        unknown.error.as_deref(),
+        Some(
+            "Tool \"toolManage\" failed: Tool \"definitelyNotATool\" is not registered in this harness. Use operation \"list\" for the inventory."
+        )
+    );
+
+    // A catalogue row was registered from a PREPARED DEFINITION: no capture exists here, and the
+    // answer says so instead of fabricating bytes.
+    let source = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "source", "name": "shell" }),
+        &fixture.directory,
+    )
+    .await;
+    assert!(!source.ok);
+    assert_eq!(
+        source.error.as_deref(),
+        Some(
+            "Tool \"toolManage\" failed: Tool \"shell\" has no editable source revision. It was registered from a prepared definition; configure a source entry or create/update one first."
+        )
+    );
+
+    // `path` reports the configured folder fence honestly: this build configures none, so the list
+    // is empty and nothing is invented.
+    let path = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "path" }),
+        &fixture.directory,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&path.content).expect("JSON"),
+        json!({ "folders": [] })
+    );
+
+    let named_path = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "path", "name": "shell" }),
+        &fixture.directory,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&named_path.content).expect("JSON"),
+        json!({ "folders": [], "name": "shell" })
+    );
+}
+
+#[tokio::test]
+async fn the_management_inventory_reports_only_live_registrations() {
+    let runtime = registry();
+    let fixture = Fixture::new("live-inventory");
+
+    // THE INVENTORY IS THE LIVE REGISTRY (T15-F3): every row this deployment registers, in
+    // registration order - no missing-capability row, no invented row.
+    let listed = call(
+        &runtime,
+        "toolList",
+        json!({ "fields": "name", "limit": 100 }),
+        &fixture.directory,
+    )
+    .await;
+    assert!(listed.ok, "{listed:?}");
+
+    let document: Value = serde_json::from_str(&listed.content).expect("JSON");
+    let names: Vec<&str> = document["tools"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row["name"].as_str().expect("a name"))
+        .collect();
+
+    assert_eq!(
+        names,
+        live_entries()
+            .iter()
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>()
+    );
+    for absent in [
+        "delegate",
+        "threadRead",
+        "threadList",
+        "toolCreate",
+        "records",
+    ] {
+        assert!(!names.contains(&absent), "{absent} is not registered here");
+    }
+    assert!(
+        names.contains(&"timeNow"),
+        "an executable control is present"
+    );
+
+    // A never-registered name answers the toolbox's unknown-name sentence, exactly like a name the
+    // catalogue never held: `details` reads the LIVE registry, not the static table.
+    for absent in ["delegate", "threadRead", "threadList"] {
+        let refusal = call(
+            &runtime,
+            "toolManage",
+            json!({ "operation": "details", "name": absent }),
+            &fixture.directory,
+        )
+        .await;
+
+        assert!(!refusal.ok, "{absent} must not answer a details row");
+
+        let expected = format!(
+            "Tool \"toolManage\" failed: Tool \"{absent}\" is not registered in this harness. Use operation \"list\" for the inventory."
+        );
+
+        assert_eq!(refusal.error.as_deref(), Some(expected.as_str()));
+    }
+
+    // `search` is DELIBERATELY listed but unconfigured (this deployment has no credential): the row
+    // keeps its explicit availability state and reports `enabled: false`, so it cannot read as
+    // callable (T15-F3).
+    let search = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "search" }),
+        &fixture.directory,
+    )
+    .await;
+    assert!(search.ok, "{search:?}");
+
+    let search_document: Value = serde_json::from_str(&search.content).expect("JSON");
+    let search_entry = catalogue::find("search").expect("a catalogue row");
+
+    assert_eq!(
+        search_document,
+        json!({
+            "name": "search",
+            "description": search_entry.description,
+            "tags": search_entry.tags,
+            "visibility": "core",
+            "enabled": false,
+            "hasSource": false,
+            "parameters": serde_json::from_str::<Value>(search_entry.parameters_json).expect("the schema parses"),
+            "availability": {
+                "state": "unconfigured",
+                "environment": ["EXA_API_KEY", "TAVILY_API_KEY", "LINKUP_API_KEY"],
+                "hint": "Web search is not configured on this server. Set EXA_API_KEY, TAVILY_API_KEY or LINKUP_API_KEY in packages/underload/harness/.env (or the process environment) and restart the harness server.",
+            },
+        })
+    );
+
+    // An EXECUTABLE control is still enabled: the rule is per-registration, not "everything off".
+    let read = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "read" }),
+        &fixture.directory,
+    )
+    .await;
+    let read_document: Value = serde_json::from_str(&read.content).expect("JSON");
+
+    assert_eq!(read_document["enabled"], json!(true));
+    assert!(read_document.get("availability").is_none());
+}
+
+#[tokio::test]
+async fn the_management_schemas_reject_invalid_arguments_instead_of_clamping_them() {
+    let runtime = registry();
+    let fixture = Fixture::new("management-schema");
+
+    // Every case is a REAL dispatch through `ToolRegistry::execute`, so validation, the body and the
+    // rejected/never-executed classification are all exercised (T15-F4).
+    let cases = [
+        (
+            "toolList",
+            json!({ "offset": -1 }),
+            "Tool \"toolList\" received arguments that do not match its schema: property \"offset\" must be at least 0 (got -1).",
+        ),
+        (
+            "toolList",
+            json!({ "limit": 2.5 }),
+            "Tool \"toolList\" received arguments that do not match its schema: property \"limit\" must be an integer (got 2.5).",
+        ),
+        (
+            "toolList",
+            json!({ "limit": 0 }),
+            "Tool \"toolList\" received arguments that do not match its schema: property \"limit\" must be at least 1 (got 0).",
+        ),
+        (
+            "toolList",
+            json!({ "limit": 101 }),
+            "Tool \"toolList\" received arguments that do not match its schema: property \"limit\" must be at most 100 (got 101).",
+        ),
+        (
+            "toolList",
+            json!({ "fields": "names" }),
+            "Tool \"toolList\" received arguments that do not match its schema: property \"fields\" must be one of \"name\", \"name+description\" (got \"names\").",
+        ),
+        (
+            "toolList",
+            json!({ "offset": "0" }),
+            "Tool \"toolList\" received arguments that do not match its schema: property \"offset\" must be an integer (got \"0\").",
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "enable" }),
+            "Tool \"toolManage\" received arguments that do not match its schema: property \"operation\" must be one of \"list\", \"details\", \"source\", \"path\", \"create\", \"update\", \"reload\" (got \"enable\").",
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "startByte": "0" }),
+            "Tool \"toolManage\" received arguments that do not match its schema: property \"startByte\" must be an integer (got \"0\").",
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "startByte": -1 }),
+            "Tool \"toolManage\" received arguments that do not match its schema: property \"startByte\" must be at least 0 (got -1).",
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "maxBytes": 0 }),
+            "Tool \"toolManage\" received arguments that do not match its schema: property \"maxBytes\" must be at least 1 (got 0).",
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "maxBytes": 65_537 }),
+            "Tool \"toolManage\" received arguments that do not match its schema: property \"maxBytes\" must be at most 65536 (got 65537).",
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "extra": 1 }),
+            "Tool \"toolManage\" received arguments that do not match its schema: unknown property \"extra\".",
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "create", "persist": "disk" }),
+            "Tool \"toolManage\" received arguments that do not match its schema: property \"persist\" must be one of \"folder\", \"runtime\" (got \"disk\").",
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "create", "dependencies": [{ "path": "helper.ts" }] }),
+            "Tool \"toolManage\" received arguments that do not match its schema: missing required property \"dependencies[0].text\".",
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "create", "dependencies": [{ "path": "helper.ts", "text": "x", "extra": 1 }] }),
+            "Tool \"toolManage\" received arguments that do not match its schema: unknown property \"dependencies[0].extra\".",
+        ),
+    ];
+
+    for (name, arguments, expected) in cases {
+        let outcome = call(&runtime, name, arguments.clone(), &fixture.directory).await;
+
+        assert!(!outcome.ok, "{name} {arguments}: must be rejected");
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some(expected),
+            "{name} {arguments}"
+        );
+        assert_eq!(
+            outcome.duration_ms, 0,
+            "a schema rejection never executed, so it reports no span"
+        );
+    }
+
+    // The invalid supplied values above are NOT clamped into a legal page/window: a genuinely
+    // omitted field still gets its documented default, which is the only default this gate leaves
+    // reachable.
+    let defaulted = call(&runtime, "toolList", json!({}), &fixture.directory).await;
+    let document: Value = serde_json::from_str(&defaulted.content).expect("JSON");
+
+    assert_eq!(
+        document["page"]["limit"],
+        json!(manage::TOOL_LIST_DEFAULT_LIMIT)
+    );
+    assert_eq!(document["page"]["offset"], json!(0));
+}
+
+/// T21-A1: the reserved per-call `async` switch is stripped before the management schema gate, so
+/// `additionalProperties:false` cannot reject a legal wrapper. The answer is byte-identical to the
+/// same call without the switch, and a non-boolean value is the reference's readable type refusal.
+#[tokio::test]
+async fn the_reserved_async_switch_is_stripped_before_management_validation() {
+    let runtime = registry();
+    let fixture = Fixture::new("management-async");
+
+    let pairs = [
+        (
+            "toolList",
+            json!({ "limit": 2, "async": true }),
+            json!({ "limit": 2 }),
+        ),
+        ("toolList", json!({ "async": false }), json!({})),
+        (
+            "toolManage",
+            json!({ "operation": "list", "limit": 2, "async": true }),
+            json!({ "operation": "list", "limit": 2 }),
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "async": false }),
+            json!({ "operation": "details", "name": "read" }),
+        ),
+    ];
+
+    for (name, with_switch, without) in pairs {
+        let supplied = call(&runtime, name, with_switch.clone(), &fixture.directory).await;
+        let plain = call(&runtime, name, without.clone(), &fixture.directory).await;
+
+        assert!(
+            supplied.ok,
+            "{name} {with_switch}: {}",
+            supplied.error.unwrap_or_default()
+        );
+        assert_eq!(
+            supplied.content, plain.content,
+            "{name}: the reserved switch changes no observable answer"
+        );
+        assert_eq!(supplied.panels, plain.panels);
+        assert_eq!(supplied.media, plain.media);
+    }
+
+    let bad_type = call(
+        &runtime,
+        "toolList",
+        json!({ "async": "yes" }),
+        &fixture.directory,
+    )
+    .await;
+
+    assert!(!bad_type.ok);
+    assert_eq!(
+        bad_type.error.as_deref(),
+        Some(
+            "Tool \"toolList\" received arguments that do not match its schema: property \"async\" must be a boolean (true for async, false for sync); received \"yes\"."
+        )
+    );
+    assert_eq!(bad_type.duration_ms, 0);
+}
+
+/// T21-A2: a JSON number with a zero fraction is an integer exactly as `Number.isInteger` says -
+/// `2.0`, `0.0`, `1e2`, `-0.0` - and behaves as its integer value on every paging/window field.
+/// `2.5` remains a rejection, and a huge/exponent value is refused by the DECLARED range without a
+/// precision-unsafe cast.
+#[tokio::test]
+async fn integral_json_numbers_behave_as_their_integer_values() {
+    let runtime = registry();
+    let fixture = Fixture::new("management-integral");
+
+    let pairs = [
+        (
+            "toolList",
+            json!({ "limit": 2.0, "offset": 1e0 }),
+            json!({ "limit": 2, "offset": 1 }),
+        ),
+        ("toolList", json!({ "offset": -0.0 }), json!({})),
+        (
+            "toolManage",
+            json!({ "operation": "list", "limit": 2.0, "offset": 0.0 }),
+            json!({ "operation": "list", "limit": 2, "offset": 0 }),
+        ),
+        (
+            "toolManage",
+            json!({
+                "operation": "details",
+                "name": "read",
+                "field": "description",
+                "startByte": 2.0,
+                "maxBytes": 1e1
+            }),
+            json!({
+                "operation": "details",
+                "name": "read",
+                "field": "description",
+                "startByte": 2,
+                "maxBytes": 10
+            }),
+        ),
+    ];
+
+    for (name, integral, plain) in pairs {
+        let numeric = call(&runtime, name, integral.clone(), &fixture.directory).await;
+        let integer = call(&runtime, name, plain.clone(), &fixture.directory).await;
+
+        assert!(
+            numeric.ok,
+            "{name} {integral}: {}",
+            numeric.error.unwrap_or_default()
+        );
+        assert_eq!(
+            numeric.content, integer.content,
+            "{name}: 2.0 must behave as 2, 1e0 as 1, -0.0 as 0"
+        );
+    }
+
+    // Fractional values are still integers' opposites.
+    for (name, body) in [
+        ("toolList", json!({ "limit": 2.5 })),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "startByte": 2.5 }),
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "maxBytes": 1.5 }),
+        ),
+    ] {
+        let refused = call(&runtime, name, body.clone(), &fixture.directory).await;
+
+        assert!(!refused.ok, "{name} {body} is not an integer");
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("must be an integer")),
+            "{name} {body}: {:?}",
+            refused.error
+        );
+    }
+
+    // The range runs AFTER the integral test and never casts the value through a lossy integer.
+    let u64_max = json!(u64::MAX);
+    let i64_min = json!(i64::MIN);
+    let huge = json!(1e300);
+    let cases = vec![
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "maxBytes": 65_537.0 }),
+            "Tool \"toolManage\" received arguments that do not match its schema: property \"maxBytes\" must be at most 65536 (got 65537.0).".to_owned(),
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "maxBytes": u64_max.clone() }),
+            format!(
+                "Tool \"toolManage\" received arguments that do not match its schema: property \"maxBytes\" must be at most 65536 (got {u64_max})."
+            ),
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "maxBytes": i64_min.clone() }),
+            format!(
+                "Tool \"toolManage\" received arguments that do not match its schema: property \"maxBytes\" must be at least 1 (got {i64_min})."
+            ),
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "maxBytes": huge.clone() }),
+            format!(
+                "Tool \"toolManage\" received arguments that do not match its schema: property \"maxBytes\" must be at most 65536 (got {huge})."
+            ),
+        ),
+        (
+            "toolList",
+            json!({ "limit": huge.clone() }),
+            format!(
+                "Tool \"toolList\" received arguments that do not match its schema: property \"limit\" must be at most 100 (got {huge})."
+            ),
+        ),
+        (
+            "toolManage",
+            json!({ "operation": "details", "name": "read", "field": "description", "maxBytes": -0.0 }),
+            "Tool \"toolManage\" received arguments that do not match its schema: property \"maxBytes\" must be at least 1 (got -0.0).".to_owned(),
+        ),
+    ];
+
+    for (name, body, expected) in cases {
+        let refused = call(&runtime, name, body.clone(), &fixture.directory).await;
+
+        assert!(!refused.ok, "{name} {body}");
+        assert_eq!(
+            refused.error.as_deref(),
+            Some(expected.as_str()),
+            "{name} {body}"
+        );
+    }
+}
+
+/// T21-A3/A4: the unknown-tool sentence lists the ACTUAL declarations of this call. A deny removes
+/// a static and a created name; the session's created names join the list through the same switch;
+/// an empty declaration set answers the reference's `none`, never the whole static catalogue.
+#[tokio::test]
+async fn the_unknown_tool_sentence_names_only_current_declarations() {
+    let fixture = Fixture::new("unknown-declarations");
+    let root = fixture.directory.clone();
+    let settings_handle = typecrate_harness::tools::settings::ToolSettings::at(&root);
+
+    let (denied, _) = typecrate_harness::tools::settings::set_enabled(&root, "shell", false);
+    assert_eq!(denied, vec!["shell".to_owned()]);
+    let (denied, _) = typecrate_harness::tools::settings::set_enabled(&root, "toolCreated", false);
+    assert_eq!(denied, vec!["shell".to_owned(), "toolCreated".to_owned()]);
+
+    let runtime = ToolRegistry::with_options(Options {
+        web_keys: Default::default(),
+        fetch_enabled: true,
+        downloads_root: None,
+        tool_settings: settings_handle,
+    });
+    let policy = ToolPolicy {
+        declared: vec!["read".to_owned()],
+        enabled: vec!["shell".to_owned(), "timeNow".to_owned()],
+        created: vec!["toolCreated".to_owned(), "toolLiveCreated".to_owned()],
+        subagents: Vec::new(),
+        withheld: Vec::new(),
+    };
+
+    let outcome = runtime
+        .execute(ToolExecCtx {
+            name: "ghostTool".to_owned(),
+            arguments: json!({}),
+            call_id: "call-ghost".to_owned(),
+            session_id: Some("session-1".to_owned()),
+            cwd: root.clone(),
+            signal: CancellationToken::new(),
+            policy: policy.clone(),
+            action_host: None,
+            task_host: None,
+            ledger: None,
+            origin: ToolCallOrigin::Model,
+            discovery: None,
+        })
+        .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some(
+            "Tool \"ghostTool\" is not registered. Available tools: edit, fetch, glob, grep, read, tasks, timeNow, toolLiveCreated, toolRequest, write. Call toolRequest with capability tags to search the catalogue."
+        ),
+        "the denied shell/toolCreated and every non-declared catalogue row are absent"
+    );
+
+    // A bare runtime (no policy grants, default deployment options) still lists only the core
+    // declarations this registry would actually offer - never the static table with delegate,
+    // thread controls or missing capabilities.
+    let bare = registry();
+    let none = bare
+        .execute(ToolExecCtx {
+            name: "ghostTool".to_owned(),
+            arguments: json!({}),
+            call_id: "call-bare".to_owned(),
+            session_id: Some("session-1".to_owned()),
+            cwd: fixture.directory.clone(),
+            signal: CancellationToken::new(),
+            policy: ToolPolicy::default(),
+            action_host: None,
+            task_host: None,
+            ledger: None,
+            origin: ToolCallOrigin::Model,
+            discovery: None,
+        })
+        .await;
+
+    assert!(!none.ok);
+    assert_eq!(
+        none.error.as_deref(),
+        Some(
+            "Tool \"ghostTool\" is not registered. Available tools: edit, fetch, glob, grep, read, tasks, toolRequest, write. Call toolRequest with capability tags to search the catalogue."
+        )
+    );
+
+    // Every callable name withheld: the sentence says `none` (the reference's `|| 'none'`).
+    let all_withheld = veccore_withheld();
+    let no_tools = bare
+        .execute(ToolExecCtx {
+            name: "ghostTool".to_owned(),
+            arguments: json!({}),
+            call_id: "call-none".to_owned(),
+            session_id: Some("session-1".to_owned()),
+            cwd: fixture.directory.clone(),
+            signal: CancellationToken::new(),
+            policy: ToolPolicy {
+                withheld: all_withheld,
+                ..ToolPolicy::default()
+            },
+            action_host: None,
+            task_host: None,
+            ledger: None,
+            origin: ToolCallOrigin::Model,
+            discovery: None,
+        })
+        .await;
+
+    assert!(!no_tools.ok);
+    assert_eq!(
+        no_tools.error.as_deref(),
+        Some(
+            "Tool \"ghostTool\" is not registered. Available tools: none. Call toolRequest with capability tags to search the catalogue."
+        )
+    );
+}
+
+/// The configured core declaration names of a keyless, fetch-enabled registry.
+fn veccore_withheld() -> Vec<String> {
+    [
+        "toolRequest",
+        "tasks",
+        "fetch",
+        "read",
+        "write",
+        "edit",
+        "glob",
+        "grep",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+#[tokio::test]
+async fn the_model_facing_declaration_carries_the_host_caveat_without_editing_the_catalogue() {
+    let runtime = registry();
+    let fixture = Fixture::new("host-caveat");
+
+    let entry = catalogue::find("toolManage").expect("a catalogue row");
+    let policy = ToolPolicy {
+        enabled: vec!["toolManage".to_owned()],
+        ..ToolPolicy::default()
+    };
+    let declaration = runtime
+        .declarations(&policy)
+        .into_iter()
+        .find(|declaration| declaration.name == "toolManage")
+        .expect("the row is declared here");
+
+    // The canonical contract is still the catalogue's; the HOST sentence is appended to the
+    // declaration the model is offered (T15-F5).
+    assert!(!entry.description.contains("Host availability:"));
+    assert_eq!(
+        declaration.description,
+        format!(
+            "{}\n\n{}",
+            entry.description,
+            typecrate_harness::tools::host_caveat("toolManage").expect("a caveat")
+        )
+    );
+    assert!(
+        declaration
+            .description
+            .contains("only the `list`, `details`, `source` and `path` operations")
+    );
+
+    // The operator's details row is the canonical mirror: it must NOT carry the model-facing
+    // sentence, so a reader can still diff it against the TypeScript manifest.
+    let details = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "toolManage" }),
+        &fixture.directory,
+    )
+    .await;
+    assert!(details.ok, "{details:?}");
+
+    let details: Value = serde_json::from_str(&details.content).expect("JSON");
+
+    assert_eq!(details["description"], json!(entry.description));
+}
+
+#[tokio::test]
+async fn tool_manage_reads_a_created_tools_captured_source_and_known_path() {
+    let runtime = registry();
+    let fixture = Fixture::new("tool-manage-created");
+
+    let module_text = format!(
+        "// {}\nexport const metadata = {{ name: 'toolHugeSource' }};\n",
+        "\"".repeat(40_000)
+    );
+    let helper_text = format!("export const pad = {};", json!("y".repeat(40_000)));
+    let dependencies_json =
+        serde_json::json!([{ "path": "helper.ts", "text": helper_text }]).to_string();
+
+    let mut tool = created_tool("toolHugeSource", "Huge source fixture.");
+    tool.module_text = Some(module_text.clone());
+    tool.dependencies = vec![ToolSourceDependency {
+        path: "helper.ts".to_owned(),
+        text: helper_text.clone(),
+    }];
+    tool.source_path = Some("tools/toolHugeSource/huge.tool.ts".to_owned());
+    let ledger = ledger(vec![tool]);
+
+    // `details` reports the captured revision facts and the real source path.
+    let details = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "toolHugeSource" }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    assert!(details.ok, "{details:?}");
+
+    assert_eq!(
+        serde_json::from_str::<Value>(&details.content).expect("JSON"),
+        json!({
+            "name": "toolHugeSource",
+            "description": "Huge source fixture.",
+            "tags": ["fixture"],
+            "visibility": "searchable",
+            "enabled": true,
+            "hasSource": true,
+            "sourcePath": "tools/toolHugeSource/huge.tool.ts",
+            "revision": "rev-1-toolHugeSource",
+            "format": "module",
+            "checks": []
+        })
+    );
+
+    // `source` is the captured revision. Its 40 KB module text is OVER the delivery budget, so it is
+    // withheld by name - and the marker's `fetch` is directly dispatchable.
+    let source = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "source", "name": "toolHugeSource" }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    assert!(source.ok, "{source:?}");
+
+    let source_document: Value = serde_json::from_str(&source.content).expect("JSON");
+
+    assert!(inspect::payload_bytes(&source_document) <= 32_768);
+    assert_eq!(
+        source_document,
+        json!({
+            "name": "toolHugeSource",
+            "sourcePath": "tools/toolHugeSource/huge.tool.ts",
+            "format": "module",
+            "revision": "rev-1-toolHugeSource",
+            "checks": [],
+            "fieldsWithheld": {
+                "moduleText": withheld(
+                    "source",
+                    "toolHugeSource",
+                    "moduleText",
+                    module_text.len(),
+                    "text"
+                ),
+                "dependencies": withheld(
+                    "source",
+                    "toolHugeSource",
+                    "dependencies",
+                    dependencies_json.len(),
+                    "json"
+                )
+            },
+            "budgetTruncated": true
+        })
+    );
+    assert!(
+        source_document.get("moduleText").is_none(),
+        "withheld, never clipped"
+    );
+    assert!(
+        source_document.get("dependencies").is_none(),
+        "withheld, never clipped"
+    );
+
+    // The marker IS window 0: both halves used verbatim answer the explicitly addressed window.
+    let marker = source_document["fieldsWithheld"]["moduleText"]["fetch"].clone();
+    let via_marker = call_with_ledger(
+        &runtime,
+        marker["tool"].as_str().expect("a tool name"),
+        marker["arguments"].clone(),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let explicit = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({
+            "operation": "source",
+            "name": "toolHugeSource",
+            "field": "moduleText"
+        }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+
+    assert_eq!(via_marker.content, explicit.content);
+
+    let window0: Value = serde_json::from_str(&via_marker.content).expect("JSON");
+
+    // The module opens with `// ` then 40,000 quotes, so a 16,384-byte request escapes past the
+    // budget and the window is the largest that fits: 7,834 bytes (the shrink loop is pinned in
+    // `src/tools/inspect.rs`). Every unit below is derived from the fixture literal.
+    assert_eq!(window0["bytes"], json!(7_834));
+    assert_eq!(window0["offset"], json!(0));
+    assert_eq!(window0["totalBytes"], json!(module_text.len()));
+    assert_eq!(window0["hasMore"], json!(true));
+    assert_eq!(
+        window0["text"],
+        json!(module_text.get(..7_834).expect("a character boundary"))
+    );
+    assert!(inspect::payload_bytes(&window0) <= 32_768);
+
+    // Walking `nextOffset` reassembles the module text exactly.
+    let mut reassembled = window0["text"].as_str().expect("text").to_owned();
+    let mut cursor = window0["nextOffset"].as_u64().expect("a cursor");
+
+    while (cursor as usize) < module_text.len() {
+        let page = call_with_ledger(
+            &runtime,
+            "toolManage",
+            json!({
+                "operation": "source",
+                "name": "toolHugeSource",
+                "field": "moduleText",
+                "startByte": cursor
+            }),
+            &fixture.directory,
+            ledger.clone(),
+        )
+        .await;
+        assert!(page.ok, "{page:?}");
+
+        let document: Value = serde_json::from_str(&page.content).expect("JSON");
+        assert!(inspect::payload_bytes(&document) <= 32_768);
+        assert_eq!(document["offset"], json!(cursor));
+
+        reassembled.push_str(document["text"].as_str().expect("text"));
+        cursor = match document.get("nextOffset").and_then(Value::as_u64) {
+            Some(next) => next,
+            None => module_text.len() as u64,
+        };
+    }
+
+    assert_eq!(reassembled, module_text);
+
+    // `path` names the real captured path and the (empty) folder fence.
+    let path = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "path", "name": "toolHugeSource" }),
+        &fixture.directory,
+        ledger,
+    )
+    .await;
+
+    assert_eq!(
+        serde_json::from_str::<Value>(&path.content).expect("JSON"),
+        json!({
+            "folders": [],
+            "name": "toolHugeSource",
+            "sourcePath": "tools/toolHugeSource/huge.tool.ts"
+        })
+    );
+}
+
+#[tokio::test]
+async fn oversized_details_rows_withhold_the_largest_field_and_window_back_exactly() {
+    let runtime = registry();
+    let fixture = Fixture::new("tool-inspect-windows");
+
+    let description = "Ω".repeat(20_000);
+    assert_eq!(description.len(), 40_000);
+
+    let huge_schema = huge_schema();
+    let huge_schema_text = huge_schema.to_string();
+
+    let mut huge_text = created_tool("hugeText", &description);
+    huge_text.parameters = None;
+    let mut huge_schema_tool = created_tool("hugeSchema", "Huge schema fixture.");
+    huge_schema_tool.parameters = Some(huge_schema.clone());
+    let unicode = created_tool("unicode", "a😀b");
+    let ledger = ledger(vec![huge_text, huge_schema_tool, unicode]);
+
+    // A 40,000-byte description is withheld, NEVER clipped: the row keeps its name and names the
+    // omission with its byte size, its text form and the exact call that fetches it. The
+    // `description` key itself is ABSENT, so no caller can mistake a preview for the value.
+    let details = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "hugeText" }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    assert!(details.ok, "{details:?}");
+
+    let details_document: Value = serde_json::from_str(&details.content).expect("JSON");
+
+    assert_eq!(
+        details_document,
+        json!({
+            "name": "hugeText",
+            "tags": ["fixture"],
+            "visibility": "searchable",
+            "enabled": true,
+            "hasSource": false,
+            "fieldsWithheld": {
+                "description": withheld("details", "hugeText", "description", 40_000, "text")
+            },
+            "budgetTruncated": true
+        })
+    );
+    assert!(details_document.get("description").is_none());
+    assert!(inspect::payload_bytes(&details_document) <= 32_768);
+
+    // DEFAULT WINDOW: 16,384 UTF-8 BYTES = 8,192 of the two-byte characters. The expected slices
+    // are derived from the fixture literal, so the test never re-slices through the implementation.
+    let window0 = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "hugeText", "field": "description" }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let window0: Value = serde_json::from_str(&window0.content).expect("JSON");
+
+    assert_eq!(
+        window0,
+        json!({
+            "name": "hugeText",
+            "field": "description",
+            "form": "text",
+            "offset": 0,
+            "bytes": 16_384,
+            "totalBytes": 40_000,
+            "hasMore": true,
+            "nextOffset": 16_384,
+            "text": description.chars().take(8_192).collect::<String>()
+        })
+    );
+    assert!(inspect::payload_bytes(&window0) <= 32_768);
+
+    // The marker's `fetch` is a real, executable call: both halves used verbatim answer exactly
+    // this window.
+    let marker = details_document["fieldsWithheld"]["description"]["fetch"].clone();
+    let via_marker = call_with_ledger(
+        &runtime,
+        marker["tool"].as_str().expect("a tool name"),
+        marker["arguments"].clone(),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+
+    assert_eq!(
+        serde_json::from_str::<Value>(&via_marker.content).expect("JSON"),
+        window0
+    );
+
+    // The next two windows and the exact reassembly.
+    let window1 = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({
+            "operation": "details",
+            "name": "hugeText",
+            "field": "description",
+            "startByte": 16_384
+        }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let window1: Value = serde_json::from_str(&window1.content).expect("JSON");
+
+    assert_eq!(
+        window1,
+        json!({
+            "name": "hugeText",
+            "field": "description",
+            "form": "text",
+            "offset": 16_384,
+            "bytes": 16_384,
+            "totalBytes": 40_000,
+            "hasMore": true,
+            "nextOffset": 32_768,
+            "text": description
+                .chars()
+                .skip(8_192)
+                .take(8_192)
+                .collect::<String>()
+        })
+    );
+
+    let window2 = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({
+            "operation": "details",
+            "name": "hugeText",
+            "field": "description",
+            "startByte": 32_768
+        }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let window2: Value = serde_json::from_str(&window2.content).expect("JSON");
+
+    assert_eq!(
+        window2,
+        json!({
+            "name": "hugeText",
+            "field": "description",
+            "form": "text",
+            "offset": 32_768,
+            "bytes": 7_232,
+            "totalBytes": 40_000,
+            "hasMore": false,
+            "text": description.chars().skip(16_384).collect::<String>()
+        })
+    );
+    assert!(window2.get("nextOffset").is_none());
+
+    assert_eq!(
+        [
+            window_text(&window0),
+            window_text(&window1),
+            window_text(&window2)
+        ]
+        .concat(),
+        description
+    );
+
+    // A JSON field is served as its COMPACT JSON TEXT: the schema's 42 KB is withheld with
+    // `form: "json"`, and concatenating the windows then parsing restores the exact value.
+    let schema_details = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "hugeSchema" }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let schema_details: Value = serde_json::from_str(&schema_details.content).expect("JSON");
+
+    assert_eq!(
+        schema_details,
+        json!({
+            "name": "hugeSchema",
+            "description": "Huge schema fixture.",
+            "tags": ["fixture"],
+            "visibility": "searchable",
+            "enabled": true,
+            "hasSource": false,
+            "fieldsWithheld": {
+                "parameters": withheld(
+                    "details",
+                    "hugeSchema",
+                    "parameters",
+                    huge_schema_text.len(),
+                    "json"
+                )
+            },
+            "budgetTruncated": true
+        })
+    );
+    assert!(schema_details.get("parameters").is_none());
+    assert!(inspect::payload_bytes(&schema_details) <= 32_768);
+
+    let mut schema_json = String::new();
+    let mut cursor = 0_usize;
+
+    while cursor < huge_schema_text.len() {
+        let page = call_with_ledger(
+            &runtime,
+            "toolManage",
+            json!({
+                "operation": "details",
+                "name": "hugeSchema",
+                "field": "parameters",
+                "startByte": cursor
+            }),
+            &fixture.directory,
+            ledger.clone(),
+        )
+        .await;
+        let page: Value = serde_json::from_str(&page.content).expect("JSON");
+
+        assert_eq!(page["form"], json!("json"));
+        assert_eq!(page["offset"], json!(cursor));
+        assert!(inspect::payload_bytes(&page) <= 32_768);
+
+        let text = window_text(&page);
+        assert!(!text.is_empty());
+
+        schema_json.push_str(&text);
+        cursor = match page.get("nextOffset").and_then(Value::as_u64) {
+            Some(next) => usize::try_from(next).expect("a byte offset"),
+            None => huge_schema_text.len(),
+        };
+    }
+
+    assert_eq!(schema_json, huge_schema_text);
+    assert_eq!(
+        serde_json::from_str::<Value>(&schema_json).expect("the reassembled text parses"),
+        huge_schema
+    );
+
+    // A SMALL description is returned WHOLE: no marker, no window, exactly the runtime row.
+    let small = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "unicode" }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+
+    assert_eq!(
+        serde_json::from_str::<Value>(&small.content).expect("JSON"),
+        json!({
+            "name": "unicode",
+            "description": "a😀b",
+            "tags": ["fixture"],
+            "visibility": "searchable",
+            "enabled": true,
+            "hasSource": false
+        })
+    );
+
+    // A FOUR-BYTE CODE POINT: byte 2 is inside the emoji, so the window starts at 'b' (byte 5) and
+    // reports the offset it actually used.
+    let astral = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({
+            "operation": "details",
+            "name": "unicode",
+            "field": "description",
+            "startByte": 2,
+            "maxBytes": 16
+        }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+
+    assert_eq!(
+        serde_json::from_str::<Value>(&astral.content).expect("JSON"),
+        json!({
+            "name": "unicode",
+            "field": "description",
+            "form": "text",
+            "offset": 5,
+            "offsetAligned": true,
+            "bytes": 1,
+            "totalBytes": 6,
+            "hasMore": false,
+            "text": "b"
+        })
+    );
+
+    // EOF is a terminal empty window; one byte past it is refused with the field's total.
+    let eof = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({
+            "operation": "details",
+            "name": "unicode",
+            "field": "description",
+            "startByte": 6
+        }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+
+    assert_eq!(
+        serde_json::from_str::<Value>(&eof.content).expect("JSON"),
+        json!({
+            "name": "unicode",
+            "field": "description",
+            "form": "text",
+            "offset": 6,
+            "bytes": 0,
+            "totalBytes": 6,
+            "hasMore": false,
+            "text": ""
+        })
+    );
+
+    let past_eof = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({
+            "operation": "details",
+            "name": "unicode",
+            "field": "description",
+            "startByte": 7
+        }),
+        &fixture.directory,
+        ledger,
+    )
+    .await;
+
+    assert!(!past_eof.ok);
+    assert_eq!(
+        past_eof.error.as_deref(),
+        Some(
+            "Tool \"toolManage\" failed: Window offset 7 is past the end of \"description\" (6 bytes). Use an offset from 0 to 6."
+        )
+    );
+}
+
+#[tokio::test]
+async fn tool_manage_list_pages_through_an_oversized_middle_row_without_a_dead_end_cursor() {
+    let runtime = registry();
+    let fixture = Fixture::new("tool-manage-page");
+
+    // The catalogue first, then three created tools; the oversized DETAILS row sits in the middle,
+    // with ordinary rows on both sides, so no assertion depends on the page order isolating it.
+    let before = created_tool("toolBefore", "Before the oversized fixture.");
+    let mut huge = created_tool("toolHuge", "Huge schema fixture.");
+    huge.parameters = Some(huge_schema());
+    let after = created_tool("toolAfter", "After the oversized fixture.");
+    let ledger = ledger(vec![before.clone(), huge.clone(), after.clone()]);
+
+    let catalogue_len = live_entries().len();
+    let total = catalogue_len + 3;
+
+    // A page that reaches the oversized row sheds WHOLE trailing rows first: the ordinary row stays,
+    // the cursor names the compacted row it withheld, and the byte cap - not `limit` - ended it.
+    let first = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "list", "offset": catalogue_len, "limit": 5 }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let first: Value = serde_json::from_str(&first.content).expect("JSON");
+
+    assert_eq!(
+        first,
+        json!({
+            "tools": [{
+                "name": "toolBefore",
+                "description": "Before the oversized fixture.",
+                "tags": ["fixture"],
+                "visibility": "searchable",
+                "enabled": true,
+                "hasSource": false
+            }],
+            "page": {
+                "offset": catalogue_len,
+                "limit": 5,
+                "hasMore": true,
+                "nextOffset": catalogue_len + 1,
+                "budgetTruncated": true
+            }
+        })
+    );
+    assert!(inspect::payload_bytes(&first) <= manage::TOOL_MANAGE_LIST_PAGE_BUDGET_BYTES);
+
+    // The lone oversized row is COMPACTED, not dropped: its name survives (the caller needs it to
+    // address the tool again), its schema is withheld and named, and `nextOffset` advances past it.
+    let second = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "list", "offset": catalogue_len + 1, "limit": 5 }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let second: Value = serde_json::from_str(&second.content).expect("JSON");
+
+    assert_eq!(
+        second,
+        json!({
+            "tools": [{
+                "name": "toolHuge",
+                "description": "Huge schema fixture.",
+                "tags": ["fixture"],
+                "visibility": "searchable",
+                "enabled": true,
+                "hasSource": false,
+                "fieldsWithheld": {
+                    "parameters": withheld(
+                        "details",
+                        "toolHuge",
+                        "parameters",
+                        huge_schema().to_string().len(),
+                        "json"
+                    )
+                },
+                "budgetTruncated": true
+            }],
+            "page": {
+                "offset": catalogue_len + 1,
+                "limit": 5,
+                "hasMore": true,
+                "nextOffset": catalogue_len + 2,
+                "budgetTruncated": true
+            }
+        })
+    );
+    assert!(inspect::payload_bytes(&second) <= manage::TOOL_MANAGE_LIST_PAGE_BUDGET_BYTES);
+
+    // A marker from a LIST row is directly actionable, and its byte count equals the `totalBytes`
+    // the window reports, so the two can never disagree.
+    let marker = second["tools"][0]["fieldsWithheld"]["parameters"]["fetch"].clone();
+    let via_marker = call_with_ledger(
+        &runtime,
+        marker["tool"].as_str().expect("a tool name"),
+        marker["arguments"].clone(),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let window: Value = serde_json::from_str(&via_marker.content).expect("JSON");
+
+    assert_eq!(window["totalBytes"], json!(huge_schema().to_string().len()));
+
+    // The row after the compacted one is reachable from the returned cursor, without guessing.
+    let third = call_with_ledger(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "list", "offset": catalogue_len + 2, "limit": 5 }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let third: Value = serde_json::from_str(&third.content).expect("JSON");
+
+    assert_eq!(
+        third["tools"],
+        json!([{
+            "name": "toolAfter",
+            "description": "After the oversized fixture.",
+            "tags": ["fixture"],
+            "visibility": "searchable",
+            "enabled": true,
+            "hasSource": false
+        }])
+    );
+    assert_eq!(
+        third["page"],
+        json!({ "offset": catalogue_len + 2, "limit": 5, "hasMore": false })
+    );
+
+    // THE WHOLE WALK: every name exactly once in registration order, every page inside the producer
+    // budget, every cursor strictly advancing, and the terminal page honest (no `nextOffset`).
+    let mut walked: Vec<String> = Vec::new();
+    let mut offset = 0_usize;
+    let mut pages = 0_usize;
+
+    loop {
+        let page = call_with_ledger(
+            &runtime,
+            "toolManage",
+            json!({ "operation": "list", "offset": offset, "limit": 100 }),
+            &fixture.directory,
+            ledger.clone(),
+        )
+        .await;
+        let page: Value = serde_json::from_str(&page.content).expect("JSON");
+
+        assert_eq!(page["page"]["offset"], json!(offset));
+        assert!(inspect::payload_bytes(&page) <= manage::TOOL_MANAGE_LIST_PAGE_BUDGET_BYTES);
+
+        for row in page["tools"].as_array().expect("rows") {
+            walked.push(row["name"].as_str().expect("a name").to_owned());
+        }
+
+        if page["page"]["hasMore"] != json!(true) {
+            assert!(page["page"].get("nextOffset").is_none());
+            break;
+        }
+
+        let next: usize = page["page"]["nextOffset"]
+            .as_u64()
+            .expect("a cursor")
+            .try_into()
+            .expect("a row index");
+
+        assert!(next > offset);
+        offset = next;
+        pages += 1;
+        assert!(pages <= total, "the walk must terminate");
+    }
+
+    let mut expected: Vec<String> = live_entries()
+        .iter()
+        .map(|entry| entry.name.to_owned())
+        .collect();
+    expected.extend(["toolBefore", "toolHuge", "toolAfter"].map(str::to_owned));
+
+    assert_eq!(walked, expected);
+}
+
+#[tokio::test]
+async fn tool_list_compacts_an_oversized_middle_description_and_keeps_the_walk_exact() {
+    let runtime = registry();
+    let fixture = Fixture::new("tool-list-budget");
+
+    let description = "Ω".repeat(20_000);
+    let before = created_tool("toolBefore", "Before the oversized fixture.");
+    let huge = created_tool("toolHuge", &description);
+    let after = created_tool("toolAfter", "After the oversized fixture.");
+    let ledger = ledger(vec![before, huge, after]);
+
+    let catalogue_len = live_entries().len();
+
+    // Page at the ordinary row: the oversized neighbour is shed, which loses nothing a cursor cannot
+    // recover.
+    let first = call_with_ledger(
+        &runtime,
+        "toolList",
+        json!({ "offset": catalogue_len, "limit": 5 }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let first: Value = serde_json::from_str(&first.content).expect("JSON");
+
+    assert_eq!(
+        first,
+        json!({
+            "tools": [{ "name": "toolBefore", "description": "Before the oversized fixture." }],
+            "page": {
+                "offset": catalogue_len,
+                "limit": 5,
+                "hasMore": true,
+                "nextOffset": catalogue_len + 1,
+                "budgetTruncated": true
+            }
+        })
+    );
+
+    // The lone oversized row: name kept, description withheld and named, cursor advances.
+    let second = call_with_ledger(
+        &runtime,
+        "toolList",
+        json!({ "offset": catalogue_len + 1, "limit": 5 }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let second: Value = serde_json::from_str(&second.content).expect("JSON");
+
+    assert_eq!(
+        second,
+        json!({
+            "tools": [{
+                "name": "toolHuge",
+                "fieldsWithheld": {
+                    "description": withheld(
+                        "details",
+                        "toolHuge",
+                        "description",
+                        40_000,
+                        "text"
+                    )
+                },
+                "budgetTruncated": true
+            }],
+            "page": {
+                "offset": catalogue_len + 1,
+                "limit": 5,
+                "hasMore": true,
+                "nextOffset": catalogue_len + 2,
+                "budgetTruncated": true
+            }
+        })
+    );
+    assert!(inspect::payload_bytes(&second) <= manage::TOOL_LIST_PAGE_BUDGET_BYTES);
+
+    // The compacted description stays reachable at full fidelity through the marker.
+    let marker = second["tools"][0]["fieldsWithheld"]["description"]["fetch"].clone();
+    let window = call_with_ledger(
+        &runtime,
+        marker["tool"].as_str().expect("a tool name"),
+        marker["arguments"].clone(),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let window: Value = serde_json::from_str(&window.content).expect("JSON");
+
+    assert_eq!(window["totalBytes"], json!(40_000));
+    assert_eq!(
+        window["text"],
+        json!(description.chars().take(8_192).collect::<String>())
+    );
+
+    // The row after the compacted one is reachable from the returned cursor.
+    let third = call_with_ledger(
+        &runtime,
+        "toolList",
+        json!({ "offset": catalogue_len + 2, "limit": 5 }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let third: Value = serde_json::from_str(&third.content).expect("JSON");
+
+    assert_eq!(
+        third,
+        json!({
+            "tools": [{ "name": "toolAfter", "description": "After the oversized fixture." }],
+            "page": { "offset": catalogue_len + 2, "limit": 5, "hasMore": false }
+        })
+    );
+
+    // The names-only projection is unchanged by all of this: one page, every name, no marker and no
+    // `description` key anywhere.
+    let names = call_with_ledger(
+        &runtime,
+        "toolList",
+        json!({ "fields": "name", "limit": 100 }),
+        &fixture.directory,
+        ledger.clone(),
+    )
+    .await;
+    let names: Value = serde_json::from_str(&names.content).expect("JSON");
+
+    assert_eq!(
+        names["page"],
+        json!({ "offset": 0, "limit": 100, "hasMore": false })
+    );
+    assert_eq!(
+        names["tools"].as_array().expect("rows").len(),
+        catalogue_len + 3
+    );
+
+    for row in names["tools"].as_array().expect("rows") {
+        assert_eq!(
+            row.as_object().expect("a row").keys().collect::<Vec<_>>(),
+            vec!["name"]
+        );
+    }
+
+    // THE WALK over the compacted registry is exact-once in registration order.
+    let mut walked: Vec<String> = Vec::new();
+    let mut offset = 0_usize;
+
+    loop {
+        let page = call_with_ledger(
+            &runtime,
+            "toolList",
+            json!({ "offset": offset, "limit": 100 }),
+            &fixture.directory,
+            ledger.clone(),
+        )
+        .await;
+        let page: Value = serde_json::from_str(&page.content).expect("JSON");
+
+        assert_eq!(page["page"]["offset"], json!(offset));
+        assert!(inspect::payload_bytes(&page) <= manage::TOOL_LIST_PAGE_BUDGET_BYTES);
+
+        for row in page["tools"].as_array().expect("rows") {
+            walked.push(row["name"].as_str().expect("a name").to_owned());
+        }
+
+        if page["page"]["hasMore"] != json!(true) {
+            break;
+        }
+
+        offset = page["page"]["nextOffset"]
+            .as_u64()
+            .expect("a cursor")
+            .try_into()
+            .expect("a row index");
+    }
+
+    let mut expected: Vec<String> = live_entries()
+        .iter()
+        .map(|entry| entry.name.to_owned())
+        .collect();
+    expected.extend(["toolBefore", "toolHuge", "toolAfter"].map(str::to_owned));
+
+    assert_eq!(walked, expected);
+}
+
+/// One window's text, for the reassembly walks.
+fn window_text(value: &Value) -> String {
+    value["text"].as_str().expect("window text").to_owned()
 }

@@ -53,6 +53,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use typecrate_harness::package_root;
+use typecrate_harness::persistence;
 use typecrate_harness::server;
 
 // ---------------------------------------------------------------------------
@@ -4387,7 +4388,10 @@ async fn the_toolbox_lists_creates_sources_patches_and_deletes() {
          source, module_text, dependencies, replace."
     );
 
-    // A PROTECTED row is a policy refusal, and the route's sentence names the route.
+    // THE CORE SWITCH: `protected` is the UNREGISTER axis, not the switch. Every registered name -
+    // a `visibility: "core"` declaration included - takes the `enabled`-only PATCH with no 403 and no
+    // idle gate (`sessionToolRowsOf` / `applyToolSwitch`), and the row's `enabled` figure follows on
+    // the very next read.
     let protected_name = page.body["items"]
         .as_array()
         .unwrap()
@@ -4396,21 +4400,54 @@ async fn the_toolbox_lists_creates_sources_patches_and_deletes() {
         .map(|row| row["name"].as_str().unwrap_or_default().to_owned())
         .expect("a harness-owned row is present");
 
-    let protected_patch = patch_json(
+    let core = patch_json(
         &server,
         &format!("{path}/{protected_name}"),
         json!({"enabled": false}),
     )
     .await;
 
-    assert_eq!(protected_patch.status, StatusCode::FORBIDDEN);
     assert_eq!(
-        protected_patch.message(),
-        format!(
-            "Tool \"{protected_name}\" is harness-owned in session \"{id}\"; a protected entry cannot be enabled or disabled."
-        )
+        core.status,
+        StatusCode::OK,
+        "a core row takes the switch: {}",
+        core.body
     );
+    assert_eq!(core.body["registration"]["created"], json!(false));
+    assert_eq!(core.body["registration"]["replaced"], json!(false));
 
+    let core_row = get(&server, &format!("{path}?limit=100")).await;
+    let core_row = core_row.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!(protected_name))
+        .cloned()
+        .expect("the core row");
+
+    assert_eq!(core_row["enabled"], json!(false));
+    assert_eq!(core_row["protected"], json!(true));
+
+    // A repeat is ACCEPTED (the receipt is idempotent) and the switch is reversible.
+    let repeat = patch_json(
+        &server,
+        &format!("{path}/{protected_name}"),
+        json!({"enabled": false}),
+    )
+    .await;
+
+    assert_eq!(repeat.status, StatusCode::OK);
+
+    let restored = patch_json(
+        &server,
+        &format!("{path}/{protected_name}"),
+        json!({"enabled": true}),
+    )
+    .await;
+
+    assert_eq!(restored.status, StatusCode::OK);
+
+    // DELETE is the UNREGISTER axis: a protected entry is a 403 policy refusal.
     let protected_delete = del(&server, &format!("{path}/{protected_name}")).await;
 
     assert_eq!(protected_delete.status, StatusCode::FORBIDDEN);
@@ -4611,6 +4648,717 @@ async fn the_toolbox_lists_creates_sources_patches_and_deletes() {
     server.stop().await;
 }
 
+/// T14: the toolbox row matrix - the four figures (`declared`, `enabled`, `origin`, `protected`)
+/// are FOUR answers to FOUR questions (`api-reads.ts:1250-1351`), and the execution scope is a
+/// fifth (`api-reads.ts:1424-1445`).
+///
+/// The server's seed posture (`enableAllTools: true`) means a fresh session's searchable rows are
+/// `discovered`/enabled, its core rows are `catalogue`/declared/enabled, and a catalogued-only row
+/// this build cannot run is honestly off.
+#[tokio::test]
+async fn the_session_toolbox_states_origin_scope_and_the_reversible_switch() {
+    let root = Root::new("toolbox-origin");
+    let server = TestServer::start(&root).await;
+    let (base, _script) = provider(vec![answered("unused", usage(1, 1))]).await;
+    let (id, _) = create_session(&server, &base, Some("origin")).await;
+
+    let path = format!("/v1/harness/sessions/{id}/tools");
+    let page = get(&server, &format!("{path}?limit=100")).await;
+
+    assert_eq!(page.status, StatusCode::OK);
+    let row = |name: &str| -> Value {
+        page.body["items"]
+            .as_array()
+            .expect("a page")
+            .iter()
+            .find(|row| row["name"] == json!(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("no row named {name}"))
+    };
+
+    // A core declaration: declared, enabled, catalogue, protected, and `session_only` because
+    // `read` is not one of the two control-plane names (`toolRequest`, `tasks`).
+    assert_eq!(
+        (
+            row("read")["declared"].clone(),
+            row("read")["enabled"].clone(),
+            row("read")["origin"].clone(),
+            row("read")["protected"].clone(),
+        ),
+        (json!(true), json!(true), json!("catalogue"), json!(true))
+    );
+    let detail = get(&server, &format!("{path}/read")).await;
+
+    assert_eq!(detail.string_at("/tool/execution/scope"), "session_only");
+
+    // The two genuinely session-required rows.
+    let control = get(&server, &format!("{path}/toolRequest")).await;
+
+    assert_eq!(
+        control.string_at("/tool/execution/scope"),
+        "session_required"
+    );
+    let tasks = get(&server, &format!("{path}/tasks")).await;
+
+    assert_eq!(tasks.string_at("/tool/execution/scope"), "session_required");
+
+    // T18-F6: `toolCancel` is pending-only and this build never registers it, so it has no session
+    // row at all. A non-live conditional must not be invented as a core/protected row: the truthful
+    // surface is the shared unknown-name refusal on every verb, which is also what an underload
+    // registry without a pending cancellable tool answers.
+    assert!(
+        page.body["items"]
+            .as_array()
+            .expect("a page")
+            .iter()
+            .all(|row| row["name"] != json!("toolCancel")),
+        "the live toolbox has no toolCancel row"
+    );
+    let cancel = get(&server, &format!("{path}/toolCancel")).await;
+
+    assert_eq!(cancel.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        cancel.message(),
+        format!("Unknown tool \"toolCancel\" in session \"{id}\".")
+    );
+    let cancel_patch = patch_json(
+        &server,
+        &format!("{path}/toolCancel"),
+        json!({ "enabled": false }),
+    )
+    .await;
+
+    assert_eq!(cancel_patch.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        cancel_patch.message(),
+        format!("Unknown tool \"toolCancel\" in session \"{id}\".")
+    );
+    let cancel_delete = del(&server, &format!("{path}/toolCancel")).await;
+
+    assert_eq!(cancel_delete.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        cancel_delete.message(),
+        format!("Unknown tool \"toolCancel\" in session \"{id}\".")
+    );
+
+    // A seeded searchable row: enabled but NOT declared (the definition does not declare it).
+    assert_eq!(
+        (
+            row("shell")["declared"].clone(),
+            row("shell")["enabled"].clone(),
+            row("shell")["origin"].clone(),
+            row("shell")["protected"].clone(),
+        ),
+        (json!(false), json!(true), json!("discovered"), json!(false))
+    );
+
+    // A catalogued-only row: the toolbox can list it, but this build cannot run it, so it is off and
+    // is neither declared nor protected.
+    assert_eq!(
+        (
+            row("records")["declared"].clone(),
+            row("records")["enabled"].clone(),
+            row("records")["origin"].clone(),
+            row("records")["protected"].clone(),
+            row("records")["visibility"].clone(),
+        ),
+        (
+            json!(false),
+            json!(false),
+            json!("catalogue"),
+            json!(false),
+            json!("searchable")
+        )
+    );
+
+    // THE SWITCH: off drops the slot and the origin falls back to catalogue; on re-takes the newest
+    // slot and reports `discovered` again. No 403, no idle gate (`applyToolSwitch`).
+    let off = patch_json(
+        &server,
+        &format!("{path}/shell"),
+        json!({ "enabled": false }),
+    )
+    .await;
+
+    assert_eq!(off.status, StatusCode::OK);
+    assert_eq!(off.body["registration"]["created"], json!(false));
+    assert_eq!(off.body["registration"]["replaced"], json!(false));
+    let after_off = get(&server, &format!("{path}?limit=100")).await;
+    let shell = after_off.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!("shell"))
+        .cloned()
+        .expect("the row");
+
+    assert_eq!(
+        (shell["enabled"].clone(), shell["origin"].clone()),
+        (json!(false), json!("catalogue"))
+    );
+
+    let on = patch_json(
+        &server,
+        &format!("{path}/shell"),
+        json!({ "enabled": true }),
+    )
+    .await;
+
+    assert_eq!(on.status, StatusCode::OK);
+    let after_on = get(&server, &format!("{path}?limit=100")).await;
+    let shell = after_on.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!("shell"))
+        .cloned()
+        .expect("the row");
+
+    assert_eq!(shell["origin"], json!("discovered"));
+    assert_eq!(shell["enabled"], json!(true));
+
+    // DELETE: `syntax` is a seeded catalogue row, so the session has a membership to take away. The
+    // STATIC row survives (this build has no per-session registry overlay), which is the documented
+    // delta from the reference's unregister.
+    let removed = del(&server, &format!("{path}/syntax")).await;
+
+    assert_eq!(removed.status, StatusCode::OK);
+    assert_eq!(
+        removed.body,
+        json!({
+            "deleted": true,
+            "tool_id": "syntax",
+            "session_id": id,
+            "removed_created": false,
+            "restored_inherited": false,
+        })
+    );
+    let after_remove = get(&server, &format!("{path}?limit=100")).await;
+    let syntax = after_remove.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!("syntax"))
+        .cloned()
+        .expect("the row survives as a catalogue row");
+
+    assert_eq!(
+        (
+            syntax["enabled"].clone(),
+            syntax["origin"].clone(),
+            syntax["protected"].clone()
+        ),
+        (json!(false), json!("catalogue"), json!(false))
+    );
+
+    // A repeat has no session-local registration: the reference's inherited-name 400.
+    let repeat = del(&server, &format!("{path}/syntax")).await;
+
+    assert_eq!(repeat.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        repeat.message(),
+        format!(
+            "Tool \"syntax\" is inherited by session \"{id}\" and has no session-local registration to remove."
+        )
+    );
+
+    // A PROTECTED row is still the unregister refusal.
+    let protected = del(&server, &format!("{path}/read")).await;
+
+    assert_eq!(protected.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        protected.message(),
+        format!(
+            "Tool \"read\" is harness-owned in session \"{id}\"; a protected entry cannot be unregistered."
+        )
+    );
+
+    // A CONTENT patch on a catalogue row needs a session-local source revision, which this build
+    // cannot install (no runtime compiler) - the reference's capability refusal, not a 404.
+    let content = patch_json(
+        &server,
+        &format!("{path}/syntax"),
+        json!({ "description": "x" }),
+    )
+    .await;
+
+    assert_eq!(content.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        content.message(),
+        format!(
+            "PATCH /v1/harness/sessions/{id}/tools/syntax is not available: this deployment does not support replacing a compiled tool implementation (the runtime compiler)."
+        )
+    );
+
+    // A MANUAL `toolRequest` runs the session's discovery operation and mutates its capped set.
+    let discovery = post_json(
+        &server,
+        &format!("{path}/toolRequest/executions"),
+        Some(json!({ "parameters": { "names": ["timeNow"] } })),
+    )
+    .await;
+
+    assert_eq!(discovery.status, StatusCode::OK);
+    assert_eq!(discovery.body["ok"], json!(true));
+    let answer: Value = serde_json::from_str(
+        discovery.body["result"]
+            .as_str()
+            .expect("a tool result is text"),
+    )
+    .expect("the discovery answer is JSON");
+
+    assert_eq!(answer["enabled"], json!(["timeNow"]));
+    assert_eq!(answer["matched"], json!(1));
+
+    server.stop().await;
+}
+
+/// The document's `toolSettings` member, or `None` when the member is absent.
+///
+/// T18-F1 reads the file, not the live settings table: the persistence defect was an ordinary
+/// session/toolRequest COMMIT winning the file back from the PATCH route, so the document is the
+/// subject of the assertion.
+fn tool_settings_member_of(root: &Path) -> Option<Value> {
+    persistence::read_harness_database(root)
+        .expect("the document is readable")
+        .expect("the root has written a document")
+        .extra
+        .get(persistence::TOOL_SETTINGS_MEMBER)
+        .cloned()
+}
+
+/// Runs ONE genuinely fresh process against a root and asserts what its own `tools::settings` reader
+/// seeds from the durable document.
+///
+/// WHY A CHILD PROCESS AND NOT `runtime::evict_runtime`: the settings table is a process-static keyed
+/// by root and the old restart tests kept it warm, so a cache-only "restart" passed even when the
+/// file had lost `toolSettings`. This probe is a second OS process with an empty static table; the
+/// only way it can answer is to read `state.json`. The probe receives its input as `probe.json` in
+/// its own cwd (this file's tests do not read process environment variables).
+fn assert_fresh_process_tool_settings(root: &Path, disabled: &[&str], enabled: &[(&str, bool)]) {
+    let directory = package_root::repo_root()
+        .join("Temp")
+        .join("typecrate-discovery-correction")
+        .join(format!("{}-fresh-tool-settings", std::process::id()));
+
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory).expect("a fresh probe directory is creatable");
+
+    let enabled: serde_json::Map<String, Value> = enabled
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), json!(value)))
+        .collect();
+    let probe = json!({
+        "root": root.to_string_lossy(),
+        "disabled": disabled,
+        "enabled": enabled,
+    });
+
+    fs::write(
+        directory.join("probe.json"),
+        serde_json::to_vec(&probe).expect("the probe serializes"),
+    )
+    .expect("the probe document writes");
+
+    let output = std::process::Command::new(
+        std::env::current_exe().expect("the test executable names itself"),
+    )
+    .args([
+        "--exact",
+        "fresh_process_tool_settings_probe",
+        "--ignored",
+        "--nocapture",
+    ])
+    .current_dir(&directory)
+    .output()
+    .expect("the fresh probe process runs");
+
+    let _ = fs::remove_dir_all(&directory);
+
+    assert!(
+        output.status.success(),
+        "a fresh process must seed the durable switch: stdout=`{}` stderr=`{}`",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The child half of [`assert_fresh_process_tool_settings`]: a fresh process, empty statics, one
+/// document. `#[ignore]` keeps it out of the ordinary run; the parent selects it with `--exact`.
+#[test]
+#[ignore = "child probe: spawned by the T18-F1 durability test, never run directly"]
+fn fresh_process_tool_settings_probe() {
+    let raw = fs::read_to_string("probe.json").expect("the parent wrote probe.json");
+    let probe: Value = serde_json::from_str(&raw).expect("the probe is JSON");
+    let root = Path::new(probe["root"].as_str().expect("the root is a string"));
+
+    let disabled: Vec<String> =
+        serde_json::from_value(probe["disabled"].clone()).expect("the deny list is a string array");
+
+    assert_eq!(
+        typecrate_harness::tools::settings::disabled(root),
+        disabled,
+        "the fresh reader seeds `toolSettings.disabled` from the document"
+    );
+
+    for (name, expected) in probe["enabled"]
+        .as_object()
+        .expect("the enabled map is an object")
+    {
+        assert_eq!(
+            typecrate_harness::tools::settings::enabled(root, name),
+            expected.as_bool().expect("a boolean"),
+            "the fresh reader's answer for {name}"
+        );
+    }
+}
+
+/// T14: the deployment switch. `PATCH {root}/tools/{id}` gates what the MODEL may reach - the seed,
+/// the declarations, the launch gate and discovery - while a session row keeps its own membership
+/// and the operator's manual door stays open (`session-tools-deployment-deny.test.ts`).
+#[tokio::test]
+async fn the_deployment_switch_gates_the_seed_and_discovery_but_not_the_operator_door() {
+    let root = Root::new("toolbox-deny");
+    let server = TestServer::start(&root).await;
+    let (base, _script) = provider(vec![answered("unused", usage(1, 1))]).await;
+    let tools_path = |name: &str| format!("/v1/harness/tools/{name}");
+
+    // The deny lands BEFORE any session exists, so the seed pass sees it.
+    let deny = patch_json(&server, &tools_path("shell"), json!({ "enabled": false })).await;
+
+    assert_eq!(deny.status, StatusCode::OK);
+    assert_eq!(deny.body["tool"]["enabled"], json!(false));
+
+    let (id, _) = create_session(&server, &base, Some("deny")).await;
+
+    // T18-F1: the session CREATE is an ordinary document commit, and it must carry the deployment
+    // switch it did not itself touch. Before the fix `database_of` wrote an empty `extra`, so this
+    // exact save erased the member the PATCH above had just written and a fresh process re-enabled
+    // `shell`.
+    assert_eq!(
+        tool_settings_member_of(&root.path),
+        Some(json!({ "disabled": ["shell"] })),
+        "a normal session save keeps the deployment deny"
+    );
+
+    let path = format!("/v1/harness/sessions/{id}/tools");
+    let page = get(&server, &format!("{path}?limit=100")).await;
+    let shell = page.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!("shell"))
+        .cloned()
+        .expect("the row");
+
+    assert_eq!(
+        (
+            shell["enabled"].clone(),
+            shell["origin"].clone(),
+            shell["protected"].clone()
+        ),
+        (json!(false), json!("catalogue"), json!(false))
+    );
+
+    // Discovery answers `forbidden` with the operator sentence, and writes nothing.
+    let discovery = post_json(
+        &server,
+        &format!("{path}/toolRequest/executions"),
+        Some(json!({ "parameters": { "names": ["shell"] } })),
+    )
+    .await;
+
+    assert_eq!(discovery.status, StatusCode::OK);
+    let answer: Value = serde_json::from_str(
+        discovery.body["result"]
+            .as_str()
+            .expect("a tool result is text"),
+    )
+    .expect("the discovery answer is JSON");
+
+    assert_eq!(
+        answer,
+        json!({
+            "enabled": [],
+            "tools": [],
+            "matched": 1,
+            "omitted": 0,
+            "forbidden": [{
+                "name": "shell",
+                "reason": "Tool \"shell\" is disabled on this server by the operator. Requesting it again will not change this answer — adapt to the available tools or report the limitation.",
+                "allowed": [],
+            }],
+        })
+    );
+
+    // The global row carries the deployment's own answer.
+    let global = get(&server, &tools_path("shell")).await;
+
+    assert_eq!(global.status, StatusCode::OK);
+    assert_eq!(global.body["tool"]["enabled"], json!(false));
+
+    // T18-F1: the `toolRequest` execution above is a SESSION TOOLBOX COMMIT (`session_tools`
+    // counter + document save). It must not win the file back from the PATCH route either.
+    assert_eq!(
+        tool_settings_member_of(&root.path),
+        Some(json!({ "disabled": ["shell"] })),
+        "a toolRequest commit keeps the deployment deny"
+    );
+
+    // THE OPERATOR DOOR: a manual execution is not gated by the deployment switch
+    // (`harness.ts:13093-13096`). `timeNow` is session-independent, so the global route can run it.
+    let deny_time = patch_json(&server, &tools_path("timeNow"), json!({ "enabled": false })).await;
+
+    assert_eq!(deny_time.status, StatusCode::OK);
+    assert_eq!(
+        tool_settings_member_of(&root.path),
+        Some(json!({ "disabled": ["shell", "timeNow"] })),
+        "the PATCH writes the sorted deny list"
+    );
+    let manual = post_json(
+        &server,
+        "/v1/harness/tools/timeNow/executions",
+        Some(json!({ "parameters": { "timezone": "UTC" } })),
+    )
+    .await;
+
+    assert_eq!(manual.status, StatusCode::OK);
+    assert_eq!(manual.body["ok"], json!(true), "{}", manual.body);
+
+    // A SECOND session under the same deny is seeded the same way: the switch is deployment-wide.
+    let (other, _) = create_session(&server, &base, Some("deny-two")).await;
+    let other_page = get(
+        &server,
+        &format!("/v1/harness/sessions/{other}/tools?limit=100"),
+    )
+    .await;
+    let other_shell = other_page.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!("shell"))
+        .cloned()
+        .expect("the row");
+
+    assert_eq!(other_shell["enabled"], json!(false));
+
+    // Re-enabling restores the catalogue's answer and lets a NEW session seed the name again.
+    let enable = patch_json(&server, &tools_path("shell"), json!({ "enabled": true })).await;
+
+    assert_eq!(enable.status, StatusCode::OK);
+    // DURABLE RE-ENABLE: the accepted switch removes the name from the document, and the ordinary
+    // session create below must not resurrect either entry.
+    assert_eq!(
+        tool_settings_member_of(&root.path),
+        Some(json!({ "disabled": ["timeNow"] })),
+        "re-enabling one name leaves the other switched off"
+    );
+    let (third, _) = create_session(&server, &base, Some("deny-three")).await;
+    let third_page = get(
+        &server,
+        &format!("/v1/harness/sessions/{third}/tools?limit=100"),
+    )
+    .await;
+    let third_shell = third_page.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!("shell"))
+        .cloned()
+        .expect("the row");
+
+    assert_eq!(third_shell["enabled"], json!(true));
+    assert_eq!(third_shell["origin"], json!("discovered"));
+
+    // ... and the EXISTING session's next discovery round can take the name back (it was never
+    // withheld; only the deployment denied it).
+    let lifted = post_json(
+        &server,
+        &format!("{path}/toolRequest/executions"),
+        Some(json!({ "parameters": { "names": ["shell"] } })),
+    )
+    .await;
+
+    assert_eq!(lifted.status, StatusCode::OK);
+    let lifted: Value = serde_json::from_str(
+        lifted.body["result"]
+            .as_str()
+            .expect("a tool result is text"),
+    )
+    .expect("the discovery answer is JSON");
+
+    assert_eq!(lifted["enabled"], json!(["shell"]));
+
+    // FINALLY, A GENUINELY FRESH PROCESS. `timeNow` is still denied and `shell` was re-enabled, so
+    // the second OS process must seed exactly that pair from `state.json`; its settings table starts
+    // empty, which is what a real restart does and what the warm-static `evict_runtime` test could
+    // never prove (T18-F1). This also pins the durable re-enable half.
+    assert_eq!(
+        tool_settings_member_of(&root.path),
+        Some(json!({ "disabled": ["timeNow"] })),
+        "every commit so far carried the live member"
+    );
+    assert_fresh_process_tool_settings(
+        &root.path,
+        &["timeNow"],
+        &[("shell", true), ("timeNow", false)],
+    );
+
+    server.stop().await;
+}
+
+/// T21-B6/B8: a CRASH-EQUIVALENT restart after ordinary traffic. The host writes provider defaults,
+/// a custom registry row and a built-in tombstone; then session creates and a `toolRequest` commit
+/// (each its own document write) run WITHOUT any graceful host rewrite. The old `database_of`
+/// emitted only live-session registry copies plus `deleted:None`/`globalSettings:None`, so those
+/// commits erased all three host members; the restarted runtime then booted with the defaults and
+/// re-shipped the deleted card. `TestServer::stop` only runs `begin_shutdown` (no `flush`), which is
+/// what makes this the crash path, and a NEW runtime is built from the bytes on disk.
+#[tokio::test]
+async fn a_crash_equivalent_restart_keeps_host_members_across_ordinary_commits() {
+    let root = Root::new("t21-crash-members");
+    let server = TestServer::start(&root).await;
+    let (base, _script) = provider(vec![answered("unused", usage(1, 1))]).await;
+    let harnesses = "/v1/harness/harnesses";
+    let config = "/v1/harness/config";
+
+    let moved = patch_json(
+        &server,
+        config,
+        json!({ "settings": { "base_url": "http://t21.test/v1", "model": "t21/model" } }),
+    )
+    .await;
+
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+
+    let created = post_json(
+        &server,
+        harnesses,
+        Some(json!({
+            "name": "t21-suite",
+            "title": "T21 Suite",
+            "description": "A custom harness that must survive session traffic.",
+            "agents": ["planner", "research"],
+            "entry": "planner",
+        })),
+    )
+    .await;
+
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+
+    let tombstone = del(&server, &format!("{harnesses}/chat")).await;
+
+    assert_eq!(tombstone.status, StatusCode::OK, "{}", tombstone.body);
+    assert_eq!(tombstone.body["tombstoned"], json!(true));
+
+    let (first, _) = create_session(&server, &base, Some("crash one")).await;
+    let (second, _) = create_session(&server, &base, Some("crash two")).await;
+
+    let deny = patch_json(
+        &server,
+        "/v1/harness/tools/read",
+        json!({ "enabled": false }),
+    )
+    .await;
+
+    assert_eq!(deny.status, StatusCode::OK, "{}", deny.body);
+
+    let discovery = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{first}/tools/toolRequest/executions"),
+        Some(json!({ "parameters": { "names": ["timeNow"] } })),
+    )
+    .await;
+
+    assert_eq!(discovery.status, StatusCode::OK, "{}", discovery.body);
+    assert_eq!(discovery.body["ok"], json!(true));
+
+    let document = || {
+        serde_json::to_value(
+            persistence::read_harness_database(&root.path)
+                .expect("the document reads")
+                .expect("the document exists"),
+        )
+        .expect("the document serializes")
+    };
+    let saved = document();
+
+    assert_eq!(
+        saved["globalSettings"],
+        json!({ "baseURL": "http://t21.test/v1", "model": "t21/model" }),
+        "an ordinary session/tool commit keeps the PATCH /config pair"
+    );
+    assert!(
+        saved["registry"]
+            .as_array()
+            .expect("registry rows")
+            .iter()
+            .any(|row| row["name"] == json!("t21-suite")),
+        "the custom row survives: {}",
+        saved["registry"]
+    );
+    assert_eq!(
+        saved["deleted"],
+        json!(["chat"]),
+        "the built-in tombstone survives"
+    );
+    assert_eq!(
+        saved["toolSettings"],
+        json!({ "disabled": ["read"] }),
+        "the deployment deny from T18 survives the same commits"
+    );
+    assert_eq!(
+        saved["sessions"].as_array().expect("session rows").len(),
+        2,
+        "both session commits are present"
+    );
+
+    // CRASH EQUIVALENT: no `server::flush`, no graceful host rewrite - just the bytes those
+    // commits left, then a fresh runtime over the same root.
+    server.stop().await;
+    typecrate_harness::runtime::evict_runtime(&root.path);
+    let restarted = TestServer::start(&root).await;
+
+    let config = get(&restarted, "/v1/harness/config").await;
+
+    assert_eq!(
+        config.body["defaults"]["base_url"],
+        json!("http://t21.test/v1")
+    );
+    assert_eq!(config.body["defaults"]["model"], json!("t21/model"));
+
+    let page = get(&restarted, &format!("{harnesses}?limit=100")).await;
+    let names: Vec<String> = page.body["items"]
+        .as_array()
+        .expect("harness rows")
+        .iter()
+        .filter_map(|row| row["name"].as_str().map(str::to_owned))
+        .collect();
+
+    assert!(names.contains(&"t21-suite".to_owned()), "{names:?}");
+    assert!(
+        !names.contains(&"chat".to_owned()),
+        "the tombstone is replayed at construction: {names:?}"
+    );
+
+    let denied = get(&restarted, "/v1/harness/tools/read").await;
+
+    assert_eq!(denied.body["tool"]["enabled"], json!(false));
+
+    let sessions = get(&restarted, "/v1/harness/sessions?limit=100").await;
+    let ids: Vec<String> = sessions.body["items"]
+        .as_array()
+        .expect("session rows")
+        .iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
+
+    assert!(ids.contains(&first), "{ids:?}");
+    assert!(ids.contains(&second), "{ids:?}");
+
+    restarted.stop().await;
+}
+
 /// T7b: the tool-registration semantics, pinned one refusal per TypeScript arm.
 ///
 /// Three separate behaviours live behind `POST .../tools`, and the port had collapsed two of them:
@@ -4803,6 +5551,123 @@ async fn a_tool_registration_replaces_by_name_and_refuses_the_replace_flag() {
     assert_eq!(
         disabled.string_at("/registration/source_revision"),
         again.string_at("/registration/source_revision")
+    );
+
+    server.stop().await;
+}
+
+/// T18-F4 at the REST boundary: a combined source+`enabled` PATCH is all-or-nothing. The 409 arm is
+/// refused by the registration kernel BEFORE the switch half runs, so the session row, the captured
+/// source, the gate and the durable document are byte-for-byte unchanged. A combined metadata+gate
+/// patch (no source) is accepted and applies both halves.
+#[tokio::test]
+async fn a_refused_combined_tool_patch_does_not_apply_the_enabled_half() {
+    let root = Root::new("toolbox-atomic-patch");
+    let server = TestServer::start(&root).await;
+    let (base, _script) = provider(vec![answered("unused", usage(1, 1))]).await;
+
+    let (id, _) = create_session(&server, &base, Some("atomic patch")).await;
+    let path = format!("/v1/harness/sessions/{id}/tools");
+
+    let created = post_json(
+        &server,
+        &path,
+        Some(json!({
+            "name": "toolAtomic",
+            "description": "Original.",
+            "tags": ["atomic"],
+            "source": "return 1;",
+            "visibility": "core",
+        })),
+    )
+    .await;
+
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let revision = created.string_at("/registration/source_revision");
+    let document = || {
+        serde_json::to_value(
+            persistence::read_harness_database(&root.path)
+                .expect("the document reads")
+                .expect("the session is durable"),
+        )
+        .expect("the document serializes")
+    };
+    let before = document();
+
+    // A created CORE revision is harness-owned, so the source half is the 409 arm. The caller ALSO
+    // asked for `enabled: false`; the old order applied that switch before validation ran.
+    let refused = patch_json(
+        &server,
+        &format!("{path}/toolAtomic"),
+        json!({ "enabled": false, "source": "return 2;" }),
+    )
+    .await;
+
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(
+        refused.message(),
+        "Tool \"toolAtomic\" is harness-owned; its source cannot be rewritten."
+    );
+    assert_eq!(document(), before, "the refusal wrote nothing");
+
+    let row = get(&server, &format!("{path}?limit=100")).await;
+    let atomic = row.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!("toolAtomic"))
+        .cloned()
+        .expect("the row");
+
+    assert_eq!(
+        (
+            atomic["declared"].clone(),
+            atomic["enabled"].clone(),
+            atomic["origin"].clone(),
+            atomic["protected"].clone(),
+            atomic["description"].clone(),
+        ),
+        (
+            json!(false),
+            json!(true),
+            json!("created"),
+            json!(true),
+            json!("Original."),
+        ),
+        "the enabled half must not have been applied"
+    );
+
+    let source = get(&server, &format!("{path}/toolAtomic/source")).await;
+
+    assert_eq!(source.string_at("/revision"), revision);
+    assert_eq!(source.string_at("/source"), "return 1;");
+
+    // The ACCEPTED combined patch: metadata + gate, both applied.
+    let accepted = patch_json(
+        &server,
+        &format!("{path}/toolAtomic"),
+        json!({ "description": "Patched.", "enabled": false }),
+    )
+    .await;
+
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    assert_eq!(
+        accepted.string_at("/registration/source_revision"),
+        revision,
+        "metadata+gate mints no source revision"
+    );
+    let row = get(&server, &format!("{path}?limit=100")).await;
+    let atomic = row.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!("toolAtomic"))
+        .cloned()
+        .expect("the row");
+
+    assert_eq!(
+        (atomic["enabled"].clone(), atomic["description"].clone()),
+        (json!(false), json!("Patched."))
     );
 
     server.stop().await;
@@ -5134,21 +5999,19 @@ async fn a_manual_tool_call_answers_data_for_failure_and_status_for_refusals() {
 
     // DEVIATION, reported: a tool CREATED by this session has a declaration, an installed source
     // revision and a budget slot, but no callable body - the JS/module host that turns that source into
-    // a registration is stage T6 (`knowledge.md` "T6"). The kernel therefore answers the call the way it
-    // answers any name it cannot resolve, and it still answers 200 + `ok: false`, which is the
-    // contract's shape for "the invocation ran and the tool refused".
+    // a registration is stage T6 (`knowledge.md` "T6"). The kernel now RESOLVES the name through the
+    // session ledger and says exactly that, instead of answering "is not registered": the revision
+    // exists, the implementation does not. The answer is still 200 + `ok: false`, the contract's shape
+    // for "the invocation ran and the tool refused".
     assert_eq!(declared_call.status, StatusCode::OK);
     assert_eq!(
         declared_call.body["ok"],
         json!(false),
         "a declaration has nothing to run"
     );
-    assert!(
-        declared_call
-            .string_at("/error/message")
-            .starts_with("Tool \"toolEchoBack\" is not registered."),
-        "and the refusal says which name is missing: {}",
-        declared_call.string_at("/error/message")
+    assert_eq!(
+        declared_call.string_at("/error/message"),
+        "This tool has no Rust implementation in this build."
     );
 
     // The refusals.

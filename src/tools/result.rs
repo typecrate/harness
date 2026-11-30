@@ -52,9 +52,10 @@
 //! 2026-11-28 is the CURRENCY that magnitude is counted in, so the two halves of the reference
 //! rule are now the same rule here. Two residuals are stated rather than papered over, and both
 //! live in `crate::payload`'s header:
-//!   * a lone surrogate prices 6 bytes in TS and cannot exist in a Rust `String` at all (a
-//!     TS-written one arrives as U+FFFD and prices 3), so a document imported from a TS-written
-//!     data root is measured marginally LOW here;
+//!   * a lone surrogate prices 6 bytes in TS and cannot exist in a Rust `String` at all;
+//!     `serde_json` rejects an unpaired surrogate in a JSON document at parse time (it does not
+//!     turn it into U+FFFD), so a TS-written document carrying one is refused before pricing
+//!     rather than measured LOW here;
 //!   * the crate measures its OWN serializer's escaping (`serde_json`), which agrees with
 //!     `JSON.stringify` on every class the oracle test covers.
 

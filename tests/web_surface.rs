@@ -42,7 +42,9 @@ use tokio_util::sync::CancellationToken;
 use typecrate_harness::contract::MODEL_TOOL_RESULT_BUDGET_BYTES;
 use typecrate_harness::payload::model_payload_bytes;
 use typecrate_harness::persistence;
-use typecrate_harness::ports::{ToolExecCtx, ToolExecOutcome, ToolPolicy, ToolRuntime};
+use typecrate_harness::ports::{
+    ToolCallOrigin, ToolExecCtx, ToolExecOutcome, ToolPolicy, ToolRuntime,
+};
 use typecrate_harness::tools::{Options, ToolRegistry, web::WebKeys};
 
 /// Unique per process AND per test, so a parallel `cargo test` never shares a directory.
@@ -266,6 +268,7 @@ fn registry(keys: WebKeys, downloads_root: Option<&Path>) -> Arc<ToolRegistry> {
         web_keys: keys,
         fetch_enabled: true,
         downloads_root: downloads_root.map(PathBuf::from),
+        ..Options::default()
     })
 }
 
@@ -287,6 +290,9 @@ async fn call(
             policy: ToolPolicy::default(),
             action_host: None,
             task_host: None,
+            ledger: None,
+            origin: ToolCallOrigin::Manual,
+            discovery: None,
         })
         .await
 }

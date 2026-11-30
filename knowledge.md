@@ -951,11 +951,12 @@ belong to the same sweep.
 
 ### Executable here, catalogued only
 
-21 of the 36 rows run: the six file tools, `shell`, `gitDiff`, `syntax`, `toolList`, `toolRequest`,
-`fetch`, `search`, `download`, `tasks` (through the session's task host), `actionRequest` (through
-the action host), and the five app tools. The other 15 are the runtime-compiler, record-store and
-thread family
-(`toolRegistry`, `toolManage`, `toolCreate`, `records`, `profiles`, `chapters`, `locations`,
+22 of the 36 rows run: the six file tools, `shell`, `gitDiff`, `syntax`, `toolList`, `toolRequest`,
+`toolManage` (its four READ operations; its three mutations refuse - see the T13 section at the end
+of this file), `fetch`, `search`, `download`, `tasks` (through the session's task host),
+`actionRequest` (through the action host), and the five app tools. The other 14 are the
+runtime-compiler, record-store and thread family
+(`toolRegistry`, `toolCreate`, `records`, `profiles`, `chapters`, `locations`,
 `agentManage`, `agentResult`, `delegate`, `threadFork`, `toolCancel`, `threadSend`, `threadRead`,
 `threadList`): each one mutates or reads live per-session state that the `ToolRuntime` seam does not
 reach. They answer `Tool "{name}" failed: this server does not support {capability}, so "{name}"
@@ -1030,13 +1031,20 @@ one is a rule a later stage might otherwise re-break:
   call still runs inline and awaited, and `tool_result` always settles with `pending: []`
   (`turn.rs:708`), the same reason no `pending:set` is ever minted (see "The projector seam's limits").
   `HarnessPendingTool` is the wire type for a pending call and is never minted (`contract.rs:891-896`).
-* That acceptance is ABSENCE, not a RULE: argument checking stops at the documented `required`
-  properties (`tools/mod.rs:644-659`), nothing reads `properties` or `additionalProperties`, and a full
-  JSON-Schema validator is not a dependency (`tools/mod.rs:638-643`), so `async` falls into the same
-  accepted-and-ignored class as any other unknown argument key — with no error text, and with the
-  declarations still advertising the closed schema (`transport::wire_tool` sends `parameters_json`
-  verbatim, `transport.rs:639-648`). The raw `arguments` string is likewise kept verbatim and echoed
-  (events `turn.rs:612-618`, the block route's `args` `api/turns.rs:499-500`, `argsPreview`
+* That acceptance has TWO SHAPES, and they must not be conflated. The two MANAGEMENT entries
+  (`toolList`/`toolManage`) enforce their declared schemas through `src/tools/validate.rs` (T15-F4):
+  top-level `type`/`required`/`properties`/`additionalProperties`, each property's `type`, `enum`,
+  `minimum`/`maximum`, lengths/items, and nested `items` objects. That gate ALSO applies the
+  reference's reserved-`async` strip first (T21-A1): `{"async":true}` is removed before
+  `additionalProperties:false` sees it, a non-boolean value is the readable type refusal, and a tool
+  whose OWN schema declares `async` keeps it (`toolOwnsAsyncParameter`). Every OTHER entry keeps the
+  old dispatch rule - only the documented `required` properties
+  (`tools/mod.rs:missing_required`) - so a stray/`async` key there is accepted and ignored, with no
+  error text. This is a NARROW management gate, not a crate-wide JSON-Schema validator; there is no
+  dependency that implements one. The declarations still advertise the closed schema verbatim
+  (`transport::wire_tool`), because the crate cannot honour a background launch (`turn.rs:708` always
+  settles `pending: []`). The raw `arguments` string is likewise kept verbatim and echoed (events
+  `turn.rs:612-618`, the block route's `args` `api/turns.rs:499-500`, `argsPreview`
   `projector.rs:1419-1427`, provider replay `transport.rs:1145`), and that is parity rather than a
   delta: the reference strips the key before validation and `execute` but does NOT rewrite the stored
   raw string either (`src/engine/types/index.ts:100-123`).
@@ -1121,11 +1129,15 @@ real provider or the network.
   `cache_key`, so `./x`, `x`, and `C:\\abs\\x` reach one runtime - the rule
   `src/server/runtime.ts:299-308` states. The cache lock is held ACROSS the build, which is what
   stops two concurrent first requests from constructing two registries for one root. A runtime
-  holds the AUTHORITATIVE `Arc<RwLock<..>>` registry / agents / settings copies; the store keeps
-  immutable boot snapshots (`StoreInner` holds `agents` / `registry` as bare `Arc`s with no writer-side
-    accessor, `StoreInner` at `store/mod.rs:708`, the `host_*` Arcs at `:733-742`), so
-  `save()` fills `registry` / `deleted` / `globalSettings` into `store.database_of(&inner)` and
-  hands the result to `persistence::write_harness_database` - TS's two-file unit
+  holds the AUTHORITATIVE `Arc<RwLock<..>>` registry / agents / settings copies; `StoreInner` owns
+  the live host view they feed (`host_registry` / `host_agents` / `host_config` at
+  `store/mod.rs:735`, `:739`, `:743`, seeded by `build_runtime` at `runtime.rs:603`).
+  `Store::database_of` (`store/mod.rs:1643`) is the canonical whole-document builder: one `StoreInner`
+  view supplies the session rows and host members (`registry`, `deleted`, `globalSettings`,
+  `pluginSettings`), and the live per-root `toolSettings` table supplies that member. `runtime.save`
+  (`runtime.rs:689`) hands its host snapshot to `Store::commit_host_view` (`store/mod.rs:1712`), which
+  assigns it and calls `Store::save` (`:1597`) under the same store guard; a failed write restores the
+  complete previous host view before the guard is released. The writer remains TS's two-file unit
   (`sessions.ts:2675-2691`: `state.json` first, then the `agents.json` overlay).
 * `src/api/mod.rs` - the one composition every handler shares: `Ctx` (runtime + method + pathname +
   parsed query + captured params + headers + a `BodyReader`), `ApiResponse` / `ApiResult`,
@@ -1716,17 +1728,21 @@ the LEGACY array" bullet, T5c's "T6's seam" sentence, and T6's shutdown deviatio
 
 ### The ten fixes, and where each one lives
 
-1. **A host write is live state, not boot state** (`runtime.rs:460-468`, `:589`, `:599`, and the host view itself: `StoreInner::host_registry` / `host_agents` / `host_config` at `store/mod.rs:733`, `:738`, `:742`).
+1. **A host write is live state, not boot state** (`runtime.rs:460-468`, `:589`, `:599`, and the host view itself: `StoreInner::host_registry` / `host_agents` / `host_config` at `store/mod.rs:735`, `:739`, `:743`).
    `POST /harnesses`, `PATCH /config` and the agent routes mutate the runtime's OWN
    `RwLock<HarnessRegistry>` / `RwLock<AgentCatalogue>` / `RwLock<ServerConfig>`, while `create_session`
    resolved the harness, the provider trio and the instruction layers from the copies the store was
    `open`ed with. TS has no such split: `api.ts:1974` / `sessions.ts:1827` read `getLoadedConfig()` and
    `getAgentCatalogue()` fresh. The store now owns a HOST VIEW - `StoreInner::host_registry`,
-   `host_agents`, `host_config` (`store/mod.rs:738`, `:742`) with `registry()` / `agents()` / `settings()`
-   accessors on the guard (`:761`, `:767`, `:774`) - and the runtime PUSHES a copy of its own three
-   values into it at creation (`Store::set_host_view` called from `build_runtime`, `runtime.rs:583`) and
-   after every save, every `save_agents` and every rollback (`runtime.rs:661`, `:708`, `:793`, `:819`,
-   `:834`, all through `sync_store`, declared at `:718-747`).
+   `host_agents`, `host_config` (`store/mod.rs:739`, `:743`) with `registry()` / `agents()` / `settings()`
+   accessors on the guard (`:762`, `:768`, `:775`) - and the runtime PUSHES a copy of its own three
+   values into it at creation (`Store::set_host_view` called from `build_runtime`, `runtime.rs:603`).
+   The durable publication path is `runtime.save` -> `Store::commit_host_view` -> `Store::save`
+   (`runtime.rs:689-741`, `store/mod.rs:1712`, `:1597`), serialized by the `save_gate` plus the store
+   guard. `sync_store` (`runtime.rs:747`) is no longer the persist path; it and `sync_store_locked`
+   remain only for the non-persist `save` arm (`:700-704`), `save_agents` (`:836`) and the route
+   rollbacks (`:862`, `:877`). That serialization is stress/error-path evidence, not a claim of formal
+   race freedom.
 2. **The session's endpoint is the session's own provider view** (`store/read.rs:467-478`,
    `api-reads.ts:225` `providerDefaultsOf(record.settings)`). `session_endpoint_of` joins the SESSION's
    base URL / model / key-name with the deployment credential, so a session created against
@@ -2126,11 +2142,17 @@ auto-scanned in TypeScript, so the only thing an operator can change is a settin
   is the persistence rule for every other member of this document - and LENIENT about identity: a
   plugin or a key this build no longer declares is dropped by the restore, as is a stored value that
   now violates its bounds. Empty maps normalize to absent on load, because the writer never emits `{}`.
-* **Settings PATCH durability goes through `runtime.save()`, not `store.save()`.** The store's own
-  commit serializes the session half (`global_settings: None`, `deleted: None`); the host write adds
-  the registry, the tombstones and the operator's provider pair. A settings patch must not drop those,
-  so it uses the same whole-document path `PATCH /config` and `PATCH /harnesses/{name}` use, under the
-  documented lock order (the store call releases its guard, then the host write takes its own).
+* **Settings PATCH durability goes through `runtime.save()`, not `store.save()`.** Since T21-B6 the
+  store's `database_of` is the ONE canonical whole-document builder: it reads the session rows and
+  every host member (`registry`, `deleted`, `globalSettings`, `pluginSettings`, the live
+  `toolSettings`) from a single `StoreInner` view, so an ordinary session commit carries the same
+  members a host write does. `runtime.save()` moves the runtime's live host view into that view via
+  `Store::commit_host_view` and publishes it under the `save_gate`, which serializes host
+  publications through the document write. `commit_host_view` is transactional on failure (T24): it
+  restores the complete previous host view before releasing the store guard, so a concurrent session
+  commit cannot observe or persist a value whose own route answered 500. The store release/reacquire
+  order (`host lock -> store lock`) is unchanged. Concurrency evidence for this path is a stress test
+  plus a deterministic write-failure test; neither is a claim of formal race freedom.
 
 ### The three cheap contract corrections (R7)
 
@@ -2189,8 +2211,9 @@ auto-scanned in TypeScript, so the only thing an operator can change is a settin
    `grep_page_allowance`, `file_list_allowance`), and `READ_CONTENT_BUDGET` IS the cap rather than
    sitting above it. `tests/tools.rs` proves `read`/`glob`/`grep`/`files` pages at the ceiling are
    DELIVERED, not JSON-refused, with every page size derived from the exported allowances. The
-   residuals (a lone surrogate priced as the U+FFFD this crate writes; the crate pricing its own
-   serializer rather than `JSON.stringify`) are stated under the constant.
+   residuals (an unpaired surrogate is rejected by `serde_json` at parse time rather than priced as
+   the `\udXXX` escape TS writes; the crate pricing its own serializer rather than `JSON.stringify`)
+   are stated under the constant.
 3. A session-defined created agent would make `InstructionSource::Session` a value this build EMITS,
    not merely accepts - the same hole "still to port" already records for the created-tool module host.
 
@@ -2687,3 +2710,525 @@ One figure elsewhere in this file is now stale and is NOT re-derived here: the T
 module sizes as they landed in that stage (`src/tools/web.rs` "818", `mod.rs` "1 045"). `web.rs` is
 6,349 lines after this pass and `ssrf.rs` (997) did not exist yet; read those T4 numbers as that
 stage's state, and this section's line references as the current one.
+
+### T13 (2026-12-01): the bounded registry-inspection surface
+
+THE FIVE MANAGEMENT ROWS. `src/tools/catalogue.rs`'s `toolRequest`, `toolList`, `toolManage`,
+`toolCreate` and `toolRegistry` rows were re-synced against the final TypeScript metadata literals
+(`engine/tools/runtime/*.tool.ts`): `toolRegistry` was already byte-exact; `toolRequest` and
+`toolCreate` took their current descriptions (the scoped-run / already-available wording, the
+PURELY STANDALONE creation rule); `toolList` and `toolManage` were replaced whole - descriptions AND
+schemas - so the paging arguments, `toolManage`'s `offset`/`limit`/`field`/`startByte`/`maxBytes`, and
+the executable `fieldsWithheld` marker wording now reach the model. The schema CONTENT was generated
+from the TypeScript object literals by a scratch extractor rather than retyped; the compact JSON
+text is the table's convention, not the contract (the schema is parsed, never compared as text).
+
+`toolList` AND `toolManage`'s READ HALF EXECUTE HERE (`src/tools/manage.rs`):
+
+| operation | state |
+| --- | --- |
+| `toolList` (`offset`, `limit` 1-100 default 10, `fields`) | executed; `{tools, page}` envelope |
+| `toolManage list` (`limit` 1-100 default 5) | executed; details rows |
+| `toolManage details` / `source` / `path` | executed (read-only) |
+| `toolManage create` / `update` / `reload` | REFUSED with a scoped capability sentence; nothing mutates |
+| any other operation | REFUSED with the reference's "not supported" sentence |
+
+THE SHARED BOUND IS ONE MODULE (`src/tools/inspect.rs`, the port of `engine/core/tool-inspect.ts`),
+so the two entries cannot drift:
+
+* a LIST page reserves 24 KiB of `modelPayloadBytes`-measured payload (`TOOL_LIST_PAGE_BUDGET_BYTES`,
+  `TOOL_MANAGE_LIST_PAGE_BUDGET_BYTES`), 8 KiB under the 32,768-byte delivery cap; the loop drops
+  WHOLE trailing rows and never cuts a document, and `nextOffset` is the index AFTER the last row
+  actually carried - never `offset + limit`;
+* a LONE oversized row is COMPACTED, not dropped: its `name` survives, its largest field is ABSENT
+  (never clipped to a preview) and named in `fieldsWithheld.<field>` as
+  `{bytes, form, fetch: {tool: "toolManage", arguments: {operation, name, field}}}`, and
+  `budgetTruncated: true` is set. The marker is directly dispatchable: both halves used verbatim are
+  window 0;
+* a `details`/`source` row that fits the delivery cap is returned BYTE FOR BYTE (no key is added);
+  an oversized one withholds fields largest-text-form first, `name` and the marker keys never;
+* a field window is a resumable UTF-8 BYTE slice (`offset`/`bytes`/`totalBytes`/`hasMore`/
+  `nextOffset`) capped by both `maxBytes` and the delivery budget, with forward alignment at a
+  mid-codepoint offset (`offsetAligned: true`), a one-code-point progress floor, a terminal empty
+  window exactly at EOF, and an ERROR past EOF quoting `totalBytes`. The budget is the ESCAPED
+  payload currency: 16 KiB of `"` is 64 KiB of payload, which is why an escape-heavy window shrinks
+  to 7,834 bytes of module text;
+* the unit is UTF-8 bytes of the field's canonical text form: a string is its own `text`, any other
+  value is its compact JSON `json` text.
+
+THE LEDGER SEAM. The live registry a session exposes is the catalogue PLUS the tools it created, and
+`ToolExecCtx` carries a READ-ONLY one-call snapshot of that ledger
+(`ports::SnapshotToolLedger` / `ports::LedgerTool`). A RUN carries the LIVE port instead
+(`TurnInput::tool_ledger` = `store::tools::LiveToolLedger`), whose `policy`, `snapshot`,
+`created_tools` and `declarations` methods re-read the named session under the store lock on EVERY
+call; that is what makes a same-turn `toolRequest` or an operator create/switch visible to the next
+call (T17, below). `Store::tool_ctx` takes its snapshot under the caller's guard for the REST/manual
+door, and a GLOBAL manual call carries `None` - it has no session registry to reach. A one-call
+snapshot is taken under the store lock and the tool body runs after it is released, so a tool created
+DURING a call can never appear in an answer that call already started.
+
+WHAT IS NOT SIMULATED (stated, not hidden):
+
+* **Lone surrogates never reach a body.** The reference serves an ill-formed UTF-16 string as
+  `form: "json"` because `JSON.stringify` writes `\udXXX`. A Rust `String` is valid UTF-8 by
+  construction, and `serde_json` REJECTS an unpaired surrogate in a JSON document at parse time (it
+  does not decode it to U+FFFD), so no such value reaches `field_text`: strings are `text`,
+  everything else is `json`.
+* **Baseline source was never captured.** A catalogue row is a prepared definition here; `source`
+  answers the reference's own "no editable source revision ... registered from a prepared
+  definition" sentence rather than fabricating module text. Only a session-created tool whose ledger
+  entry carries `moduleText`/`source` is windowable.
+* **No `toolFolders`.** `path` answers `{folders: []}` (plus a known created tool's real
+  `sourcePath`), and a caller-supplied `path` is refused: resolving it needs the Node source
+  compiler this build does not embed.
+* **No dynamic tools.** `create`/`update`/`reload` refuse before touching state; no declaration is
+  ever claimed callable.
+* **`toolRequest`'s scoped-run paragraph was prose only AT THIS STAGE.** The mirrored description
+  named `forbidden` and the session's withheld set while the body still emitted neither. **T14 (below)
+  closed that gap**: the body now executes the discovery contract and emits both. Read this bullet as
+  dated T13 history, not as the current behaviour.
+
+`MISSING_CAPABILITY` is `[(&str, &str); 14]` as of this pass (`toolManage` left the list because
+its read surface runs). The `15` figures earlier in this file belong to the T7-era waves that
+measured them; those sections are dated history, not the current count.
+
+### Verification, run after the last edit (T13)
+
+From `packages/typecrate/harness`: `cargo test` - **23 test targets plus the doc-tests, 644
+passed, 0 failed** - and `cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings`
+and `cargo fmt -- --check` all clean. No release build was run.
+
+### T14 (2026-12-01): executable discovery, the capped set, and the deployment switch
+
+ONE STATE, EVERY VIEW. `toolRequest` is no longer the advertised-but-inert row T13 described: its
+body now runs the reference's discovery pass and mutates persistent session state. The state lives in
+`SessionState` (`src/store/mod.rs`):
+
+* `discovered_tools: Vec<String>` - the capped set (`harness.ts` `activeTools` / `currentEnabledNames`)
+  NEWEST SELECTION FIRST, at most `discovery::MAX_ENABLED_TOOLS` (32). This one vector is what the
+  declarations, the launch gate, the session rows and the document read. A core tool never enters it
+  and spends no slot. It replaced the old unused `discovery_enabled: bool`.
+* `disabled_tools: HashSet<String>` - the conversation switch (`withheldTools`), independent of the
+  cap: an evicted name is not withheld, and a withheld name holds no slot. It covers core names too.
+* `agent_tools` stays persisted for v1 round-tripping but is NOT read by discovery; the reference's
+  discovery state is session-wide, not per-agent.
+
+THE TWO HALVES OF DISCOVERY ARE ONE MODULE (`src/tools/discovery.rs`, 952 lines including tests):
+the PURE selector (`select_tools`, `score_tool`, `score_declared`, `rank`, `vocabulary`,
+`compile_selection_regex`) ported from `engine/core/discovery.ts`, and the STATEFUL answer/mutation
+(`answer`, `enable_tools`) ported from `harness.ts::requestToolsFor`/`enableTools`/`setActiveTools`.
+Keeping them together is deliberate: a result field cannot be explained without both the rank and the
+cap arithmetic.
+
+WIRE SHAPE (`answer`, `src/tools/discovery.rs:693-832`):
+
+| field | rule |
+| --- | --- |
+| `enabled` | only THIS call's matches that got a slot, newest-first; retained prior entries are not repeated |
+| `tools` | returned rows `{name, description, tags}`, ranked exact-name (caller order) > regex > tag score; tag scores exact 4/prefix 3/contains 2, breadth only breaks ties; a 3+-char name/description fuzzy rung is 1 |
+| `matched` | the whole selected union, before `limit`/the cap/denial |
+| `omitted` | `matched - returned - forbiddenSearchable`; cut by `limit`/the bound, never by denial |
+| `forbidden` | denied searchable matches and denied core matches, `{name, reason, allowed: []}`, operator sentence plus loop-breaker; denial is partitioned BEFORE `limit` and never enters the set |
+| `unmatchedTags` | tags that match no searchable row AND no declared core row; single-tag probes use the same selector |
+| `unmatchedNames` | exact names that selected nothing selectable; a name cut by `limit`/the cap is `matched`/`omitted` instead |
+| `availableTags` | sorted searchable vocabulary, only when nothing matched |
+| `alreadyAvailable` | declared core matches minus denied names; never selected, enabled, or charged a slot |
+| `evicted` | previous slots displaced by this call; absence-conditional |
+| `remaining`/`truncated`/`note` | never emitted; the first two belong to the T13 page contract, and `note`'s rank projection does not exist here |
+
+A query is `names` (case-sensitive exact, caller order, de-duplicated), `tags` (trim/lowercase/dedup)
+and `regex` (`/source/flags`, `i`/`m`/`s` translated, JS-only flags accepted and ignored). An empty or
+invalid regex is a FAILED tool call, not an empty answer; an empty query succeeds with the vocabulary
+and no matches. `limit` is a finite `f64` floored and clamped at 0; it narrows this answer and slot
+admission only and can never raise the 32 bound.
+
+CAP KERNEL (`enable_tools`, `src/tools/discovery.rs:607-667`): filter previous entries through the
+caller's `occupies` predicate; take the first 32 unique matches as the new newest set; fill leftover
+capacity with retained previous entries in old order; the write is one assignment. `enabled` is the
+matches that survived, `omitted` the matches beyond 32, `evicted` the previous entries that lost
+their slot (retained ones are not evicted). Repeating a query is byte-identical.
+
+`SessionDiscovery` (`src/store/tools.rs:1071-1263`) implements the new `ports::ToolDiscovery` seam.
+It holds a cheap `Store` clone and the session id, takes the store lock for the whole read-mutate-write
+step, computes against a LOCAL active vector, then assigns and commits once. An invalid regex cannot
+half-apply; a commit failure rolls the state back through `store.rollback_state`. The lock is
+released before the tool body awaits (the tool runs after `tool_ctx` returns), so the store mutex is
+never nested. `Store::tool_ctx` attaches the seam only for `toolRequest` and only with a session;
+the global manual route matches the session-bound refusal before the runtime.
+
+THE SEED IS THE SERVER POSTURE (`Store::seed_discovered_tools`, `src/store/tools.rs:894-929`): a new
+session starts with every executable searchable registration in registration order (catalogue order,
+then created order), minus the deployment deny and the conversation switch, capped at 32. This is the
+reference's `enableAllTools: true`; it is why a fresh toolbox row reads `origin: discovered`. A reset
+forgets the switch and re-runs the seed (`src/store/session.rs:578-584`). A restore does NOT seed: it
+restores the persisted order, then prunes (`SessionState::prune_discovered`).
+
+THE SWITCH KERNEL (`apply_tool_switch`, `src/store/tools.rs:1004-1063`): PATCH `enabled` is accepted
+for EVERY registered name, core included, with NO `protected` 403 and NO idle gate. A searchable name
+moves its cap slot (newest-first insert on enable, drop on disable) and the withheld set together; a
+core/slotless name moves only the withheld set. Repeating a decision is accepted and still commits;
+`changed` reports either set. A model call answers the conversation sentence; the manual door runs
+the tool anyway. The toolbox's four figures stay four questions (`session_tool_rows`,
+`src/store/tools.rs:324-431`): `declared` = core view minus switch, `enabled` = call axis minus
+switch, `origin` = created/discovered/catalogue keyed on the capped set, `protected` = the LIVE
+registration's core visibility (`is_protected`, `src/store/tools.rs:158-169`). `scope` is
+`session_required` only for `CORE_TOOL_NAMES` (`toolRequest`, `tasks`), `session_only` otherwise,
+including protected `toolCancel` and core `read` (`src/store/tools.rs:454-464`).
+
+DELETE (`src/store/tools.rs:784-840`, `src/api/session_tools.rs:335-400`) keeps the reference's three
+refusals: 404 unknown, 403 protected, 400 inherited/no-local-registration. A discovered catalogue
+name and a created revision are removable (200). This build has no per-session registry overlay, so
+removing a discovered catalogue name drops its membership and the static row survives as
+`origin: catalogue, enabled: false`; the reference removes the name. A created removal also drops its
+switch and slot. `removed_created` distinguishes the two; `restored_inherited` is always false.
+
+LAUNCH GATE (`src/tools/mod.rs::dispatch`, 566-674): after name resolution and the missing-capability
+check, a MODEL call is refused in order by the deployment deny, the conversation switch, then the
+capped set. The required-property check runs AFTER the gates so a guessed name reads the gate rather
+than a schema complaint. A MANUAL call skips all three, exactly like `harness.executeTool`, nested
+`context.callTool` and the REST execution doors. A created tool (not in the static catalogue) is
+resolved through the ledger: A MODEL call still runs the same gate, and both doors then answer
+`This tool has no Rust implementation in this build.` instead of "not registered". A withheld
+`toolRequest` also suppresses the unknown-tool "Call toolRequest ..." hint.
+
+THE DEPLOYMENT SWITCH is `src/tools/settings.rs`. ONE process-static table keyed by the NORMALIZED
+database root holds the deny set, the accepted-switch counter and a once-per-root seed from the
+document's `toolSettings` member. It is read live by `ToolRegistry::is_declared` (deny removes a
+declaration), by `dispatch` (the model sentence), by the seed, and by discovery (`forbidden` with the
+loop-breaker clause). `PATCH {root}/tools/{id}` (`src/api/tools.rs:186-241`) accepts the LISTED
+catalogue names (listed core rows included), one boolean field, no idle gate; it applies live first,
+then writes the document under the store lock; a failed write does not roll the live value back. An
+empty deny list removes the member, and an idempotent switch still bumps the counter. A session row
+keeps its membership under a deployment deny: only the model's reach moves, and re-enabling revives it
+with no rebuild. `PATCH .../sessions/{id}/tools/{name}` with a content field on a catalogue row is the
+capability refusal (403, no runtime compiler); the `enabled`-only arm is the switch above.
+
+PERSISTENCE is additive to the v1 envelope (`SessionState::durable_record`,
+`src/store/mod.rs:2128-2139`):
+
+```json
+"core": {
+  "disabledTools": ["shell"],                  // older spelling, still written sorted
+  "discovery": {
+    "enabled": ["timeNow", "shell"],            // newest-first capped set
+    "withheld": ["shell"]                       // same switch, sorted
+  }
+}
+```
+
+Restore reads `core.discovery.enabled` as an ordered string array and unions
+`core.discovery.withheld` with `core.disabledTools` (`restore_discovered_tools` /
+`restore_withheld_tools`, `src/store/mod.rs:3021-3069`). A missing member, or the pre-T14 boolean
+`enabled`, restores as empty ("no discovery recorded"); a create then seeds and a restored session
+stays empty until it discovers, the reference's own pre-feature rule. `prune_discovered`
+(`src/store/mod.rs:1996-2018`) then drops duplicates, core/pending-only names, vanished and
+removed-created registrations and withheld names, and trims to 32 preserving the newest leading
+entries. `sync_created_enabled` re-derives each created tool's persisted `enabled` mirror from the one
+switch state after every switch/discovery pass.
+
+STATED DELTAS (also in `docs/parity.md`):
+
+* no per-session registry overlay: DELETE of a discovered catalogue name leaves the static row;
+* created tools are declarations only, never compiled; discovery can enable/declare one, but a call
+  that passes the gate answers the no-implementation sentence;
+* one fixed bound: no `maxEnabledTools` deployment knob;
+* no `note`: it needs rank-projected core declarations, and this build has no rank projection;
+* `forbidden.allowed` is always `[]` because delegation/run scopes are unported (the reference emits
+  the field even when only the operator denial is the reason);
+* `remaining`/`truncated` are not discovery fields (they belong to T13's page contract).
+
+TESTS. `tests/discovery.rs` is the new state matrix (12 tests): seed order + row origins, union/rank
++ `alreadyAvailable`, unmatched/vocabulary/empty query, cap + eviction, idempotence, withheld
+(searchable and core) across discovery/declarations/launch/manual, deployment deny across
+seed/discovery/rows/launch/manual/re-enable, reset, restart restore/prune, created-tool slot/switch/
+removal, discovered catalogue DELETE + protected refusal, and the no-session `toolRequest` refusal.
+`tests/http_sessions.rs` adds `the_session_toolbox_states_origin_scope_and_the_reversible_switch` and
+`the_deployment_switch_gates_the_seed_and_discovery_but_not_the_operator_door`. `tests/tools.rs` adds
+`tool_request_requires_a_session_and_delegates_to_the_session_seam` and
+`the_launch_gate_refuses_a_model_call_and_the_manual_door_bypasses_it`; its T13 toolbox/created-tool
+tests were updated to the seeded `discovered` origin. `src/tools/settings.rs` and
+`src/tools/discovery.rs` carry unit tests for per-root isolation/defaults and the selector/cap kernels.
+
+### Verification, run after the last edit (T14)
+
+From `packages/typecrate/harness`: `cargo test` - **24 test targets plus the doc-tests, 666
+passed, 0 failed** - and `cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings`
+and `cargo fmt -- --check` all clean. The cross-package bridge check
+`cargo test --manifest-path ../services/Cargo.toml --test harness_gateway` passed **8/8**. No release
+build was run.
+
+### T17 (2026-12-01): live registry reads, per-request declarations, strict management schemas
+
+THE INTERFACE T18 MUST KEEP. `ports::ToolLedger` gained three methods beside `created_tools`:
+
+```rust
+fn policy(&self) -> ToolPolicy;                   // live registration/enablement view
+fn snapshot(&self) -> ToolSessionSnapshot;        // ONE lock: { policy, created }
+fn declarations(&self) -> Vec<contract::ToolDecl>; // the set the NEXT request is offered
+```
+
+`store::tools::LiveToolLedger { store, session_id }` implements them by taking the store lock and
+reading the named session on every call. `TurnInput::tool_ledger` is now `Arc<dyn ToolLedger>` with
+that LIVE meaning; `TurnInput::tools` survives only as the bare-executor fallback. A turn call:
+
+* resolves `snapshot()` (or the cheaper `policy()` when the call reads no created rows) at CALL time -
+  never at turn start - and builds `ToolExecCtx.policy` from it;
+* attaches a `ports::SnapshotToolLedger` built from the same snapshot for `toolList`/`toolManage`/a
+  created revision, so the launch gate and the reported rows share one state;
+* calls `declarations()` inside `request_with_retries`, immediately before EVERY provider attempt
+  (retries included). There is no turn-start `Vec<ToolDecl>` in the request path.
+
+Operator paths that must keep this interface honest: `Store::tool_ctx` (REST/manual) can stay a
+one-call snapshot because it is rebuilt per call under the caller's guard; `Store::tool_ledger` must
+stay LIVE for runs. A future store change that snapshots there again re-introduces T15-F1/F2.
+
+LIVE INVENTORY (T15-F3). `tools::registration_of(options, entry)` is the three-way answer
+`Live | Unconfigured | Absent`:
+
+* `Absent` = a `MISSING_CAPABILITY` name. `toolList`, `toolManage list`, `details` and `source`
+  omit/refuse it with "not registered", matching a registry underload never built.
+* `Unconfigured` = `search` without a credential and `fetch` when the deployment disabled it. The
+  row is kept in the inventory and its details row carries the explicit `availability` block with
+  `enabled: false`.
+* `Live` keeps the old visibility/policy rule. `ToolRuntime::is_registered` carries the same gate to
+  the seed and the `toolRequest` pool, so neither can enable an absent name. The catalogue table is
+  untouched: all five management entries remain.
+
+STRICT MANAGEMENT SCHEMAS (T15-F4, T21-A1/A2). `src/tools/validate.rs` is deliberately narrow: it
+validates the keywords the two management entries declare (`type`, `enum`, `minimum`/`maximum`,
+lengths/items, `required`, `properties`, `additionalProperties: false`, nested `items` objects). It
+runs at the top of `tool_list`/`tool_manage`, returns `ToolFailure::Rejected` (no duration), and
+leaves every other entry on the old `missing_required` rule. T21-A1 strips the reference's reserved
+`async` switch before this gate (the answer is identical to the same call without it, a non-boolean is
+the readable type refusal, and a property the tool's own schema declares is never stripped). T21-A2
+reads `integer` as `Number.isInteger` (`2.0`/`1e2`/`-0.0` are integers, `2.5` is not) and compares
+integer ranges through i128, so a large bound can neither round a value into range nor overflow a
+cast. `page_cursor`'s clamp is now the direct/internal-caller rule only; a supplied invalid value
+never reaches it through dispatch. Defaults are for OMITTED fields.
+
+MODEL CAVEAT (T15-F5). `tools::host_caveat("toolManage")` is appended by
+`tools::model_description` to the model-facing `ToolDecl` AND to `toolRequest` row descriptions. The
+canonical `Entry::description`, `GET /tools`, and the `toolManage details` row stay the exact
+TypeScript mirror.
+
+SMALL FIXES (T17-F). `inspect::window` saturates `offset + max_bytes` before clamping to the field,
+so a direct `usize::MAX` width cannot overflow-panic and is still shrunk by the delivery budget.
+`withhold_fields` no longer skips `null` (only `undefined` is filtered in TS; JSON has no undefined).
+The lone-surrogate notes in `src/{contract,payload,core_pruning}.rs`, `src/tools/{inspect,result}.rs`,
+`docs/parity.md` and `README.md` now state that `serde_json` REJECTS an unpaired surrogate at parse
+time - it does not substitute U+FFFD.
+
+Tests added: `tests/discovery.rs::a_runs_tool_ledger_re_reads_the_session_on_every_call` and
+`discovery_rows_carry_the_host_caveat_but_the_catalogue_stays_canonical`;
+`tests/turn.rs::a_same_turn_tool_request_reaches_the_next_request_and_each_call_reads_live_metadata`
+and `a_retry_resolves_the_declarations_for_each_attempt`;
+`tests/tools.rs::the_management_inventory_reports_only_live_registrations`,
+`the_management_schemas_reject_invalid_arguments_instead_of_clamping_them` and
+`the_model_facing_declaration_carries_the_host_caveat_without_editing_the_catalogue`; plus the
+`inspect` unit tests for the saturated width, the null candidate and surrogate rejection.
+
+### Verification, run after the last edit (T17)
+
+From `packages/typecrate/harness`: `cargo test` - **25 test targets plus the doc-tests, 676 passed,
+0 failed** - and `cargo check --all-targets`, `cargo clippy --all-targets -- -D warnings` and
+`cargo fmt -- --check` all clean. The full log is `Temp/typecrate-live-correction/t17-full-final2.log`
+in the repo root. No release build was run.
+
+### T18 (2026-12-01): discovery correction — durability, atomic writes, created-tool deny, live inventory
+
+The T17 interface is unchanged: `Store::tool_ledger` is still the LIVE `ToolLedger` (fresh
+`policy`/`snapshot`/`declarations` per call), the turn still resolves declarations immediately before
+every provider attempt, `tools::Registration::{Live,Unconfigured,Absent}` still gates the inventory,
+and the strict `toolList`/`toolManage` schemas plus per-request declarations are untouched. T18 fixes
+the state that fed those reads. The F-numbers below are the review's; T15-F1/F2 were the live-ledger
+findings T17 already closed.
+
+**T18-F1 — `toolSettings` durability (`src/store/mod.rs:1625-1663`).** `Store::database_of` rebuilt
+the document with an empty `extra`, so the PATCH route's `toolSettings` member survived only until the
+next ordinary save: creating a session, settling a turn, or a `toolRequest` commit rewrote
+`state.json` without it, and a genuinely fresh process then re-enabled every denied tool. Every
+document producer (`Store::commit`, `Store::save`, the host save in `runtime.rs`, the PATCH route)
+now carries the member from the LIVE per-root switch table (`live_tool_settings_member`), which reads
+`tools::settings::disabled` at commit time under the store guard. The PATCH route no longer re-inserts
+its earlier read (`src/api/tools.rs`), which removed a stale-write race between two concurrent
+switches. An empty deny list still removes the member (`persistence::tool_settings_member_value`).
+Lock order stays one-way: the settings mutex is a leaf; no caller holds it while taking the store
+lock, and `ToolRegistry::is_declared` already took store -> settings. Pinned by
+`tests/http_sessions.rs::the_deployment_switch_gates_the_seed_and_discovery_but_not_the_operator_door`:
+the document is asserted after the session create, after the `toolRequest` commit, after each PATCH,
+and a CHILD PROCESS with an empty settings table asserts the deny AND the durable re-enable from the
+file. `runtime::evict_runtime`-only restarts are deliberately not used: they kept the static table
+warm and could pass while the file had lost the member.
+
+**T18-F3 — a replacement never undoes the switch (`src/store/tools.rs:571-688`).** `create_session_tool`
+used to `disabled_tools.remove(name)` on a replacement, silently re-enabling a name the user had
+withheld. `acceptTool` keeps `withheldTools` intact and only reconciles the capped set: a core name is
+slotless, a withheld searchable name takes no slot, and every other searchable registration takes the
+newest slot. The replacement now follows that rule. Pinned by
+`tests/discovery.rs::re_registering_a_withheld_created_tool_keeps_it_withheld`.
+
+**T18-F4 — the combined PATCH is all-or-nothing (`src/store/tools.rs:698-863`).** The old order applied
+`enabled` before the source/visibility checks could fail, so a 409 left a withheld, re-revisioned tool
+in memory while the route answered an error and never committed. Every fallible check now runs before
+the single publish; the switch is applied only after the registration is installed, and the creation
+counter is not bumped by a refused patch. Pinned by
+`tests/discovery.rs::a_refused_combined_patch_leaves_memory_document_and_gate_untouched` (memory,
+document through a following ordinary save, declarations and the model gate) and
+`tests/http_sessions.rs::a_refused_combined_tool_patch_does_not_apply_the_enabled_half` (REST 409,
+unchanged document, source route, and the accepted metadata+gate arm).
+
+**T18-F5 — created revisions obey the deployment deny (`src/store/tools.rs:303-329, 976-1009`).**
+`declarations_for`, `seed_discovered_tools` (and therefore reset, `src/store/session.rs`) apply
+`ToolRuntime::globally_enabled` to a created CORE or SEARCHABLE revision exactly as to a catalogue
+row. The model launch gate already checked `options.tool_settings.enabled` for a created name, so the
+list and the gate now agree; a session's ledger stays session-scoped. Pinned by
+`tests/discovery.rs::the_deployment_deny_gates_created_searchable_and_core_tools`.
+
+**T18-F5 rows — `declared` vs the current offer (`src/store/tools.rs:231-240, 387-498`).** `declared`
+is the FROZEN definition's `coreTools` membership (`api-reads.ts:1311`), not the current
+`declared()` offer. A core row the conversation withheld, or the deployment denied, stays
+`declared: true` and states the gate in `enabled: false` / the declaration list. A created core name
+is live but is not in the frozen `coreTools`, so it reads `declared: false`. Pinned by
+`tests/discovery.rs::a_core_row_separates_frozen_membership_from_the_current_offer` and the updated
+withheld-core assertion.
+
+**T18-F6 — the operator `/tools` inventory (`src/store/commands.rs:270-398`).** `/tools` read
+`declarations_for`, so it hid every withheld, evicted or deployment-disabled name and could not name
+an unconfigured conditional row. It now lists the live catalogue (`missing_capability(name).is_none()`
+- i.e. `Registration::Absent` omitted, `Unconfigured` kept, the same posture as `toolManage`'s
+inventory) plus the session's created revisions, sorted by ASCII name. Pinned by
+`tests/discovery.rs::the_tools_command_lists_the_whole_live_registry_sorted`.
+
+**T18-F6 `toolCancel` — truthfully unregistered.** `toolCancel` is pending-only: underload registers it
+while a cancellable tool is pending, and this build has neither a background scheduler nor a pending
+list (the name is in `MISSING_CAPABILITY`). T18 removed the invented `core/protected` session row;
+`GET/PATCH/DELETE /sessions/{id}/tools/toolCancel` now answer the shared
+`Unknown tool "toolCancel" in session "…".` 404, and `/tools` omits it. The global catalogue row (with
+its availability hint) stays, because `GET /tools` is the catalogue inventory, not a registration
+claim. The missing pending-tool capability is the documented delta; no fake row was added. Pinned by
+`tests/http_sessions.rs::the_session_toolbox_states_origin_scope_and_the_reversible_switch` and the
+discovery seed test.
+
+**T18-F8/F12 — the restore prune reads the LIVE registry (`src/store/mod.rs:1679-1712`).** Restore
+prunes both persisted tool lists against `is_registered`: a missing-capability name, a conditional row
+whose provider is gone, an unknown name from an old/merged document, a core name in the capped list,
+and a name whose created revision was removed all lose the membership. `runtime.is_registered` alone
+is TRUE for a name with no catalogue row (it accepts created revisions), so the withheld prune also
+requires a catalogue lookup; without that, an unknown name would keep a switch that could shadow a
+future registration. Valid created revisions restore from `core.createdTools` and keep a live switch;
+the old boolean `discovery.enabled` still restores as "no capped set", and `disabledTools` is still
+read as the older spelling of `discovery.withheld`. Pinned by
+`tests/discovery.rs::a_restore_prunes_unknown_and_no_longer_live_tool_membership` and
+`::an_old_boolean_discovery_member_restores_without_inventing_slots`.
+
+**T18-F10 — the definition's discovery member (`src/store/read.rs:610-620`).** `session_definition_of`
+emitted a hard-coded `discovered_tools: None`; it now emits the session's actual capped set and omits
+the member only when the set is empty (`api-reads.ts:2045-2047`). The empty omission keeps an old
+document byte-shaped. Pinned by
+`tests/discovery.rs::the_definition_resource_reports_the_actual_capped_set`.
+
+**T18-F9 — the native regex engine (conditional item).** `grep` and the `toolRequest` name regex use
+Rust's `regex` crate, not a JavaScript engine. Lookaround (`(?=)`, `(?<=)`, `(?!)`) and
+backreferences (`\1`) are unsupported and refused with the crate's parse error; a Rust-only inline flag
+such as `(?i)` compiles where JavaScript rejects it. This was already stated for `grep`
+(`knowledge.md` "Files and syntax"); the `toolRequest` selection regex now states it too. A repeated
+flag (`/foo/ii`, `grep flags "ii"`) is refused: JavaScript throws `Invalid flags` for a duplicate, and
+the port must not compile a different request. Tag sorting and the unreachable bare-array tolerance
+need no change (ASCII name order is already exact for the wire names).
+
+TESTS ADDED (T18): `tests/discovery.rs` gains
+`re_registering_a_withheld_created_tool_keeps_it_withheld`,
+`a_refused_combined_patch_leaves_memory_document_and_gate_untouched`,
+`the_deployment_deny_gates_created_searchable_and_core_tools`,
+`a_core_row_separates_frozen_membership_from_the_current_offer`,
+`the_tools_command_lists_the_whole_live_registry_sorted`,
+`the_definition_resource_reports_the_actual_capped_set`,
+`a_restore_prunes_unknown_and_no_longer_live_tool_membership`,
+`an_old_boolean_discovery_member_restores_without_inventing_slots`; `tests/http_sessions.rs` gains
+`a_refused_combined_tool_patch_does_not_apply_the_enabled_half`, the child-process durability probe
+and the document assertions in the deployment-deny test; `tests/tools.rs` pins the duplicate-flag and
+lookaround/backreference refusals; `src/tools/discovery.rs` pins the duplicate selection flag.
+Two T14 assertions were corrected: a withheld core row is `declared: true` (F5), and `toolCancel` has
+no session row (F6).
+
+### Verification, run after the last edit (T18)
+
+From `packages/typecrate/harness`:
+
+* `cargo test` - **685 passed, 0 failed, 1 ignored across 24 test targets plus the doc-tests**. The
+  ignored test is `tests/http_sessions.rs::fresh_process_tool_settings_probe`, the child half of the
+  T18-F1 durability proof; the parent runs it with `--exact --ignored` in a second OS process.
+* `cargo check --all-targets` - clean.
+* `cargo clippy --all-targets -- -D warnings` - clean.
+* `cargo fmt -- --check` - clean.
+* `cargo test --manifest-path ../services/Cargo.toml --test harness_gateway` - **8 passed, 0 failed**
+  (the cross-package gateway check).
+
+Full logs: `Temp/typecrate-discovery-correction/t18-final-*.log` in the repo root. No release build
+was run. Red/green was checked for the two fixes most able to pass vacuously: with
+`live_tool_settings_member` forced to `None`, the durability test fails at the first ordinary save
+with `left: None`; with the withheld prune reverted to `runtime.is_registered` alone, the restore test
+leaves `goneTool` in the withheld set. Both were reverted before the final run.
+
+### T21 (2026-12-01) and T24: whole-document host members, frozen rows, transactional host publication
+
+T21 corrected the final integrated-harness review findings; T24 closes the last host-write window.
+Keep these rules together because they all rest on ONE canonical document view.
+
+**B6 - the store is the whole-document writer (`src/store/mod.rs::database_of`).** The document is
+built from a single `StoreInner` view: the live session rows plus that view's `host_registry`
+records, `deleted` tombstones, `host_config` as `globalSettings`, `pluginSettings`, and the live
+`toolSettings` member. Ordinary session/tool commits therefore carry the same host members as a host
+write; a session create can no longer erase a `PATCH /config` pair, a custom registry row, or a
+built-in tombstone. Old v1 documents still restore through the same optional members, and the host
+view is per root (one `Store` per runtime).
+
+**B7 - host publications are gated, and session commits read the guarded view.**
+`HarnessRuntime::save` clones the live registry/agents/config, hands them to
+`Store::commit_host_view`, and that call assigns and writes under the SAME store guard. The
+`save_gate` mutex wraps the whole clone/assign/write unit, so a host save that began with an older
+view cannot publish after a newer save. A session/tool commit does not take the gate: it builds the
+document under the store guard at write time, which is what keeps its host members and sessions one
+consistent state. The concurrent test is STRESS evidence plus a deterministic error-path test, not a
+proof of formal race freedom.
+
+**T24 - `commit_host_view` is transactional on failure.** Before assigning the candidate it captures
+the complete previous `host_registry`/`host_agents`/`host_config`; on ANY `Store::save` error it
+restores all three before releasing the guard. The failed host value is therefore never observable
+to a concurrent session commit, and the file on disk stays the last successfully written document.
+A route-level rollback (`restore_registry`/`restore_agents` -> `sync_store`) still runs for its own
+in-memory state and is idempotent with the restored store view: it re-assigns the same previous
+values. Pinned deterministically by
+`tests/http_host.rs::a_failed_host_write_restores_the_previous_view_before_a_session_commit`, which
+turns `state.json` into a directory (rename fails with `EISDIR`, no permission bits involved), fails a
+host write carrying a tombstone/agent retirement/config move, checks memory and `database_of`, then
+runs an ordinary session commit and asserts the document holds the OLD host members plus both
+sessions and contains the failed model nowhere.
+
+**C9 - frozen row membership.** `Store::definition_core_names` reads the persisted
+`HarnessDescriptorRecord.core_tools` when present, like underload's `record.definition.coreTools`, so
+a later provider/config change does not flip an old session's `declared` figure. Current live
+registration still gates the call axis, and created core rows remain `declared: false`. Pinned by
+`tests/discovery.rs::a_restore_keeps_frozen_core_membership_across_a_config_change`.
+
+**C10 - direct-store delete atomicity.** `Store::delete_session_tool` performs every refusal check
+before mutating, so a direct caller that gets the unknown-name 404 cannot un-withhold a name as a side
+effect. Pinned by
+`tests/discovery.rs::deleting_an_unknown_name_does_not_touch_the_conversation_switch`.
+
+**A3/A4 - the unknown-tool sentence names current declarations.** It filters catalogue rows through
+`tools::is_declared_with` (registration, operator deny, conversation switch, core/grants) and the
+session's effective created names through the same deployment switch; an empty answer is `none`,
+never the static `ENTRIES` table. Pinned by
+`tests/tools.rs::the_unknown_tool_sentence_names_only_current_declarations`.
+
+**T24 final verification (after the last edit).** From `packages/typecrate/harness`: `cargo test` -
+**696 passed, 0 failed, 1 ignored** across 25 result targets (including doc-tests). The ignored item is
+the T18-F1 child probe; its parent
+`tests/http_sessions.rs::the_deployment_switch_gates_the_seed_and_discovery_but_not_the_operator_door`
+passed and spawns it with `--exact --ignored` in a second OS process. `cargo check --all-targets`,
+`cargo clippy --all-targets -- -D warnings` and `cargo fmt -- --check` are clean;
+`cargo test --manifest-path ../services/Cargo.toml --test harness_gateway` is 8 passed, 0 failed.
+The T24 rollback test was checked RED (its restore arm temporarily removed: it failed at "the failed
+tombstone is not in the live registry") and GREEN after restoring the byte-identical file. Logs:
+`Temp/typecrate-rollback-correction/`.

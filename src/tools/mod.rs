@@ -19,11 +19,21 @@
 //!     (`immediateResult` with `outcome: 'rejected'`: an unknown tool, malformed
 //!     arguments, or a schema mismatch).
 //!
-//! A tool the catalogue lists but this build cannot run (the session-scoped registry,
-//! record-store, delegation and thread controls) takes the SECOND class with a sentence
-//! naming the missing capability, so the model gets an actionable answer and the run
-//! keeps going. Every such name is listed in [`MISSING_CAPABILITY`] and in
-//! `knowledge.md`.
+//! A tool the catalogue lists but this build cannot run (the runtime-compiler mutations,
+//! the record store, delegation and the thread controls) takes the SECOND class with a
+//! sentence naming the missing capability, so the model gets an actionable answer and the
+//! run keeps going. Every such name is listed in [`MISSING_CAPABILITY`] and in
+//! `knowledge.md`. `toolList`/`toolManage` are NOT in that list: their read surface runs
+//! (`src/tools/manage.rs`), and only `toolManage`'s mutations refuse - from inside the
+//! body, with a scoped sentence, because the ENTRY is executable. Those mutations are also
+//! advertised to the model with an appended host-availability caveat ([`host_caveat`]), never
+//! as silently successful.
+//!
+//! THE LIVE INVENTORY IS WHAT THIS BUILD REGISTERS (T15-F3). [`registration_of`] answers
+//! `Live`/`Unconfigured`/`Absent`, and `ToolRuntime::is_registered` carries that gate to the
+//! server seed and the `toolRequest` pool. A `MISSING_CAPABILITY` name is ABSENT (the management
+//! inventory omits it and a call answers "not registered"); the keyless `search` row and a disabled
+//! `fetch` row are UNCONFIGURED (kept, with their availability state and `enabled: false`).
 //!
 //! PATHS ARE UNSANDBOXED ON PURPOSE: the TS tools run with the server process's
 //! permissions, and a workspace agent legitimately reads an absolute path outside the
@@ -32,11 +42,16 @@
 
 pub mod catalogue;
 pub mod command;
+pub mod discovery;
 pub mod files;
+pub mod inspect;
+pub mod manage;
 pub mod result;
+pub mod settings;
 pub mod ssrf;
 pub mod syntax;
 pub mod text;
+pub mod validate;
 pub mod web;
 
 use std::path::PathBuf;
@@ -50,10 +65,11 @@ use crate::contract::{
     ToolAvailability, ToolAvailabilityState, ToolDecl, ToolDetail, ToolExecutionScope,
     ToolExecutionScopeKind, ToolSummary,
 };
-use crate::ports::{ToolExecCtx, ToolExecOutcome, ToolPolicy, ToolRuntime};
+use crate::ports::{ToolCallOrigin, ToolExecCtx, ToolExecOutcome, ToolPolicy, ToolRuntime};
 
 use catalogue::{ENTRIES, Entry, Group};
 use result::ToolFailure;
+use settings::ToolSettings;
 use web::WebKeys;
 
 /// `harnesses/core.ts:69` `CORE_TOOL_SESSION_HINT` - the one sentence a client prints for
@@ -76,14 +92,10 @@ pub const WEBFETCH_UNCONFIGURED_HINT: &str = "Web fetch is not enabled on this s
 /// per-session record store, the agent roster, or another conversation - none of which
 /// the tool-runtime seam reaches. A created tool's body is the same story (`T3` registers
 /// declarations, it cannot compile a body).
-const MISSING_CAPABILITY: [(&str, &str); 15] = [
+const MISSING_CAPABILITY: [(&str, &str); 14] = [
     (
         "toolRegistry",
         "compiling and registering a tool from editable source (the runtime compiler)",
-    ),
-    (
-        "toolManage",
-        "reading and changing a live tool registration (the runtime compiler)",
     ),
     (
         "toolCreate",
@@ -149,6 +161,83 @@ pub fn missing_capability_hint(name: &str) -> Option<String> {
     })
 }
 
+/// How one catalogue row participates in THIS deployment's LIVE registry.
+///
+/// THE LIVE INVENTORY IS NOT THE STATIC TABLE. Underload's `listTools()` walks the registry the
+/// harness actually built: a name this build cannot execute, or a conditional row whose provider is
+/// not configured, is simply not there. The management inventory therefore needs this three-way
+/// answer rather than the old "catalogue row exists, so call it enabled" rule (T15-F3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Registration {
+    /// Executable here and configured (or unconditional): underload would have registered it.
+    Live,
+    /// Deliberately LISTED but unusable until its provider is configured (`search` without a
+    /// credential, `fetch` when the deployment switched it off). The toolbox keeps the row and
+    /// states its availability; the management inventory keeps it too, but never calls it enabled.
+    Unconfigured,
+    /// Never registered in this build because the capability is missing (`MISSING_CAPABILITY`).
+    /// The live inventory omits it and `toolManage details/source` answer "not registered" - the
+    /// same answer underload gives a name absent from its registry.
+    Absent,
+}
+
+/// The registration state of one catalogue row for a deployment's options.
+///
+/// Kept a free function so `tools/manage.rs` can ask the question without owning a `ToolRegistry`
+/// (the runtime passes its `Options`); [`ToolRegistry::registration_of`] delegates to it.
+#[must_use]
+pub fn registration_of(options: &Options, entry: &Entry) -> Registration {
+    if missing_capability(entry.name).is_some() {
+        return Registration::Absent;
+    }
+
+    // The two environment rows are REGISTERED only when their provider exists
+    // (`harnesses/index.ts:195-218` only adds them when configured). This build keeps their
+    // catalogue rows visible so the Tools pane can say why, but they are not callable.
+    if entry.group == Group::WebSearch && !options.web_keys.has_search_key() {
+        return Registration::Unconfigured;
+    }
+
+    if entry.group == Group::WebFetch && !options.fetch_enabled {
+        return Registration::Unconfigured;
+    }
+
+    Registration::Live
+}
+
+/// The model-facing description of a catalogue row: the canonical metadata text, plus the host's
+/// own availability caveat where this build implements only part of the declared contract.
+///
+/// WHY THIS DOES NOT EDIT THE CATALOGUE: `Entry::description` is the exact mirror of the TypeScript
+/// manifest, and the operator surfaces (`GET /tools`, `toolManage details`) must keep showing that
+/// canonical contract. The model is offered a DECLARATION, which is this host's statement of what
+/// it can actually run, so the caveat is appended to that copy only (`ToolRuntime::declarations`,
+/// `toolRequest` rows).
+#[must_use]
+pub fn model_description(name: &str, canonical: &str) -> String {
+    match host_caveat(name) {
+        Some(caveat) => format!("{canonical}\n\n{caveat}"),
+        None => canonical.to_owned(),
+    }
+}
+
+/// The host-availability sentence appended to a model-visible declaration when this build runs only
+/// part of the entry's advertised contract (T15-F5).
+///
+/// `toolManage` is the one executable row with this shape: its four READ operations and the byte
+/// window run here, while `create`/`update`/`reload` and `path` resolution need the editable-source
+/// compiler this crate does not embed. The sentence names both halves so a model does not read the
+/// mirrored advertisement as a promise this server can keep.
+#[must_use]
+pub fn host_caveat(name: &str) -> Option<&'static str> {
+    (name == "toolManage").then_some(
+        "Host availability: this server executes only the `list`, `details`, `source` and `path` \
+         operations (including their byte windows). `create`, `update`, `reload` and `path` \
+         resolution require the editable-source compiler, which this Rust build does not embed, so \
+         they refuse without changing anything.",
+    )
+}
+
 /// The knobs a deployment decides, resolved when the registry is BUILT
 /// (`harnesses/index.ts:164-218` builds the catalogue after `.env` is loaded, so a
 /// registry constructed before the environment exists would advertise the wrong state).
@@ -168,6 +257,13 @@ pub struct Options {
     /// (`tools/webdownload/download.tool.ts:294-311`): the SERVER chooses the folder, the tool never
     /// guesses one, and a session's bytes are removed with the session.
     pub downloads_root: Option<PathBuf>,
+    /// The DEPLOYMENT-WIDE tool switch (`tools/settings.rs`, `tool-settings.ts` R3).
+    ///
+    /// A rootless handle is the library/test posture and allows every name; `build_runtime` supplies
+    /// [`ToolSettings::at`] so a switch made over `PATCH {root}/tools/{id}` reaches an already-running
+    /// session's very next declaration without a rebuild (`harness.ts` "THREE consumers, one
+    /// predicate").
+    pub tool_settings: ToolSettings,
 }
 
 impl Default for Options {
@@ -177,6 +273,7 @@ impl Default for Options {
             web_keys: WebKeys::from_environment(),
             fetch_enabled: true,
             downloads_root: None,
+            tool_settings: ToolSettings::default(),
         }
     }
 }
@@ -243,68 +340,13 @@ impl ToolRegistry {
     /// the row now learns the same thing it would learn from calling it.
     #[must_use]
     pub fn availability_of(&self, entry: &Entry) -> Option<ToolAvailability> {
-        match entry.group {
-            Group::Core => Some(ToolAvailability {
-                state: ToolAvailabilityState::Available,
-                environment: None,
-                // A4: a name with no implementation says so, instead of borrowing the session-bound
-                // hint of a Core row that DOES run. `missing_capability_hint` is the same function
-                // `dispatch` refuses with, which is what keeps the two answers identical.
-                hint: Some(
-                    missing_capability_hint(entry.name)
-                        .unwrap_or_else(|| CORE_TOOL_SESSION_HINT.to_owned()),
-                ),
-            }),
-            Group::WebSearch => Some(if self.options.web_keys.has_search_key() {
-                ToolAvailability {
-                    state: ToolAvailabilityState::Available,
-                    environment: Some(
-                        WEBSEARCH_ENVIRONMENT
-                            .iter()
-                            .map(|name| (*name).to_owned())
-                            .collect(),
-                    ),
-                    hint: None,
-                }
-            } else {
-                ToolAvailability {
-                    state: ToolAvailabilityState::Unconfigured,
-                    environment: Some(
-                        WEBSEARCH_ENVIRONMENT
-                            .iter()
-                            .map(|name| (*name).to_owned())
-                            .collect(),
-                    ),
-                    hint: Some(WEBSEARCH_UNCONFIGURED_HINT.to_owned()),
-                }
-            }),
-            Group::WebFetch => Some(if self.options.fetch_enabled {
-                ToolAvailability {
-                    state: ToolAvailabilityState::Available,
-                    environment: Some(
-                        WEBFETCH_ENVIRONMENT
-                            .iter()
-                            .map(|name| (*name).to_owned())
-                            .collect(),
-                    ),
-                    hint: None,
-                }
-            } else {
-                ToolAvailability {
-                    state: ToolAvailabilityState::Unconfigured,
-                    environment: Some(
-                        WEBFETCH_ENVIRONMENT
-                            .iter()
-                            .map(|name| (*name).to_owned())
-                            .collect(),
-                    ),
-                    hint: Some(WEBFETCH_UNCONFIGURED_HINT.to_owned()),
-                }
-            }),
-            // A preset or an app tool with nothing to add omits `availability` rather than
-            // repeating "available" (`api.test.ts:1155-1162`).
-            Group::Package | Group::Harness => None,
-        }
+        availability_of(&self.options, entry)
+    }
+
+    /// The live-registration state of one row (T15-F3): see [`Registration`].
+    #[must_use]
+    pub fn registration_of(&self, entry: &Entry) -> Registration {
+        registration_of(&self.options, entry)
     }
 
     /// The wire row of one catalogue entry (`toolSummaryOf`, `api-reads.ts:1023-1035`).
@@ -339,47 +381,178 @@ impl ToolRegistry {
     /// A row this build CANNOT execute is never offered, whatever the policy enabled
     /// (`knowledge.md` "Catalogued-only tools"): TS's `declared()` comes from the live registry, and
     /// every name in [`MISSING_CAPABILITY`] is absent from this port's registry, so offering it
-    /// would send the model a tool whose call can only fail. The same filter is what keeps
-    /// `toolRequest`/`toolList` from surfacing them - both answer from this list.
+    /// would send the model a tool whose call can only fail. `toolRequest` answers from this list,
+    /// so it cannot surface them either. `toolList` reports the LIVE registrations (the reference's
+    /// `listTools()`): every name in [`MISSING_CAPABILITY`] is absent from that registry, so the
+    /// inventory omits it too (T15-F3). An unconfigured environment row stays as a deliberate
+    /// listing whose details row says `unconfigured` / `enabled: false`.
+    ///
+    /// R3: the DEPLOYMENT switch is filtered HERE as well, live from [`ToolSettings`], so a name the
+    /// operator disabled stops being declared on an existing session's very next request with no
+    /// rebuild (`harness.ts::declared`'s global filter). The row stays registered and stays listed;
+    /// only the model's view changes.
     #[must_use]
     pub fn is_declared(&self, entry: &Entry, policy: &ToolPolicy) -> bool {
-        if MISSING_CAPABILITY
-            .iter()
-            .any(|(name, _)| *name == entry.name)
-        {
-            return false;
-        }
+        is_declared_with(&self.options, entry, policy)
+    }
 
-        // The bootstrap pair and the session plan ride EVERY request
-        // (`toolbox.ts:188-190` `CORE_TOOL_NAMES`), as do the core file tools
-        // (`toolbox.ts:197-201` `CORE_PRESET_TOOL_NAMES`).
-        if crate::registry::presets::CORE_TOOL_NAMES.contains(&entry.name)
-            || crate::registry::presets::CORE_PRESET_TOOL_NAMES.contains(&entry.name)
-        {
-            return true;
-        }
+    /// The CORE rule alone, with no operator switch and no session membership: the bootstrap pair,
+    /// the core file tools, `delegate` when the roster spans ranks, and the two environment rows when
+    /// this deployment configured them (`toolbox.ts:188-238`).
+    ///
+    /// Split out so the discovery port can answer the reference's `alreadyAvailable` from the same
+    /// rule: `visibleCoreTools` does NOT consult the operator's deny list, so a denied core name must
+    /// still reach discovery and be reported `forbidden` there (`harness.ts:4612`, `:4653-4659`).
+    #[must_use]
+    fn is_core_configured(&self, entry: &Entry, subagents: &[String]) -> bool {
+        is_core_configured_with(&self.options, entry, subagents)
+    }
+}
 
-        // `delegate` is declared only where the harness has subagents (`toolbox.ts:228-233`).
-        if entry.name == crate::registry::presets::DELEGATE_TOOL_NAME {
-            return !policy.subagents.is_empty();
-        }
+/// The one declaration predicate, shared by the registry, the unknown-tool sentence and the tests
+/// (T21-A3/A4): the live registration gate, then the operator deny, then the conversation switch,
+/// then the core rule and the session's grants.
+#[must_use]
+pub fn is_declared_with(options: &Options, entry: &Entry, policy: &ToolPolicy) -> bool {
+    // THE LIVE REGISTRATION GATE: a name this build cannot execute is absent from the registry, and
+    // an environment row whose provider is not configured was never registered
+    // (`harnesses/index.ts:195-218`). Neither may be offered, whatever the policy enabled (T15-F3) -
+    // the union below is a GRANT, not a substitute for a registration.
+    if registration_of(options, entry) != Registration::Live {
+        return false;
+    }
 
-        // `search` needs a credential and `fetch` needs the deployment opt-in
-        // (`toolbox.ts:208` `CORE_ENVIRONMENT_TOOL_NAMES`: a keyless host is offline-safe).
-        if entry.name == "search" {
-            return self.options.web_keys.has_search_key();
-        }
+    // The operator's deny list outranks every grant below it (`tool-settings.ts` "HOW IT COMPOSES
+    // WITH THE TWO PER-RUN GATES": all three must pass).
+    if !options.tool_settings.enabled(entry.name) {
+        return false;
+    }
 
-        if entry.name == "fetch" {
-            return self.options.fetch_enabled;
-        }
+    // The conversation's own switch outranks the core configuration rule: a core declaration the
+    // user switched off is not offered (`harness.ts::visibleCoreTools` `isToolWithheld`).
+    if policy.withheld.iter().any(|name| name == entry.name) {
+        return false;
+    }
 
-        policy
-            .enabled
-            .iter()
-            .chain(policy.declared.iter())
-            .chain(policy.created.iter())
-            .any(|name| name == entry.name)
+    if is_core_configured_with(options, entry, &policy.subagents) {
+        return true;
+    }
+
+    policy
+        .enabled
+        .iter()
+        .chain(policy.declared.iter())
+        .chain(policy.created.iter())
+        .any(|name| name == entry.name)
+}
+
+/// The core rule over a deployment's Options, kept free beside [`is_declared_with`] so the
+/// unknown-tool sentence can answer without constructing a second registry.
+#[must_use]
+fn is_core_configured_with(options: &Options, entry: &Entry, subagents: &[String]) -> bool {
+    if MISSING_CAPABILITY
+        .iter()
+        .any(|(name, _)| *name == entry.name)
+    {
+        return false;
+    }
+
+    // The bootstrap pair and the session plan ride EVERY request
+    // (`toolbox.ts:188-190` `CORE_TOOL_NAMES`), as do the core file tools
+    // (`toolbox.ts:197-201` `CORE_PRESET_TOOL_NAMES`).
+    if crate::registry::presets::CORE_TOOL_NAMES.contains(&entry.name)
+        || crate::registry::presets::CORE_PRESET_TOOL_NAMES.contains(&entry.name)
+    {
+        return true;
+    }
+
+    // `delegate` is declared only where the harness has subagents (`toolbox.ts:228-233`). It is still
+    // a catalogued-only row here (no nested-run runtime), so the capability filter above removes it;
+    // the gate is kept so a later delegation stage inherits the right rule.
+    if entry.name == crate::registry::presets::DELEGATE_TOOL_NAME {
+        return !subagents.is_empty();
+    }
+
+    // `search` needs a credential and `fetch` needs the deployment opt-in (`toolbox.ts:208`
+    // `CORE_ENVIRONMENT_TOOL_NAMES`: a keyless host is offline-safe).
+    if entry.name == "search" {
+        return options.web_keys.has_search_key();
+    }
+
+    if entry.name == "fetch" {
+        return options.fetch_enabled;
+    }
+
+    false
+}
+
+/// The availability state of one catalogue row for a deployment's options.
+///
+/// A free function so `tools/manage.rs` can add the state to an unconfigured inventory row without
+/// owning a registry; [`ToolRegistry::availability_of`] delegates here.
+#[must_use]
+pub fn availability_of(options: &Options, entry: &Entry) -> Option<ToolAvailability> {
+    match entry.group {
+        Group::Core => Some(ToolAvailability {
+            state: ToolAvailabilityState::Available,
+            environment: None,
+            // A4: a name with no implementation says so, instead of borrowing the session-bound
+            // hint of a Core row that DOES run. `missing_capability_hint` is the same function
+            // `dispatch` refuses with, which is what keeps the two answers identical.
+            hint: Some(
+                missing_capability_hint(entry.name)
+                    .unwrap_or_else(|| CORE_TOOL_SESSION_HINT.to_owned()),
+            ),
+        }),
+        Group::WebSearch => Some(if options.web_keys.has_search_key() {
+            ToolAvailability {
+                state: ToolAvailabilityState::Available,
+                environment: Some(
+                    WEBSEARCH_ENVIRONMENT
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect(),
+                ),
+                hint: None,
+            }
+        } else {
+            ToolAvailability {
+                state: ToolAvailabilityState::Unconfigured,
+                environment: Some(
+                    WEBSEARCH_ENVIRONMENT
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect(),
+                ),
+                hint: Some(WEBSEARCH_UNCONFIGURED_HINT.to_owned()),
+            }
+        }),
+        Group::WebFetch => Some(if options.fetch_enabled {
+            ToolAvailability {
+                state: ToolAvailabilityState::Available,
+                environment: Some(
+                    WEBFETCH_ENVIRONMENT
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect(),
+                ),
+                hint: None,
+            }
+        } else {
+            ToolAvailability {
+                state: ToolAvailabilityState::Unconfigured,
+                environment: Some(
+                    WEBFETCH_ENVIRONMENT
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect(),
+                ),
+                hint: Some(WEBFETCH_UNCONFIGURED_HINT.to_owned()),
+            }
+        }),
+        // A preset or an app tool with nothing to add omits `availability` rather than
+        // repeating "available" (`api.test.ts:1155-1162`).
+        Group::Package | Group::Harness => None,
     }
 }
 
@@ -395,7 +568,11 @@ impl ToolRuntime for ToolRegistry {
             .filter(|entry| declared.iter().any(|name| name == entry.name))
             .map(|entry| ToolDecl {
                 name: entry.name.to_owned(),
-                description: entry.description.to_owned(),
+                // The MODEL-FACING copy: the canonical catalogue text plus this host's own
+                // availability caveat where the build implements only part of the contract (T15-F5).
+                // `Entry::description` itself is never edited, so the operator surfaces stay an
+                // exact mirror of the TypeScript manifest.
+                description: model_description(entry.name, entry.description),
                 parameters: parse_schema(entry),
             })
             .collect()
@@ -452,19 +629,44 @@ impl ToolRuntime for ToolRegistry {
         })
     }
 
+    /// R3: the deployment switch, read live (`harness.ts::isToolGloballyDisabled`). The default
+    /// trait answer is "everything enabled", which is the library posture; this registry is the only
+    /// implementation attached to a database root.
+    fn globally_enabled(&self, name: &str) -> bool {
+        self.options.tool_settings.enabled(name)
+    }
+
+    /// T15-F3: the live registration gate discovery and the toolbox seed read.
+    ///
+    /// A CREATED name has no catalogue row and is registered by its session, so it is left to the
+    /// caller that owns the created ledger; only catalogue rows are decided here.
+    fn is_registered(&self, name: &str) -> bool {
+        catalogue::find(name).is_none_or(|entry| self.registration_of(entry) == Registration::Live)
+    }
+
+    /// The core names this deployment is CONFIGURED to declare, before any session membership and
+    /// before the operator's switch (`harness.ts` `visibleCoreTools` reads no provider). The store
+    /// intersects this with the frozen definition's `core_tools` to build `alreadyAvailable`.
+    fn configured_core_names(&self, subagents: &[String]) -> Vec<String> {
+        ENTRIES
+            .iter()
+            .filter(|entry| self.is_core_configured(entry, subagents))
+            .map(|entry| entry.name.to_owned())
+            .collect()
+    }
+
     /// Runs one call, timed from entry to exit.
     fn execute(&self, ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome> {
         // Only owned values cross the `await`: the registry itself is shared, so the
         // future must not borrow it. The declared set is computed HERE, while `self` is
-        // still in scope, because `toolList`/`toolRequest` answer from it.
+        // still in scope, because `toolRequest` answers from it.
         let client = self.client.clone();
         let options = self.options.clone();
-        let declared = self.declared_names(&ctx.policy);
 
         Box::pin(async move {
             let started = Instant::now();
             let name = ctx.name.clone();
-            let outcome = dispatch(&client, &options, &declared, ctx).await;
+            let outcome = dispatch(&client, &options, ctx).await;
 
             match outcome {
                 Ok(value) => result::completed_outcome(value, started),
@@ -494,7 +696,6 @@ fn parse_schema(entry: &Entry) -> Option<Value> {
 async fn dispatch(
     client: &reqwest::Client,
     options: &Options,
-    declared: &[String],
     ctx: ToolExecCtx,
 ) -> Result<Value, ToolFailure> {
     let rejected = |message: String| Err(ToolFailure::Rejected(message));
@@ -509,8 +710,55 @@ async fn dispatch(
         ));
     }
 
-    let entry = catalogue::find(&ctx.name)
-        .ok_or_else(|| ToolFailure::Rejected(unknown_tool_message(&ctx.name, &ctx.policy)))?;
+    // The "Call toolRequest ..." hint the unknown-tool sentence ends with must be TRUE: a session
+    // that switched `toolRequest` off would otherwise be told to call a tool it cannot call
+    // (`harness.ts:13053-13060`). The discovery seam is the only reader of that switch here.
+    let hint_withheld = ctx
+        .discovery
+        .as_ref()
+        .is_some_and(|discovery| discovery.is_withheld("toolRequest"));
+
+    let entry = match catalogue::find(&ctx.name) {
+        Some(entry) => entry,
+        None => {
+            // A CREATED revision is part of the session's live registry but not the static
+            // catalogue (`harness.ts` `tools` holds both). This build cannot compile one, so the
+            // call settles with the explicit no-implementation refusal - AFTER the same launch gate
+            // a catalogue row takes, so a switch-off is reported as the switch, not as a missing
+            // capability. The ledger is attached for exactly these names (`Store::tool_ctx`).
+            let created = ctx.ledger.as_deref().and_then(|ledger| {
+                ledger
+                    .created_tools()
+                    .into_iter()
+                    .find(|tool| tool.name == ctx.name)
+            });
+
+            let Some(_created) = created else {
+                return Err(ToolFailure::Rejected(unknown_tool_message(
+                    &ctx.name,
+                    &ctx.policy,
+                    options,
+                    hint_withheld,
+                )));
+            };
+
+            if ctx.origin == ToolCallOrigin::Model {
+                if !options.tool_settings.enabled(&ctx.name) {
+                    return rejected(discovery::global_disable_reason(&ctx.name));
+                }
+
+                if let Some(reason) = ctx
+                    .discovery
+                    .as_ref()
+                    .and_then(|discovery| discovery.call_refusal(&ctx.name))
+                {
+                    return rejected(reason);
+                }
+            }
+
+            return rejected(crate::store::tools::CREATED_TOOL_NOT_COMPILED.to_owned());
+        }
+    };
 
     // A listed capability with no implementation in this build. This is checked BEFORE the
     // argument shape: a missing capability is not something the model can fix by re-sending
@@ -522,8 +770,33 @@ async fn dispatch(
         return Err(ToolFailure::Failed(reason));
     }
 
+    // THE LAUNCH GATE (model calls only). Three refusals, in the reference's order
+    // (`harness.ts:13083-13123`): the deployment's switch, then the conversation's own switch,
+    // then the capped discovery set. Each answers a readable tool RESULT rather than failing the
+    // run, which is why they are `Rejected` (no measured span).
+    //
+    // A MANUAL call bypasses all three on purpose (`ToolCallOrigin::Manual`): the reference's
+    // `harness.executeTool` / REST execution doors let the operator run a name the model may not,
+    // and a nested `context.callTool` does the same (`harness.ts:13093-13096`, `:13116-13119`).
+    // The discovery seam is where the session state lives; the registry never reads the store.
+    if ctx.origin == ToolCallOrigin::Model {
+        if !options.tool_settings.enabled(&ctx.name) {
+            return rejected(discovery::global_disable_reason(&ctx.name));
+        }
+
+        if let Some(reason) = ctx
+            .discovery
+            .as_ref()
+            .and_then(|discovery| discovery.call_refusal(&ctx.name))
+        {
+            return rejected(reason);
+        }
+    }
+
     // A top-level required-property check, which is the schema rule that actually fires
-    // in practice (a full JSON-Schema validator is not a dependency of this crate).
+    // in practice (a full JSON-Schema validator is not a dependency of this crate). It runs AFTER
+    // the gates so a model that guesses a withheld/evicted name reads the gate's sentence rather
+    // than a schema complaint about a call it was never allowed to make.
     if let Some(missing) = missing_required(entry, &ctx.arguments) {
         return rejected(format!(
             "Tool \"{}\" received arguments that do not match its schema: missing required property \"{missing}\".",
@@ -565,9 +838,33 @@ async fn dispatch(
         "noteSearch" => text::note_search(&arguments).map_err(ToolFailure::Failed),
         "textSummarize" => text::text_summarize(&arguments).map_err(ToolFailure::Failed),
 
-        // The discovery pair, answered from the catalogue this registry owns.
-        "toolList" => Ok(tool_list(declared)),
-        "toolRequest" => Ok(tool_request(declared, &arguments)),
+        // The inspection pair, answered from the catalogue this registry owns PLUS the session's
+        // created-tool ledger (`ports::ToolLedger`). `toolList` returns the paged inventory;
+        // `toolManage` returns `list`/`details`/`source`/`path` and refuses its mutations with a
+        // scoped capability sentence (this build has no runtime compiler).
+        "toolList" => manage::tool_list(&arguments, &ledger_rows(ctx.ledger.as_deref()), options),
+        "toolManage" => manage::tool_manage(
+            &arguments,
+            &ctx.policy,
+            &ledger_rows(ctx.ledger.as_deref()),
+            options,
+        ),
+        // `toolRequest` is the SESSION's discovery operation (`harness.ts::requestToolsFor`): it
+        // mutates the capped enabled set and persists it, so it cannot answer without the session
+        // handle. A GLOBAL/manual call with no session is the reference's session-bound refusal
+        // (`toolRequest.tool.ts` needs `context.harness`; the global server route 403s the row),
+        // stated here as a result rather than a panic.
+        "toolRequest" => {
+            let Some(discovery) = ctx.discovery.as_ref() else {
+                return rejected(
+                    "toolRequest needs a session harness, and this call has none. Send the call through \
+                     a session's tool route."
+                        .to_owned(),
+                );
+            };
+
+            discovery.request(&arguments).map_err(ToolFailure::Failed)
+        }
 
         // The network tools.
         "fetch" => {
@@ -631,33 +928,65 @@ async fn dispatch(
     }
 }
 
-/// `launchToolCall`'s unknown-tool sentence (`harness.ts:5170-5177`), with the declared
-/// set of THIS call rather than the whole catalogue.
-fn unknown_tool_message(name: &str, policy: &ToolPolicy) -> String {
-    let mut available: Vec<&str> = policy
-        .declared
+/// The session's created tools, mapped once per call for the two inspection entries. A GLOBAL
+/// manual call has no ledger, and an empty list is then the honest answer: the catalogue is the
+/// whole registry that call can see.
+fn ledger_rows(ledger: Option<&dyn crate::ports::ToolLedger>) -> Vec<crate::ports::LedgerTool> {
+    ledger
+        .map(crate::ports::ToolLedger::created_tools)
+        .unwrap_or_default()
+}
+
+/// `launchToolCall`'s unknown-tool sentence (`harness.ts:13049-13061`), with the declared set of THIS
+/// call - the same `is_declared_with` predicate the provider request uses - rather than the whole
+/// catalogue.
+///
+/// T21-A3/A4: the old list was `policy.declared + enabled + created` unfiltered, then fell back to
+/// every static `ENTRIES` row when that was empty. Both halves were wrong: a deployment-denied or
+/// unregistered name could be advertised to a model that cannot call it, and an empty policy
+/// advertised `delegate`/`threadRead`/every missing capability. The list below is the ACTUAL current
+/// declarations (catalogue rows through `is_declared_with`, then the session's created names through
+/// the same deployment switch), or `none` when the model has no callable tool at all.
+///
+/// `tool_request_withheld` drops the discovery pointer when the conversation switched `toolRequest`
+/// off: the sentence must never name a tool the model cannot call.
+fn unknown_tool_message(
+    name: &str,
+    policy: &ToolPolicy,
+    options: &Options,
+    tool_request_withheld: bool,
+) -> String {
+    let mut available: Vec<String> = ENTRIES
         .iter()
-        .map(String::as_str)
-        .chain(policy.enabled.iter().map(String::as_str))
-        .chain(policy.created.iter().map(String::as_str))
+        .filter(|entry| is_declared_with(options, entry, policy))
+        .map(|entry| entry.name.to_owned())
         .collect();
+
+    // CREATED revisions have no catalogue row. `policy.created` is already the store's effective
+    // created set (switch/discovery filtered); the deployment switch still applies, exactly as it
+    // does to `declarations_for`.
+    for created in &policy.created {
+        if options.tool_settings.enabled(created) && !available.iter().any(|name| name == created) {
+            available.push(created.clone());
+        }
+    }
 
     available.sort_unstable();
     available.dedup();
 
     let list = if available.is_empty() {
-        ENTRIES
-            .iter()
-            .map(|entry| entry.name)
-            .collect::<Vec<_>>()
-            .join(", ")
+        "none".to_owned()
     } else {
         available.join(", ")
     };
 
-    format!(
-        "Tool \"{name}\" is not registered. Available tools: {list}. Call toolRequest with capability tags to search the catalogue."
-    )
+    let hint = if tool_request_withheld {
+        ""
+    } else {
+        " Call toolRequest with capability tags to search the catalogue."
+    };
+
+    format!("Tool \"{name}\" is not registered. Available tools: {list}.{hint}")
 }
 
 /// The only schema rule applied before a body runs: the documented required properties.
@@ -667,16 +996,16 @@ fn unknown_tool_message(name: &str, policy: &ToolPolicy) -> String {
 /// the body's own validation, which carries the entry's precise wording.
 ///
 /// The reference's reserved per-call `async` argument (`{"async":true}` = background launch,
-/// `false` = sync, absence = the tool's default) falls into the SAME category as any other
-/// unknown key here: this gate reads only `required`, so the key is accepted and ignored with
-/// no error text. That is the honest outcome rather than a shortcut — a background launch needs
-/// the scheduler this crate does not have, so every call settles with `pending: []`
-/// (`turn.rs:708`) and `HarnessPendingTool` is never minted (`contract.rs:891-896`); honouring
-/// `async` means porting that scheduler first. The key is therefore NOT stripped where the call's
-/// arguments enter the dispatcher (`dispatch`, at the `let arguments = ctx.arguments.clone();`
-/// binding above the name match) and NOT added to the advertised schema — both options, and why
-/// this pass took neither, are recorded in `docs/parity.md` ("Not ported, and not claimed"). Docs
-/// only: nothing in this function changed.
+/// `false` = sync, absence = the tool's default) is NOT read by this gate: it checks only
+/// `required`, so for every entry that reaches `missing_required` the key is accepted and ignored
+/// with no error text. The two MANAGEMENT entries are the exception ABOVE this gate: T21-A1's
+/// `tools::validate::against_entry` strips the reserved key before its declared-schema check (and
+/// rejects a non-boolean), so `additionalProperties:false` never sees it; a property the tool's own
+/// schema declares is not stripped. That split is the honest outcome rather than a shortcut because
+/// a background launch needs the scheduler this crate does not have: every call settles with
+/// `pending: []` (`turn.rs:708`) and `HarnessPendingTool` is never minted (`contract.rs:891-896`).
+/// The key is never added to the advertised schema either, and that decision plus its scope are
+/// recorded in `docs/parity.md` ("Not ported, and not claimed"). Docs only: no behavior change.
 fn missing_required(entry: &Entry, arguments: &Value) -> Option<String> {
     let Ok(schema) = serde_json::from_str::<Value>(entry.parameters_json) else {
         return None;
@@ -774,179 +1103,6 @@ fn validated_action_request(arguments: &Value) -> Result<Value, ToolFailure> {
         "options": options,
         "allowCustom": true,
     }))
-}
-
-/// `toolList` (`harness.ts:1462` `listToolsFor`): the session's live toolbox as
-/// `{name, description}` entries - metadata only, never a schema.
-fn tool_list(declared: &[String]) -> Value {
-    Value::Array(
-        declared
-            .iter()
-            .filter_map(|name| catalogue::find(name))
-            .map(|entry| json!({ "name": entry.name, "description": entry.description }))
-            .collect(),
-    )
-}
-
-/// `toolRequest` (`core/discovery.ts` `searchTools` + `selectTools`), reported in the
-/// document the model was told about: the union of `names`, `regex` and `tags`, the
-/// enabled names, the exact match count, and the honest `remaining`.
-///
-/// The searchable pool is the catalogue MINUS the always-declared core set, which is what
-/// "core tools are reported, never enabled" means (`discovery.ts:42-52`).
-fn tool_request(declared: &[String], arguments: &Value) -> Value {
-    let names: Vec<String> = result::string_list(arguments, "names").unwrap_or_default();
-    let tags: Vec<String> = result::string_list(arguments, "tags").unwrap_or_default();
-    let pattern = result::optional_text(arguments, "regex");
-    let limit = result::bounded_integer(arguments, "limit", 25, 1, 100).unwrap_or(25);
-
-    // `/source/flags` is an accepted spelling (`toolRequest`'s schema says "bare source or
-    // /source/flags"), so strip the delimiters before compiling.
-    let regex = pattern.as_deref().and_then(compiled_regex);
-    let lowered_tags: Vec<String> = tags.iter().map(|tag| tag.to_lowercase()).collect();
-
-    // TS ranks the UNION by each row's strongest criterion: an exact requested name (in
-    // the ORDER THE CALLER LISTED them), then a name-regex hit, then a tag-only hit
-    // (`discovery.ts:373-378`). A row that matches several criteria is ranked once, by its
-    // strongest group, and never repeated.
-    struct Ranked<'a> {
-        entry: &'a Entry,
-        /// 2 exact name, 1 regex name, 0 tag-only (`discovery.ts:429` `RankedSelection`).
-        group: u8,
-        /// The caller's position for an exact name, and the maximum otherwise, so the
-        /// exact-name group sorts by request order without a second scan.
-        name_order: usize,
-        /// How many requested tags this row answers: the tiebreak inside the tag group.
-        ///
-        /// TS also has `scoreTool`'s fuzzy point ladder across name/tag/description
-        /// (`discovery.ts:174`); this port matches tags case-insensitively and keeps the
-        /// breadth count, so a row answering three requested tags outranks one answering
-        /// one, and the omitted ladder is stated in `knowledge.md`.
-        tag_hits: usize,
-    }
-
-    let mut matches: Vec<Ranked<'_>> = Vec::new();
-
-    for entry in ENTRIES.iter() {
-        let name_order = names.iter().position(|name| name == entry.name);
-        let by_regex = regex
-            .as_ref()
-            .is_some_and(|regex| regex.is_match(entry.name));
-        let tag_hits = lowered_tags
-            .iter()
-            .filter(|tag| {
-                entry
-                    .tags
-                    .iter()
-                    .any(|candidate| &candidate.to_lowercase() == *tag)
-            })
-            .count();
-
-        let group = if name_order.is_some() {
-            2
-        } else if by_regex {
-            1
-        } else if tag_hits > 0 {
-            0
-        } else {
-            continue;
-        };
-
-        matches.push(Ranked {
-            entry,
-            group,
-            name_order: name_order.unwrap_or(usize::MAX),
-            tag_hits,
-        });
-    }
-
-    matches.sort_by(|left, right| {
-        right
-            .group
-            .cmp(&left.group)
-            .then(left.name_order.cmp(&right.name_order))
-            .then(right.tag_hits.cmp(&left.tag_hits))
-            .then_with(|| left.entry.name.cmp(right.entry.name))
-    });
-
-    // A row the run ALREADY has is `alreadyAvailable`, not `enabled`, and it never consumes
-    // a slot in the page: TS keeps declared core tools out of the ranked pool entirely
-    // (`discovery.ts:275-279` and the `excludeNames` note at `:402-411`), so slicing BEFORE
-    // that split would let a core row shrink the answer to fewer tools than the caller asked
-    // for. Both halves keep the ranking above.
-    let (available, selectable): (Vec<Ranked<'_>>, Vec<Ranked<'_>>) = matches
-        .into_iter()
-        .partition(|ranked| declared.iter().any(|name| name == ranked.entry.name));
-
-    let matched = available.len() + selectable.len();
-    let page: Vec<&Entry> = selectable
-        .into_iter()
-        .take(usize::try_from(limit).unwrap_or(25))
-        .map(|ranked| ranked.entry)
-        .collect();
-
-    let metadata_of = |entry: &&Entry| {
-        json!({
-            "name": entry.name,
-            "description": entry.description,
-            "tags": entry.tags,
-        })
-    };
-
-    let enabled: Vec<String> = page.iter().map(|entry| entry.name.to_owned()).collect();
-    let tools: Vec<Value> = page.iter().map(metadata_of).collect();
-    let already_available: Vec<Value> = available
-        .iter()
-        .map(|ranked| &ranked.entry)
-        .map(metadata_of)
-        .collect();
-
-    // `remaining` counts only further SELECTABLE matches, so it reaches 0 exactly when the
-    // pool is exhausted and an already-available row never inflates it.
-    let remaining = matched.saturating_sub(page.len() + available.len());
-
-    let mut result = json!({
-        "enabled": enabled,
-        "matched": matched,
-        "tools": tools,
-        "remaining": remaining,
-        "availableTags": available_tags(),
-    });
-
-    if remaining > 0 {
-        result["truncated"] = json!(true);
-    }
-
-    if !already_available.is_empty() {
-        result["alreadyAvailable"] = json!(already_available);
-    }
-
-    result
-}
-
-/// The tag vocabulary a discovery answer advertises (`discovery.ts:217` `vocabulary`).
-fn available_tags() -> Vec<String> {
-    let mut tags: Vec<String> = ENTRIES
-        .iter()
-        .flat_map(|entry| entry.tags.iter().map(|tag| (*tag).to_owned()))
-        .collect();
-
-    tags.sort();
-    tags.dedup();
-    tags
-}
-
-/// Accepts `source` or `/source/flags`, and answers `None` for a source the regex crate
-/// refuses (a JS-only construct), which discovery reports as "no regex match" rather than
-/// failing the whole call.
-fn compiled_regex(pattern: &str) -> Option<regex::Regex> {
-    let body = if pattern.len() > 2 && pattern.starts_with('/') {
-        pattern[1..pattern.rfind('/')?].to_owned()
-    } else {
-        pattern.to_owned()
-    };
-
-    regex::Regex::new(&body).ok()
 }
 
 #[cfg(test)]
@@ -1205,6 +1361,7 @@ mod tests {
             declared: vec!["read".to_owned(), "grep".to_owned()],
             created: vec![],
             subagents: vec!["summarizer".to_owned()],
+            withheld: Vec::new(),
         };
 
         let names: Vec<String> = registry
@@ -1272,11 +1429,20 @@ mod tests {
 
     #[test]
     fn an_unknown_tool_is_rejected_with_the_discovery_pointer() {
-        let message = unknown_tool_message("nope", &ToolPolicy::default());
+        let options = Options {
+            web_keys: WebKeys::default(),
+            fetch_enabled: true,
+            ..Options::default()
+        };
+        let message = unknown_tool_message("nope", &ToolPolicy::default(), &options, false);
 
         assert!(message.starts_with("Tool \"nope\" is not registered. Available tools: "));
         assert!(message.contains("Call toolRequest with capability tags to search the catalogue."));
         assert!(message.contains("read"));
+        // T21-A4: the empty-policy answer is the ACTUAL declaration set, never the static table.
+        assert!(!message.contains("delegate"));
+        assert!(!message.contains("threadRead"));
+        assert!(!message.contains("records"));
 
         let with_policy = unknown_tool_message(
             "nope",
@@ -1284,8 +1450,45 @@ mod tests {
                 declared: vec!["read".to_owned()],
                 ..ToolPolicy::default()
             },
+            &options,
+            false,
         );
 
-        assert!(with_policy.contains("Available tools: read."));
+        assert!(with_policy.contains("Available tools: "));
+        assert!(with_policy.contains("read"));
+
+        // A model with NOTHING callable gets the reference's `none` arm (`|| 'none'`), not the
+        // whole catalogue.
+        let mut withheld: Vec<String> = options
+            .web_keys
+            .has_search_key()
+            .then(|| "search".to_owned())
+            .into_iter()
+            .collect();
+        withheld.extend(
+            [
+                "toolRequest",
+                "tasks",
+                "fetch",
+                "read",
+                "write",
+                "edit",
+                "glob",
+                "grep",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        let none = unknown_tool_message(
+            "nope",
+            &ToolPolicy {
+                withheld,
+                ..ToolPolicy::default()
+            },
+            &options,
+            true,
+        );
+
+        assert!(none.contains("Available tools: none."));
     }
 }

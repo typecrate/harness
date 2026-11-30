@@ -2514,8 +2514,20 @@ pub(crate) fn grep(arguments: &Value, cwd: &Path) -> Result<Value, String> {
 /// Builds the matcher from the pattern plus the JS-style flag letters (`i`, `m`, `s`).
 fn build_regex(pattern: &str, flags: &str) -> Result<Regex, String> {
     let mut builder = regex::RegexBuilder::new(pattern);
+    let mut seen = String::new();
 
     for flag in flags.chars() {
+        // JavaScript's `new RegExp(source, "ii")` throws `Invalid flags`: a flag letter may appear
+        // once. Repeating it here would silently compile a different (accepted) request, so refuse
+        // the duplicate with the same named-argument style as the unknown-letter arm (T18-F9).
+        if seen.contains(flag) {
+            return Err(format!(
+                "grep flags repeats the \"{flag}\" flag; a JavaScript flag letter may appear at most once (got \"{flags}\")."
+            ));
+        }
+
+        seen.push(flag);
+
         if flag == 'i' {
             builder.case_insensitive(true);
         } else if flag == 'm' {

@@ -296,9 +296,12 @@ struct Failure {
 
 impl Run<'_> {
     /// The model-request loop.
+    ///
+    /// THE DECLARATIONS ARE NOT CAPTURED HERE. [`Run::request_with_retries`] resolves them from the
+    /// live ledger immediately before EVERY attempt, which is what lets a `toolRequest` executed in
+    /// this same turn reach the very next provider request (and a retry of the current one) with no
+    /// stale schema and no growth beyond the live set.
     async fn loop_body(&mut self, limit: u64, model: &str) -> Result<TurnOutcome, Failure> {
-        let tools: Vec<ToolDecl> = self.input.tools.clone();
-
         loop {
             // ABORT BOUNDARY (`harness.ts:12587`): no new model request and no tool
             // launch once the run is cancelled.
@@ -336,13 +339,10 @@ impl Run<'_> {
                 self.emit_commit();
             }
 
-            let streamed = self
-                .request_with_retries(&tools)
-                .await
-                .map_err(|error| Failure {
-                    message: error,
-                    cancelled: self.input.signal.is_cancelled(),
-                })?;
+            let streamed = self.request_with_retries().await.map_err(|error| Failure {
+                message: error,
+                cancelled: self.input.signal.is_cancelled(),
+            })?;
 
             // The success boundary is now known: everything that streamed belongs to a
             // committed request.
@@ -474,10 +474,13 @@ impl Run<'_> {
     /// A failed attempt discards its own partial text: the deltas that already went out are
     /// labelled by the `retry` frame, which is what tells the projector to remove them
     /// (`turn-projector.ts`'s `attempt:discard`).
-    async fn request_with_retries(
-        &mut self,
-        tools: &[ToolDecl],
-    ) -> Result<StreamedResponse, String> {
+    ///
+    /// T16-F2: the declarations are rebuilt from the live ledger ONCE PER ATTEMPT, not captured
+    /// when the loop opened. Underload intentionally offers a tool `toolRequest` just enabled on the
+    /// very NEXT model request of the same turn; a turn-start `Vec<ToolDecl>` could only ever send
+    /// the stale set. Rebuilding is also what makes a retry current rather than a replay of the
+    /// attempt that failed.
+    async fn request_with_retries(&mut self) -> Result<StreamedResponse, String> {
         let max_attempts = MAX_RETRIES + 1;
         let mut attempt = 0u64;
 
@@ -489,6 +492,10 @@ impl Run<'_> {
             }
 
             attempt += 1;
+            // THE LIVE SET, resolved immediately before this attempt. `current_declarations` is one
+            // store read (through the live ledger) and returns an owned vector, so the transport
+            // call below borrows a stable slice for this attempt only.
+            let tools = self.current_declarations();
             let messages = self.request_messages();
 
             // The sink is cloned OUT of the run so the streaming closure never borrows
@@ -499,7 +506,7 @@ impl Run<'_> {
 
             let outcome = self
                 .client
-                .stream_chat(&messages, tools, &self.input.signal, &mut |event| {
+                .stream_chat(&messages, &tools, &self.input.signal, &mut |event| {
                     match event {
                         StreamEvent::Text(delta) => sink(HarnessEvent::Text {
                             agent: agent.clone(),
@@ -605,6 +612,18 @@ impl Run<'_> {
         messages
     }
 
+    /// The declarations the NEXT provider attempt is offered, read from the live ledger at the
+    /// moment of the attempt (T16-F2).
+    ///
+    /// The fallback is the turn's seeded list, and it exists for the bare executor tests that have no
+    /// session port at all: a real store always supplies [`TurnInput::tool_ledger`].
+    fn current_declarations(&self) -> Vec<ToolDecl> {
+        self.input
+            .tool_ledger
+            .as_ref()
+            .map_or_else(|| self.input.tools.clone(), |ledger| ledger.declarations())
+    }
+
     /// Runs one requested call and commits both of its frames plus its tool message.
     async fn execute_call(&mut self, call: &ToolCall) -> Result<(), Failure> {
         let arguments = parse_arguments(&call.name, &call.arguments);
@@ -622,25 +641,46 @@ impl Run<'_> {
         // A malformed JSON object never reaches a tool body: TS answers the call with the
         // parse error so the transcript stays valid for strict providers
         // (`harness.ts:5215-5224`).
-        // The policy the call executes under: [`TurnInput`] carries the DECLARATIONS the run
-        // was offered rather than a [`crate::ports::ToolPolicy`], so the enabled set is read
-        // back off them - which is exactly the set this run may call.
-        let policy = crate::ports::ToolPolicy {
-            enabled: self
-                .input
-                .tools
-                .iter()
-                .map(|decl| decl.name.clone())
-                .collect(),
-            declared: self
-                .input
-                .tools
-                .iter()
-                .map(|decl| decl.name.clone())
-                .collect(),
-            created: Vec::new(),
-            subagents: Vec::new(),
-        };
+        //
+        // THE CALL-TIME STATE IS RESOLVED HERE, NOT AT TURN START (T15-F1/F2, T16-F8). A real run
+        // always carries the store's LIVE ledger (`Store::tool_ledger`), so this read sees a
+        // `toolRequest` executed earlier in this same turn and an operator create/update/switch
+        // committed while the run was live. A bare executor test with no session port falls back to
+        // the declarations it was seeded with.
+        //
+        // The created rows are only copied for the entries that read the session registry (or for a
+        // created revision the catalogue cannot resolve); every other call still takes the live
+        // POLICY read, which is what the launch gate and the unknown-tool sentence consult.
+        let needs_created = crate::tools::manage::reads_ledger(&call.name)
+            || crate::tools::catalogue::find(&call.name).is_none();
+        let live = self.input.tool_ledger.as_ref().map(|ledger| {
+            if needs_created {
+                ledger.snapshot()
+            } else {
+                crate::ports::ToolSessionSnapshot {
+                    policy: ledger.policy(),
+                    created: Vec::new(),
+                }
+            }
+        });
+
+        let policy = live.as_ref().map_or_else(
+            || declarations_policy(&self.input.tools),
+            |snapshot| snapshot.policy.clone(),
+        );
+
+        // One call, one registry: `toolManage`/`toolList` answer from THIS snapshot even if a create
+        // or switch lands while the body runs. A non-read call carries no ledger at all, exactly as
+        // `Store::tool_ctx` decides it (`store/tools.rs`).
+        let ledger: Option<std::sync::Arc<dyn crate::ports::ToolLedger>> =
+            live.filter(|_| needs_created).map(|snapshot| {
+                let ledger: std::sync::Arc<dyn crate::ports::ToolLedger> =
+                    std::sync::Arc::new(crate::ports::SnapshotToolLedger {
+                        tools: snapshot.created,
+                    });
+
+                ledger
+            });
 
         let outcome = match arguments {
             Ok(arguments) => {
@@ -654,8 +694,17 @@ impl Run<'_> {
                         cwd: self.input.cwd.clone(),
                         signal: self.input.signal.clone(),
                         policy,
+                        // A call a MODEL asked for inside a turn: the launch gate applies the
+                        // deployment switch, the conversation switch and the capped set
+                        // (`harness.ts::launchToolCall`).
+                        origin: crate::ports::ToolCallOrigin::Model,
                         action_host: self.input.action_host.clone(),
                         task_host: self.input.task_host.clone(),
+                        ledger,
+                        // The session discovery state, read live by the launch gate and mutated by
+                        // `toolRequest`, so two same-turn calls see each other's effect
+                        // (`harness.ts:13372-13387`).
+                        discovery: self.input.tool_discovery.clone(),
                     })
                     .await
             }
@@ -733,6 +782,24 @@ struct StreamedResponse {
     response: crate::transport::StreamResult,
     /// The 1-based attempt index that succeeded, which the commit boundary reports.
     attempt: u64,
+}
+
+/// The policy a bare executor test executes with: every seeded declaration is both `declared` and
+/// `enabled`, there are no created names, subagents or session switches.
+///
+/// This is the FALLBACK only. A real store supplies [`TurnInput::tool_ledger`] and the call uses
+/// that live snapshot instead, which is what keeps `withheld` and the enabled/created sets current
+/// (T15-F1). Keeping the fallback here rather than at the call site states the posture once.
+fn declarations_policy(declarations: &[ToolDecl]) -> crate::ports::ToolPolicy {
+    let names: Vec<String> = declarations.iter().map(|decl| decl.name.clone()).collect();
+
+    crate::ports::ToolPolicy {
+        enabled: names.clone(),
+        declared: names,
+        created: Vec::new(),
+        subagents: Vec::new(),
+        withheld: Vec::new(),
+    }
 }
 
 /// Parses a call's raw JSON argument string.
