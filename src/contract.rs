@@ -1895,6 +1895,22 @@ pub struct HarnessCard {
     /// THE ROSTER, in declaration order.
     pub agents: Vec<String>,
     pub tools: Vec<String>,
+    /// THE HARNESS-WIDE DEFAULT MODEL (T6, `harness-api.ts:666`): the model id every member
+    /// WITHOUT an explicit `agent_models` entry inherits. Optional and emitted only when the
+    /// definition sets one, so a card that never configured a default keeps its exact pre-T6
+    /// shape (the same non-empty omission rule `agent_models` uses).
+    ///
+    /// It is a BASELINE, not an effective map: an agent named in `agent_models` still runs its
+    /// override, and the resolution order when an agent is built is `agent_models[agent]` then
+    /// this value then the session's `settings.model` (`store/read.rs::agent_model`). A session
+    /// captures this value in its frozen definition at creation, so a later harness PATCH moves
+    /// FUTURE sessions only.
+    ///
+    /// Position is the contract's: TS composes the card additively and lists `default_model`
+    /// between `tools` and `builtin` (`harness-api.ts:659-681`), and `contract` keeps that order
+    /// so a serialized card has the generated type's member order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     pub builtin: bool,
     pub definition_revision: u64,
 }
@@ -1997,13 +2013,15 @@ pub struct DeleteHarnessResult {
 }
 
 /// Selection-only create body (`CreateHarnessRequest`, swagger `:4888-4981`): a client picks trusted
-/// agent names and may record per-agent model ids, instruction overrides, preset-history bands, and
-/// display colors; it cannot supply a provider, a credential, a transport, or a tool list.
+/// agent names and may record per-agent model ids, a harness-wide default model, instruction
+/// overrides, preset-history bands, and display colors; it cannot supply a provider, a credential, a
+/// transport, or a tool list.
 ///
 /// THE ROSTER IS `agents`, in declaration order, and it is the ONLY roster field: `required`
-/// `[name, agents]`, with `entry`, `ranks`, and the four maps optional. `primary` and `subagents` are
-/// NOT accepted as aliases - they land in the `additionalProperties: false` refusal that names the
-/// accepted set (swagger `:3998`, `api.ts:2372-2386`).
+/// `[name, agents]`, with `entry`, `ranks`, the harness-wide `default_model` scalar, and the four
+/// maps optional. `primary` and `subagents` are NOT accepted as aliases - they land in the
+/// `additionalProperties: false` refusal that names the accepted set (swagger `:3998`,
+/// `api.ts:2372-2386`).
 ///
 /// WHY `agents`, `entry`, `ranks`, and `agent_prefixes` ARE RAW `Value`s
 /// ---------------------------------------------------------------------
@@ -2012,6 +2030,11 @@ pub struct DeleteHarnessResult {
 /// lists the members, and the rank sentence that quotes the scale. A typed field would let serde
 /// answer first with serde's wording, so the shape stays JSON here and `crate::registry` validates
 /// it, which is the split the contract documents.
+///
+/// `default_model` (T6) rides the same raw-`Value` rule for the same reason: the registry owns the
+/// string-or-null refusal and its field-specific sentences (`normalizeDefaultModel`,
+/// `registry.ts:692-715`), and a stated `null` must stay distinguishable from an omitted key in the
+/// update body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CreateHarnessRequest {
@@ -2036,6 +2059,23 @@ pub struct CreateHarnessRequest {
     pub ranks: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_models: Option<BTreeMap<String, String>>,
+    /// THE HARNESS-WIDE DEFAULT MODEL (T6, `harness-api.ts:812`). A non-blank model id sets the
+    /// model every member without an explicit `agent_models` entry inherits; `null` or a blank
+    /// string means "no default" and is stored as an ABSENT field, never an empty string.
+    /// Omitting the property creates a definition with no default, which preserves the pre-T6
+    /// behaviour (members fall through to the session's `settings.model`).
+    ///
+    /// WHY RAW `Value` AND NOT `Option<Option<String>>`: TS validates the value in the registry
+    /// (`normalizeDefaultModel`, `registry.ts:692-715`) and refuses a non-string with its OWN
+    /// sentence ("`defaultModel` must be a model id string or null."), which serde's type error
+    /// would replace. A typed field would also absorb a JSON `null` into the same outer `None`
+    /// as an omitted key, which is harmless on CREATE (both mean "no default") but loses the
+    /// EXPLICIT CLEAR on update. `Some(Value::Null)` therefore reaches the registry intact.
+    ///
+    /// Position is the contract's: `default_model` sits between `agent_models` and
+    /// `agent_instructions` (`api.ts:2372-2383`, `harness-api.ts:812`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_instructions: Option<BTreeMap<String, String>>,
     /// The fourth map of the same shape (`agent_prefixes`, swagger `:4953-4976`): agent name to that
@@ -2072,6 +2112,23 @@ pub struct UpdateHarnessRequest {
     pub ranks: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_models: Option<BTreeMap<String, String>>,
+    /// THE HARNESS-WIDE DEFAULT MODEL (T6, `harness-api.ts:890`): a three-state SCALAR, in the
+    /// contract's own words - an omitted field keeps the current default, `null` or a blank string
+    /// CLEARS it (the key disappears from the stored definition, so no empty-string default is
+    /// persisted), and a non-blank model id sets it after trimming. The same id safety rules as
+    /// `agent_models` apply (at most 200 characters, no control characters).
+    ///
+    /// WHY `deserialize_stated_value`: serde absorbs a JSON `null` into the OUTER `None` of an
+    /// `Option<Option<String>>`, which would make the explicit CLEAR indistinguishable from an
+    /// omitted key (the same trap `api/session_agents.rs:557` documents for a binding patch). The
+    /// field therefore deserializes through `Value`: present means present, `Value::Null` IS the
+    /// clear arm, and an absent key is `None`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_stated_value"
+    )]
+    pub default_model: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_instructions: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

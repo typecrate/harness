@@ -114,6 +114,10 @@ pub fn harness_card_of_revision(definition: &HarnessDescriptor, revision: u64) -
         ranks: definition.ranks.clone(),
         agents: definition.agents.clone(),
         tools: definition.registered_tools(),
+        // T6: the card's harness-wide baseline, present only when the definition sets one, so an
+        // unconfigured card keeps its exact pre-T6 shape (`api-reads.ts:1654-1670` spreads
+        // `default_model` exactly like the override map it sits beside).
+        default_model: definition.default_model.clone(),
         builtin: definition.builtin,
         definition_revision: revision,
     }

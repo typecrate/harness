@@ -2190,6 +2190,24 @@ impl SessionState {
         self.record.agent_models = Some(models);
     }
 
+    /// Drops one live per-agent model, which is what a binding patch's `model: null` means: the
+    /// member runs its inherited baseline again (`api.ts:4096-4100`, `harness-api.ts:1996-2004`).
+    ///
+    /// WHY THIS EXISTS BESIDE [`Self::set_agent_model`]: the live map is the FIRST rung of
+    /// `read::agent_model`, so clearing only the binding's own copy (`SessionAgentEntry::model`)
+    /// would leave the stale override in the map and the reset would read back the old model. An
+    /// emptied map returns to ABSENT, the shape a fresh session carries, so a reset does not leave
+    /// an empty map behind in the document.
+    pub fn clear_agent_model(&mut self, agent: &str) {
+        if let Some(models) = self.record.agent_models.as_mut() {
+            models.remove(agent);
+
+            if models.is_empty() {
+                self.record.agent_models = None;
+            }
+        }
+    }
+
     /// The session's provider override WITHOUT its credential (`record.settings`).
     ///
     /// An empty `baseURL` means "no session override", which is TS's own test (`api-reads.ts:1081`): the

@@ -283,8 +283,11 @@ impl SessionState {
     ///
     /// The ladder is the live map first (`agentModelsOf`, `api-reads.ts:232-241` - the record's
     /// `agentModels` IS the live map here, since this port has no separate brain), then the
-    /// session-scoped binding override, then the frozen definition's per-agent model
-    /// (`inherited_model`, `:946`), then the session's own model (`record.settings.model`).
+    /// session-scoped binding override, then the frozen definition's per-agent model, then the
+    /// frozen definition's harness-wide `default_model` (T6), then the session's own model
+    /// (`record.settings.model`) - the exact precedence `harness-api.ts:1814` and
+    /// `toolbox.ts:737/754` state: live override -> creation-time agent override -> frozen harness
+    /// default -> session settings.
     #[must_use]
     pub fn agent_model(&self, agent: &str) -> String {
         if let Some(model) = self
@@ -303,6 +306,12 @@ impl SessionState {
         let definition = self.definition();
 
         if let Some(model) = definition.agent_models.get(agent) {
+            return model.clone();
+        }
+
+        // T6: the harness-wide default sits BETWEEN the per-agent override and the session model.
+        // It rides the FROZEN definition, so a later harness PATCH moves future sessions only.
+        if let Some(model) = &definition.default_model {
             return model.clone();
         }
 
@@ -1555,11 +1564,14 @@ pub fn session_agent_rows_of(
                 },
                 model: state.agent_model(&agent),
                 // The creation-time inherited baseline, which is what a "restore" affordance means
-                // (`:962`).
+                // (`:962`). T6: an explicit creation-time override wins, then the frozen harness
+                // default, then the session model - the same ladder `agent_model` runs, minus the
+                // live session layers a reset is undoing (`api-reads.ts:1544-1548`).
                 inherited_model: definition
                     .agent_models
                     .get(&agent)
                     .cloned()
+                    .or_else(|| definition.default_model.clone())
                     .unwrap_or_else(|| state.record.settings.model.clone()),
                 instruction_source: source,
                 instruction_chars: u64::try_from(crate::projector::display_chars(&text))

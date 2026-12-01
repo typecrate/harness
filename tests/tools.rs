@@ -4668,3 +4668,170 @@ async fn tool_list_compacts_an_oversized_middle_description_and_keeps_the_walk_e
 fn window_text(value: &Value) -> String {
     value["text"].as_str().expect("window text").to_owned()
 }
+
+/// T8: the `records` row's metadata is the canonical TypeScript one for the D3-D7 facets.
+///
+/// The catalogue is a HAND-MIRRORED copy of `src/engine/tools/runtime/records.tool.ts` (and the
+/// generated `tool-manifest.ts`), so these assertions are exact: the required/default sentence, the
+/// typed `count` facet schema, the `getOnly` text/strings + ids-read rule, the `ids` read contract,
+/// and the `drop` exclusivity paragraph. Nothing here asserts runtime availability: `records`
+/// remains a declared-missing capability (see `MISSING_CAPABILITY`).
+#[test]
+fn the_records_row_mirrors_the_canonical_required_default_count_getonly_ids_and_drop_metadata() {
+    let entry = catalogue::find("records").expect("the records row is catalogued");
+    let schema: Value = serde_json::from_str(entry.parameters_json).expect("the schema parses");
+
+    // (a) required+default wording: the description clause and the two field descriptions.
+    assert!(
+        entry.description.contains(
+            "an entry with no \"id\" ADDS a record (every required field must be present UNLESS the field declares a `default`, which is then stored)"
+        ),
+        "the description teaches the required/default rule: {}",
+        entry.description
+    );
+    assert!(
+        !entry
+            .description
+            .contains("every field the collection marks required must be present"),
+        "the superseded wording is gone"
+    );
+
+    let fields = &schema["properties"]["define"]["properties"]["fields"]["items"]["properties"];
+
+    assert_eq!(
+        fields["required"],
+        json!({
+            "type": "boolean",
+            "description": "true means an ADD must supply it (non-empty for text) UNLESS the field also declares `default` - the default is then what an omitted field stores, so the requiredness is already satisfied. An explicit value still wins over the default."
+        })
+    );
+    assert_eq!(
+        fields["default"],
+        json!({
+            "description": "The value an ADD stores when the caller omits the field. It satisfies `required`: a required field WITH a default may be omitted on an add, and an explicit value still overrides it."
+        })
+    );
+
+    // (b) typed count facet schema: a disjoint `oneOf` (the literal `true`, or `{key, complement}`).
+    assert_eq!(
+        fields["count"],
+        json!({
+            "description": "Count facets derived from the whole collection, naming the STRINGS that appear as keys of `counts` (they are output key names, never booleans): `true` on an enum (one count per declared value), or { key, complement } on a boolean. On a boolean, `key` is the counts key for records whose stored value is `true`, and `complement` (optional) is the key for `total` minus that count, so an ABSENT value counts in `complement` exactly like an explicit false. `where` is strict equality, so an absent field never matches a term (and `null` is not a term). Give the field `default: false` when a two-state boolean must keep its facet and its `where: { field: false }` filter in agreement - tasks does this for `completed`.",
+            "oneOf": [
+                {
+                    "type": "boolean",
+                    "enum": [true],
+                    "description": "Enum facet: one count per declared value."
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "key": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "The `counts` key for records whose stored value is `true`."
+                        },
+                        "complement": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Optional `counts` key for `total` minus the `key` count."
+                        }
+                    },
+                    "required": ["key"],
+                    "additionalProperties": false,
+                    "description": "Boolean facet: { key, complement? } naming the two output keys."
+                }
+            ]
+        })
+    );
+
+    // (c) getOnly text/strings + the ids read contract.
+    assert_eq!(
+        fields["getOnly"],
+        json!({
+            "type": "boolean",
+            "description": "true withholds the field from pages AND from every mutation result (including the record a write echo returns), so a long body cannot flood an answer. Only valid on a text or strings field - any other type carrying it is refused at define. Only a read that NAMES ids returns it: an `ids` read is answered per record, so one id and several ids alike carry the `getOnly` fields whole (a chapter body arrives that way). `getOnly` is NOT a permission or a secret boundary: it is a page-projection size rule, and no write refusal discloses it either."
+        })
+    );
+    assert_eq!(
+        schema["properties"]["ids"],
+        json!({
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Record ids to read. One id answers with \"entry\" and includes fields a page withholds (a chapter body); several answer with \"entries\". A repeated id is read ONCE, so `[\"1\",\"1\"]` is one record and not two. `offset` and `limit` page THIS list, not the collection: an explicit `limit` caps how many of the ids you named this call answers with, and with no `limit` the whole list is in scope. A multi-id read is charged to the same byte budget as a page, so when the budget cannot pay for every body the answer carries the bodies that fit, `page.hasMore: true`, `page.budgetTruncated: true` and `page.nextOffset` - continue with the SAME call at `offset: page.nextOffset`, which indexes this deduplicated list in the order you named it. A single-id read is never cut by the byte budget, because the first record always fits. One record larger than the 32,768-byte ceiling the harness applies to one tool result - reachable on a `define`d collection: 16 fields at 4,000 characters each is past it - still arrives, with its trailing fields withheld and every withheld key named in `fieldsWithheld` rather than reading as cleared. This answer returns exactly the records the ids name, so a NON-MUTATING, non-empty `ids` read cannot also send `afterId` - the cursor would be ignored, and the pair is refused. `ids: []` is not a lookup (it is an ordinary keyset page), and a call that also mutates may page its result with `afterId`."
+        })
+    );
+
+    // (d) drop exclusivity.
+    assert_eq!(
+        schema["properties"]["drop"],
+        json!({
+            "type": "boolean",
+            "description": "true with a \"collection\" removes that collection - only if it is empty and only if an agent defined it. A built-in collection and a non-empty one are refused, because dropping them would delete history. It is answered ON ITS OWN: it takes no \"entries\", \"remove\", \"ids\", \"since\", \"offset\", \"limit\", \"afterId\", \"where\" or \"describe\" beside it, and the pair is refused as invalid input - a drop answers no page and no feed, so a control beside it could only be silently ignored. The answer confirms the drop with `dropped: true`, because an empty page alone could not be told from a read of an empty collection."
+        })
+    );
+
+    // Availability is untouched: the row is still a DECLARED MISSING CAPABILITY, not an engine.
+    assert!(entry.session_bound);
+    assert_eq!(entry.visibility, ToolVisibility::Searchable);
+    assert_eq!(
+        registry().registration_of(entry),
+        typecrate_harness::tools::Registration::Absent,
+        "T8 mirrors metadata only: the records engine stays a declared gap, so the row is absent from the live inventory"
+    );
+}
+
+/// T15: the D1-D7 model-facing **D2** correction, byte-exact on both tool rows.
+///
+/// Independent review rewrote the resume-floor sentence in `records.tool.ts` and `tasks.tool.ts`
+/// (entry description and `since` parameter). The canonical values below are copied from the
+/// generated `tool-manifest.ts`; `Temp/t15/dump-canonical.ts` was the one-shot vite-node dump used
+/// to produce them, so no prose here is retyped by hand. The assertions compare the WHOLE changed
+/// field, not a substring: a partial or stale sentence in either row fails.
+///
+/// SCOPE: only these four fields are synced. The `tasks` row's other schema properties and its
+/// legacy action-based `StoreTaskHost` remain the known unrelated tasks runtime mismatch
+/// (`src/store/actions.rs`), deliberately untouched by this pass.
+#[test]
+fn the_records_and_tasks_descriptors_carry_the_canonical_resume_floor_wording() {
+    let records = catalogue::find("records").expect("the records row is catalogued");
+    let records_schema: Value =
+        serde_json::from_str(records.parameters_json).expect("the records schema parses");
+
+    assert_eq!(
+        records.description,
+        r#"The one session store: every record the session keeps, in named collections. Built in: tasks, chapters, profiles, locations. Actions are ONE batch per call, in this fixed apply order: patches, then removals, then additions. `collection` names which collection to operate on and MUST be one that exists - an unknown name is an ERROR naming the defined collections, never an empty list, so a typo cannot read as "nothing stored". `entries` is the batch: an entry with no "id" ADDS a record (every required field must be present UNLESS the field declares a `default`, which is then stored) and an entry with a known "id" PATCHES it, leaving every field it omits unchanged; `remove` is a list of ids to delete; `ids` reads specific records - a repeated id is read once, `offset`/`limit` page that list rather than the collection, and the bodies it names are charged to the response budget like a page, so a cut `ids` read continues at `offset: page.nextOffset`; with no batch at all the call reads the current page. Pass `define` { name, fields: [{ key, type, ... }] } on its own to register a NEW collection - `define` beside a `collection` is an ERROR, never a merge that discards your `collection`, and a name that already exists is refused rather than merged, `define`d collections are dropped only when empty, and definitions persist across a restart; the answer echoes the spec the engine ACCEPTED as `definition` - validated, with the engine defaults you omitted filled in - so the caps a collection was born with are readable at birth. Pass `drop: true` with a `collection` to remove a `define`d one; the answer confirms it with `dropped: true`, because an empty page alone cannot tell a dropped collection from an empty one. Pass `describe: true` with a `collection` to read that collection's OWN definition back - every field with its type, caps, values, default, getOnly, sortable and count facet, plus maxRecords and the page budget - because a `define`d spec is otherwise invisible to the agent that wrote it. With NO `collection` the call lists every defined collection name, so discovery no longer has to trip the unknown-collection error. Every record carries `rev`, its content revision (starts at 1, bumps only when a field actually changes), plus who last edited it and when. EVERY PATCH IS ACCEPTED UNLESS IT IS STALE: there are no locks and no claims, so any agent on any thread may write any record, and the only conflict control is `expects: [{ id, rev }]` with the rev you READ - a call that has an agent identity must send it for every record it patches or removes. It guards a WRITE, so a token for an id the call neither patches nor removes is REFUSED, never ignored, and a read takes none. A stale token rejects the WHOLE call atomically and returns the CURRENT RECORD in the refusal, so you never re-read to recover; when the concurrent change touched only fields your patch leaves out, `mergeDisjoint: true` applies your patch anyway. EVERY success answers with the same envelope: { entries | entry | removed, counts, page { offset, limit, hasMore, nextOffset? or afterId?/nextAfterId?, budgetTruncated? only when the byte budget cut the page short of "limit" }, storeRev, plus the batch receipts `addedIds` / `changedIds` / `noopIds` naming every id the call minted / really patched / no-op patched - each appears whenever the call did that kind of write, at any count, so a one-add-plus-one-patch batch names BOTH ids, and beside the envelope `budgetTruncated: true` whenever the byte budget withheld ANYTHING from this answer rather than only the page - a write echo collapses to `{ id, rev }` and an `ids` read answers with the bodies that fit plus `page.nextOffset`, and a body that is WITHHELD is ABSENT, never emptied, so a record you were not given is not a record that was cleared, and `droppedEntries` { field: count } when an addition, or a patch that changed at least one field, normalized `strings` input down (entries the caller sent that did not store); a wholly no-op patch stores nothing and does not report `droppedEntries` - it is named in `noopIds` instead } - 20 per page by default, at most 100, charged against the collection's own `responseBudgetBytes` in one pass over the whole answer (the page first, then the write echoes). A SEPARATE bound caps what the harness can deliver: one tool result is held to 32,768 bytes of payload whatever your budget says, and an over-cap answer is trimmed at the delivery seam at a whole-record boundary rather than DISCARDED as a document (the generic truncator throws the whole document away instead of cutting it, which would cost you the cursor along with the body), so it still arrives with `page.hasMore` and `page.nextOffset`/`page.nextAfterId` pointing at the first row the cap withheld, `page.budgetTruncated`, `deliveryBudgetBytes: 32768` naming the CAP as the bound that fired, and `fieldsWithheld` { id: [keys] } naming every field key cut out of the one row too big to carry whole. Raising `responseBudgetBytes` cannot lift that cap - only a smaller `limit` can. Page by `offset`/`limit`, or by `afterId` (an id cursor - the walk runs in ID order, which on a collection with a sortable field is NOT the page order) when records may be removed mid-walk, and never mix the two modes inside one walk; ids are unique across ALL collections. Pass `since: storeRev` to also get `changes`, `changesHasMore`, `changesTruncated`, `oldestAvailableRev` and `droppedEvents`: that collection's events since a revision (add/update/remove) - an EVENT envelope of ids, field NAMES, revisions and who/when, with no field VALUES, so it replaces the poll for what changed but never the read of what they now say (the values still come from `entries`/`ids`); it also reports the RESUME FLOOR - the oldest revision its retained 200-event window still holds, or the current storeRev when that window is empty - and exactly how many events between your revision and that floor are gone for good, so a feed that reports `changesTruncated: true` says where the reader can resume AND how much it lost, instead of forcing a full re-read, and the floor it names is always a revision that can be polled from. Caps: 200 records per collection, 4000 characters per text field (counted as UTF-16 code units, so one astral emoji is 2 of them), 32 array entries. A cap the value breaks is named, not guessed at: `field-too-long` for text and for one over-long array entry, `field-too-many-items` for an array whose entries are too many AFTER trimming and de-duplication, and `field-out-of-range` for an integer past its `max`. In a `define` field spec, every option belongs to exactly one type and an option the type cannot use is REFUSED at `define` rather than stored and ignored: `maxLength` is for text and strings, `maxItems` for strings, `max` for integer, `values` for enum, and `sortable` is allowed on one field per collection. This tool is searchable: it can be evicted from your enabled set between turns by the session's tool cap, which costs you nothing - call toolRequest with tags like records, store or collection to bring it back. Prefer the named wrappers (tasks, chapters, profiles, locations) when one fits: they cost less context. Use records when a wrapper's schema is what stops you."#,
+        "the records entry description is the canonical D2 text"
+    );
+    assert_eq!(
+        records_schema["properties"]["since"],
+        serde_json::from_str::<Value>(r#"{"type":"integer","minimum":0,"description":"Asks for that collection's change log after this revision: the result also carries \"changes\" (at most 50 entries, oldest first) with \"changesHasMore\", \"changesTruncated\", \"oldestAvailableRev\" and \"droppedEvents\" - `oldestAvailableRev` is the RESUME FLOOR: the oldest revision that collection's retained 200-event window still holds, or, when that window is EMPTY (a collection that has never written, or one dropped and re-defined), the collection's current \"storeRev\" - so the value it reports is always a legal `since` (never ahead of the store, and polling from an EMPTY window's floor answers an ordinary empty feed; a `since` below a re-defined collection's new log is refused, as `revision-epoch-reset`) - and `droppedEvents` is exactly how many events between your revision and that floor were trimmed away for good. Each entry is an EVENT ENVELOPE, not a diff: `{ rev, id, op, by?, threadId?, at, fields?, itemRev? }` - an `update` names WHICH fields moved in `fields` and never their VALUES, and an `add` or `remove` names nothing beyond the id - so the feed tells you what to re-read, and the values come from the read. There is no separate gap field, by design: `droppedEvents` (what you lost) beside `oldestAvailableRev` (where you resume) IS the disclosure, and a `since` the window still covers reports `droppedEvents: 0` with `changesTruncated: false`. `changesHasMore` is a DIFFERENT flag - the feed was cut at 50 entries or by the page budget, which withholds later events but loses nothing you were owed. (Beside a plain read of one collection, which carries `oldestAvailableRev` but no feed, `droppedEvents` is absent - there is no gap without a `since`.) Pass the \"storeRev\" of your last read. Each collection keeps its own revision and its own window, so a task reader is never woken by chapter edits - and the token you poll with must therefore come from a read of THIS collection; one copied from another is refused only when it happens to be higher, and otherwise silently reads the wrong window. Must not be ahead of the store. `since` always returns a page beside the feed, so poll cheaply with `{ since, limit: 1 }`; the feed itself is unfiltered and can be combined with `ids` but not with `where`."}"#).expect("canonical records since"),
+        "the records `since` description is the canonical resume-floor contract"
+    );
+
+    let tasks = catalogue::find("tasks").expect("the tasks row is catalogued");
+    let tasks_schema: Value =
+        serde_json::from_str(tasks.parameters_json).expect("the tasks schema parses");
+
+    assert_eq!(
+        tasks.description,
+        r#"Maintain the task list for this harness session (the `tasks` collection of the session store). Call with NO arguments (or {}) to read it. `tasks` is a list of changes: an entry with no "id" ADDS a task and must carry "text"; an entry with a known "id" PATCHES that task and every field it omits stays unchanged. `remove` is a list of task ids to delete; `ids` reads specific tasks. Unknown ids are invalid, one id may appear in only ONE of `tasks`/`remove`/`ids` per call, and the whole call is validated before anything changes - a rejected call leaves the list exactly as it was. Ids are stable strings returned by earlier calls, and unique across every collection in the session. THE LIST IS SHARED: every agent and thread in this harness writes the same records, and another agent may change one while you work. There are no locks and no claims: any thread may write any task at any time. Each record carries `rev`, its content revision (starts at 1; only a real text/completed change bumps it), plus who last edited it and when. Send `expects: [{ id, rev }]` with the rev you READ for every id you patch or remove - a call from an agent must send it, or the write is refused as a guarded write. It guards a WRITE, so a token for a task this call neither patches nor removes is refused, never ignored, and a read takes none. If the rev moved, the WHOLE call is rejected AND the refusal returns the CURRENT TASK (its fields and values), so you can retry in one step instead of re-reading; when the concurrent change touched only fields your patch leaves out, pass `mergeDisjoint: true` and your patch applies anyway. EVERY successful call returns the SAME bounded page: { tasks, counts { total, completed, pending }, page { offset, limit, hasMore, nextOffset? or afterId?/nextAfterId?, budgetTruncated? only when the byte budget cut the page short of "limit" }, storeRev, budgetTruncated? beside the envelope whenever the byte budget withheld anything else from this answer - a write echo collapsed to `{ id, rev }`, or the bodies of an `ids` read cut short and continued at `page.nextOffset` - because a page flag alone cannot tell a caller that its own write came back without its body, entry? when one record answers, removed? when exactly one record was deleted, removedIds? when two or more were deleted, addedIds? naming every id the call minted, changedIds? naming every id it really patched and noopIds? naming every patch that wrote nothing - those three id lists appear whenever the call did that kind of write, AT ANY COUNT and independently of each other, so a batch of one add plus one patch names BOTH ids; an id listed only in `noopIds` wrote nothing and bumped no rev; and a `tasks: []` beside `entry` is deliberate, because the plural key is always present while the record itself rides in the singular one } - 20 items by default, at most 100, charged against the collection's own response budget in one pass over the whole answer (the page first, then the bodies your write echoes back, so one record body is never paid for twice), and a SEPARATE bound caps what the harness can deliver: one tool result is held to 32,768 payload bytes whatever the budget says, so an over-cap answer is trimmed at the delivery seam at a whole-record boundary rather than DISCARDED as a document - it still arrives with `page.hasMore` and `page.nextOffset` pointing at its first withheld row, `page.budgetTruncated`, and `deliveryBudgetBytes: 32768` naming the cap that fired. Raising the response budget cannot lift that cap - only a smaller `limit` can. Page by `offset`/`limit`, or by `afterId` (an id cursor - the walk runs in ID order, which on a sortable collection is NOT the page order) when tasks may be removed mid-walk, and never mix the two modes inside one walk. Pass `since: storeRev` to also get `changes` with `changesHasMore`/`changesTruncated`/`oldestAvailableRev`/`droppedEvents`: the task events since that revision (add/update/remove) - an EVENT envelope of ids, field NAMES, revisions and who/when, with no field VALUES, so it replaces the poll for what changed but never the read of what they now say; the values still come from `tasks`/`ids`. It also reports the RESUME FLOOR - the oldest revision the retained window still holds, or the current storeRev when the window is empty - and exactly how many events before it are gone for good, so a truncated feed says where you can resume AND how much you lost, and the number it names is always one you can poll from. Through this wrapper `oldestAvailableRev` and `droppedEvents` ride ONLY beside `changes`: a plain `tasks` read has no feed, so it carries neither. Caps: 200 tasks, 4000 characters of text (counted as UTF-16 code units, so one astral emoji is 2 of them). If this tool is what stops you - a field you cannot name, a cap you need to escape - the same records are open through the `records` store tool (tags: records, store, collection) with no field-level restriction at all."#,
+        "the tasks entry description is the canonical D2 text"
+    );
+    assert_eq!(
+        tasks_schema["properties"]["since"],
+        serde_json::from_str::<Value>(r#"{"type":"integer","minimum":0,"description":"Asks for the task change log after this revision: the result also carries \"changes\" (at most 50 entries, oldest first) with \"changesHasMore\", \"changesTruncated\", \"oldestAvailableRev\" and \"droppedEvents\" - `oldestAvailableRev` is the RESUME FLOOR: the oldest revision the retained 200-event window still holds, or, when that window is EMPTY (a collection that has never written, or one dropped and re-defined), the collection's current \"storeRev\" - so the value it reports is always a legal `since` (never ahead of the store, and polling from an EMPTY window's floor answers an ordinary empty feed; a `since` below a re-defined collection's new log is refused, as `revision-epoch-reset`) - and `droppedEvents` is exactly how many events between your revision and that floor were trimmed away for good. Each entry is an EVENT ENVELOPE, not a diff: an `update` names WHICH fields moved in `fields` and never their VALUES, and an `add`/`remove` names nothing beyond the id, so the feed tells you what to re-read and the read supplies the values. There is no separate gap field, by design: `droppedEvents` (what you lost) beside `oldestAvailableRev` (where you resume) IS the disclosure, and a `since` the window still covers reports `droppedEvents: 0` with `changesTruncated: false`. Through this `tasks` wrapper both keys ride ONLY beside `changes` - a plain read has no feed and carries neither, while the un-wrapped `records` surface reports a collection's floor on a plain read too. `changesHasMore` is a DIFFERENT flag: the feed was cut at 50 entries or by the page budget, which withholds later events but loses nothing you were owed. Pass the \"storeRev\" of your last read. Must not be ahead of the store. `storeRev` is PER COLLECTION - the token you poll with must come from a `tasks` read, never from another collection's. `since` always returns a page beside the feed, so poll cheaply with `{ since, limit: 1 }`; the feed itself is unfiltered and can be combined with `ids` but not with `where`."}"#).expect("canonical tasks since"),
+        "the tasks `since` description is the canonical resume-floor contract"
+    );
+
+    // Registration and availability are unchanged by the metadata sync: `records` is still a
+    // declared-missing capability, `tasks` still executes through the session task host.
+    assert_eq!(
+        registry().registration_of(records),
+        typecrate_harness::tools::Registration::Absent
+    );
+    assert_eq!(
+        registry().registration_of(tasks),
+        typecrate_harness::tools::Registration::Live
+    );
+}

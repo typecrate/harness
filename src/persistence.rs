@@ -221,6 +221,16 @@ pub struct HarnessPresetRecord {
     pub custom_agents: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_models: Option<BTreeMap<String, String>>,
+    /// THE HARNESS-WIDE DEFAULT MODEL (T6, `persistence.ts:309-314`): the baseline every member
+    /// without an explicit `agent_models` entry inherits.
+    ///
+    /// ADDITIVE and written only when the definition sets one, so every registry row and every
+    /// frozen session saved before T6 keeps its exact pre-T6 key set - and a harness whose default
+    /// was CLEARED writes no key rather than an empty string. It is EXECUTABLE state like the map
+    /// above it: `presetFromRecord` hands it back to the definition, which is what keeps a restored
+    /// session's agents on the baseline they were built with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_instructions: Option<BTreeMap<String, String>>,
     /// R2's third map (`persistence.ts:131`): agent id -> CSS hex color, written only when the
@@ -508,6 +518,16 @@ pub struct HarnessDescriptorRecord {
     pub core_tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_models: Option<BTreeMap<String, String>>,
+    /// THE HARNESS-WIDE DEFAULT MODEL (T6, `protocol.ts:412-419`): the FROZEN baseline the session
+    /// was created with. Emitted only when the definition set one, under the same non-empty rule as
+    /// `agent_models`, so a session frozen before T6 restores with no key at all and keeps the
+    /// historical `settings.model` fallback.
+    ///
+    /// This copy is the CREATION-TIME statement: no session write ever rewrites it, so a later
+    /// registry PATCH moves future sessions only and a `model: null` reset restores exactly this
+    /// value (`api-reads.ts:1546`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_instructions: Option<BTreeMap<String, String>>,
     /// R2's third map (`persistence.ts:538-540`, `protocol.ts:301`): agent id -> CSS hex color.

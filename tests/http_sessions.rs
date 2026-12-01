@@ -5842,7 +5842,7 @@ async fn a_session_definition_carries_the_harness_color_map() {
         "/v1/harness/sessions",
         Some(json!({
             "harness": "instruct",
-            "settings": {"base_url": base, "api_key": MOCK_KEY, "model": "mock/one"},
+            "settings": {"base_url": base.as_str(), "api_key": MOCK_KEY, "model": "mock/one"},
         })),
     )
     .await;
@@ -7906,6 +7906,408 @@ async fn an_unfocused_submit_at_the_conversation_cap_answers_429_with_the_remedy
         StatusCode::ACCEPTED,
         "the cap never blocks a turn that already has a thread: {}",
         focused.body
+    );
+
+    server.stop().await;
+}
+
+/// T6: `default_model` over the real HTTP surface - creation, the card and definition reads, the
+/// update's three-way scalar, and the FROZEN session baseline with per-agent overrides and the
+/// `model: null` reset.
+///
+/// Expectations are the reference's: the create/patch bodies (`harness-api.ts:812`, `:890`), the
+/// card (`api-reads.ts:1665-1670`), the resolution ladder (`harness-api.ts:1814`,
+/// `toolbox.ts:737/754`) and the roster's `inherited_model` (`api-reads.ts:1544-1548`).
+#[tokio::test]
+async fn a_harness_default_model_freezes_per_session_and_per_agent_overrides_win() {
+    let root = Root::new("t6-default-model");
+    let server = TestServer::start(&root).await;
+    let (base, script) = provider(vec![answered("unused", usage(1, 1))]).await;
+
+    // ---- 1. POST /harnesses accepts the scalar, trimmed, and both reads emit it. ----
+    let created = post_json(
+        &server,
+        "/v1/harness/harnesses",
+        Some(json!({
+            "name": "t6-defaulted",
+            "agents": ["planner", "research"],
+            "entry": "planner",
+            "agent_models": {"research": "override/one"},
+            "default_model": "  shared/default  ",
+        })),
+    )
+    .await;
+
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(
+        created.body["harness"]["default_model"],
+        json!("shared/default"),
+        "a stated default is stored trimmed and echoed on the definition read"
+    );
+    assert_eq!(
+        created.body["harness"]["agent_models"],
+        json!({ "research": "override/one" }),
+        "the per-agent override map is independent of the baseline"
+    );
+    assert!(
+        created.body["harness"]["core_tools"]
+            .as_array()
+            .expect("a core-tool list")
+            .contains(&json!("delegate")),
+        "the definition read is otherwise the ordinary two-rank card"
+    );
+
+    // A card and a definition that state no default omit the KEY, byte-identically to pre-T6.
+    let shipped = get(&server, "/v1/harness/harnesses/general").await;
+
+    assert_eq!(shipped.status, StatusCode::OK);
+    assert!(
+        shipped.body["harness"].get("default_model").is_none(),
+        "a shipped card has no default and says nothing: {}",
+        shipped.body
+    );
+
+    let listed = get(&server, "/v1/harness/harnesses?limit=100").await;
+    let rows = listed.body["items"].as_array().expect("a page of cards");
+    let made_row = rows
+        .iter()
+        .find(|row| row["name"] == "t6-defaulted")
+        .expect("the created card is listed");
+
+    assert_eq!(made_row["default_model"], json!("shared/default"));
+    let shipped_row = rows
+        .iter()
+        .find(|row| row["name"] == "general")
+        .expect("a shipped card is listed");
+    assert!(shipped_row.get("default_model").is_none());
+
+    // ---- 2. CREATE's normalize-to-absent arms and its refusals. ----
+    for (name, value) in [
+        ("t6-http-blank", json!("   ")),
+        ("t6-http-null", Value::Null),
+    ] {
+        let made = post_json(
+            &server,
+            "/v1/harness/harnesses",
+            Some(json!({
+                "name": name,
+                "agents": ["planner"],
+                "default_model": value,
+            })),
+        )
+        .await;
+
+        assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+        assert!(
+            made.body["harness"].get("default_model").is_none(),
+            "`{name}` stores no default: {}",
+            made.body
+        );
+    }
+
+    for (value, message) in [
+        (
+            json!(7),
+            "`defaultModel` must be a model id string or null.",
+        ),
+        (
+            json!("m".repeat(201)),
+            "`defaultModel` cannot exceed 200 characters.",
+        ),
+        (
+            json!("bad\u{7f}id"),
+            "`defaultModel` contains control characters.",
+        ),
+    ] {
+        let refused = post_json(
+            &server,
+            "/v1/harness/harnesses",
+            Some(json!({
+                "name": "t6-http-invalid",
+                "agents": ["planner"],
+                "default_model": value,
+            })),
+        )
+        .await;
+
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.message(), message);
+    }
+
+    // ---- 3. A session freezes the definition it was created with. ----
+    let created_a = post_json(
+        &server,
+        "/v1/harness/sessions",
+        Some(json!({
+            "harness": "t6-defaulted",
+            "title": "frozen on shared/default",
+            "settings": {"base_url": base.as_str(), "api_key": MOCK_KEY, "model": "mock/one"},
+        })),
+    )
+    .await;
+
+    assert_eq!(created_a.status, StatusCode::CREATED, "{}", created_a.body);
+    let session_a = created_a.string_at("/session/id");
+    assert_eq!(
+        created_a.string_at("/session/model"),
+        "shared/default",
+        "the entry agent inherits the harness default, NOT the session model"
+    );
+    assert_eq!(
+        created_a.body["session"]["agent_models"],
+        json!({ "planner": "shared/default", "research": "override/one" }),
+        "the baseline applies to every member without an override; an explicit override stays pinned"
+    );
+    assert_eq!(
+        created_a.body["session"]["endpoint"]["model"], "mock/one",
+        "the session's own settings model is untouched - it is only the last rung"
+    );
+
+    let frozen_a = get(
+        &server,
+        &format!("/v1/harness/sessions/{session_a}/definition"),
+    )
+    .await;
+
+    assert_eq!(
+        frozen_a.body["definition"]["default_model"],
+        json!("shared/default"),
+        "the frozen definition read states the captured baseline"
+    );
+
+    let roster_a = get(&server, &format!("/v1/harness/sessions/{session_a}/agents")).await;
+    let row = |body: &Value, agent: &str| {
+        body["agents"]
+            .as_array()
+            .expect("a roster")
+            .iter()
+            .find(|row| row["agent_id"] == agent)
+            .cloned()
+            .unwrap_or_else(|| panic!("`{agent}` is on the roster: {body}"))
+    };
+    let planner = row(&roster_a.body, "planner");
+    let research = row(&roster_a.body, "research");
+    assert_eq!(planner["model"], json!("shared/default"));
+    assert_eq!(planner["inherited_model"], json!("shared/default"));
+    assert_eq!(research["model"], json!("override/one"));
+    assert_eq!(
+        research["inherited_model"],
+        json!("override/one"),
+        "a creation-time per-agent override is the inherited baseline for that member"
+    );
+
+    // The RUN uses the same ladder: the provider request carries the harness default, not the
+    // session's settings model (`store/turns.rs:1611` sets `provider.model` from `agent_model`).
+    let receipt = submit(&server, &session_a, "name your model", None).await;
+    let turn_id = receipt.string_at("/turn_id");
+    wait_for_turn(&server, &session_a, &turn_id, "done").await;
+    let requests = script.requests();
+
+    assert_eq!(requests.len(), 1, "one tool-less run, one request");
+    assert_eq!(
+        requests[0]["model"],
+        json!("shared/default"),
+        "the model request runs the frozen harness default"
+    );
+
+    // ---- 4. A later PATCH moves FUTURE sessions only. ----
+    let patched = patch_json(
+        &server,
+        "/v1/harness/harnesses/t6-defaulted",
+        json!({"default_model": "next/model"}),
+    )
+    .await;
+
+    assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+    assert_eq!(
+        patched.body["harness"]["default_model"],
+        json!("next/model")
+    );
+
+    let frozen_after = get(
+        &server,
+        &format!("/v1/harness/sessions/{session_a}/definition"),
+    )
+    .await;
+    assert_eq!(
+        frozen_after.body["definition"]["default_model"],
+        json!("shared/default"),
+        "a frozen session keeps the baseline it was created with"
+    );
+    let roster_after = get(&server, &format!("/v1/harness/sessions/{session_a}/agents")).await;
+    assert_eq!(
+        row(&roster_after.body, "planner")["model"],
+        json!("shared/default"),
+        "and so do its agents: a harness edit never retroactively moves a conversation"
+    );
+    assert_eq!(
+        row(&roster_after.body, "planner")["inherited_model"],
+        json!("shared/default")
+    );
+
+    let created_b = post_json(
+        &server,
+        "/v1/harness/sessions",
+        Some(json!({
+            "harness": "t6-defaulted",
+            "settings": {"base_url": base.as_str(), "api_key": MOCK_KEY, "model": "mock/one"},
+        })),
+    )
+    .await;
+
+    assert_eq!(created_b.status, StatusCode::CREATED, "{}", created_b.body);
+    assert_eq!(created_b.string_at("/session/model"), "next/model");
+    assert_eq!(
+        created_b.body["session"]["agent_models"],
+        json!({ "planner": "next/model", "research": "override/one" })
+    );
+
+    // ---- 5. The update's three-way scalar over HTTP. ----
+    let omitted = patch_json(
+        &server,
+        "/v1/harness/harnesses/t6-defaulted",
+        json!({"title": "T6 Defaulted"}),
+    )
+    .await;
+
+    assert_eq!(omitted.status, StatusCode::OK);
+    assert_eq!(
+        omitted.body["harness"]["default_model"],
+        json!("next/model"),
+        "an omitted field keeps the current default"
+    );
+
+    let cleared = patch_json(
+        &server,
+        "/v1/harness/harnesses/t6-defaulted",
+        json!({"default_model": null}),
+    )
+    .await;
+
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert!(
+        cleared.body["harness"].get("default_model").is_none(),
+        "a stated `null` CLEARS (the key disappears): {}",
+        cleared.body
+    );
+
+    let re_set = patch_json(
+        &server,
+        "/v1/harness/harnesses/t6-defaulted",
+        json!({"default_model": "  again/model  "}),
+    )
+    .await;
+    assert_eq!(
+        re_set.body["harness"]["default_model"],
+        json!("again/model")
+    );
+
+    let blank = patch_json(
+        &server,
+        "/v1/harness/harnesses/t6-defaulted",
+        json!({"default_model": "   "}),
+    )
+    .await;
+    assert!(blank.body["harness"].get("default_model").is_none());
+
+    let invalid = patch_json(
+        &server,
+        "/v1/harness/harnesses/t6-defaulted",
+        json!({"default_model": 7}),
+    )
+    .await;
+
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid.message(),
+        "`defaultModel` must be a model id string or null."
+    );
+
+    // ---- 6. A session override wins; `model: null` restores the SAME inherited baseline. ----
+    let overridden = patch_json(
+        &server,
+        &format!("/v1/harness/sessions/{session_a}/agents/planner"),
+        json!({"model": "session/one"}),
+    )
+    .await;
+
+    assert_eq!(overridden.status, StatusCode::OK);
+    assert_eq!(overridden.string_at("/agent/model"), "session/one");
+    assert_eq!(
+        overridden.string_at("/agent/inherited_model"),
+        "shared/default",
+        "an override never rewrites the frozen baseline"
+    );
+
+    let restored = patch_json(
+        &server,
+        &format!("/v1/harness/sessions/{session_a}/agents/planner"),
+        json!({"model": null}),
+    )
+    .await;
+
+    assert_eq!(restored.status, StatusCode::OK);
+    assert_eq!(
+        restored.string_at("/agent/model"),
+        "shared/default",
+        "`model: null` restores the frozen harness default, not the session's settings model"
+    );
+    assert_eq!(
+        restored.string_at("/agent/inherited_model"),
+        "shared/default"
+    );
+
+    // A blank string is the same clear arm (`harness-api.ts:1996-2004`).
+    patch_json(
+        &server,
+        &format!("/v1/harness/sessions/{session_a}/agents/planner"),
+        json!({"model": "session/two"}),
+    )
+    .await;
+    let blank_restore = patch_json(
+        &server,
+        &format!("/v1/harness/sessions/{session_a}/agents/planner"),
+        json!({"model": "   "}),
+    )
+    .await;
+
+    assert_eq!(blank_restore.string_at("/agent/model"), "shared/default");
+
+    // A member BOUND into this session (not part of its creation roster) inherits the SAME frozen
+    // baseline: the reference resolves `session.preset.defaultModel ?? session.settings.model`
+    // when a bind states no model (`sessions.ts:7787-7792`), and a later `model: null` returns to it.
+    let bound = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{session_a}/agents"),
+        Some(json!({"name": "summarizer", "profile": "summarizer"})),
+    )
+    .await;
+
+    assert_eq!(bound.status, StatusCode::CREATED, "{}", bound.body);
+    assert_eq!(bound.string_at("/agent/model"), "shared/default");
+    assert_eq!(bound.string_at("/agent/inherited_model"), "shared/default");
+
+    patch_json(
+        &server,
+        &format!("/v1/harness/sessions/{session_a}/agents/summarizer"),
+        json!({"model": "session/sum"}),
+    )
+    .await;
+    let bound_restore = patch_json(
+        &server,
+        &format!("/v1/harness/sessions/{session_a}/agents/summarizer"),
+        json!({"model": null}),
+    )
+    .await;
+
+    assert_eq!(
+        bound_restore.string_at("/agent/model"),
+        "shared/default",
+        "a bound member's `model: null` restores the same frozen default"
+    );
+    assert_eq!(
+        bound_restore.string_at("/agent/inherited_model"),
+        "shared/default"
     );
 
     server.stop().await;

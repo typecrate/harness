@@ -1904,6 +1904,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                     "reviewer".to_string(),
                     "merge/ds4-flash".to_string(),
                 )])),
+                default_model: None,
                 agent_instructions: Some(std::collections::BTreeMap::from([(
                     "research".to_string(),
                     "Cite every claim.".to_string(),
@@ -1935,6 +1936,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                     ranks: None,
                     agent_prefixes: None,
                     agent_models: None,
+                    default_model: None,
                     agent_instructions: None,
                     agent_colors: None,
                 },
@@ -1958,6 +1960,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                     ranks: None,
                     agent_prefixes: None,
                     agent_models: None,
+                    default_model: None,
                     agent_instructions: None,
                     agent_colors: None,
                 },
@@ -1980,6 +1983,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: None,
                 agent_colors: None,
             },
@@ -2008,6 +2012,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                     ranks: None,
                     agent_prefixes: None,
                     agent_models: None,
+                    default_model: None,
                     agent_instructions: None,
                     agent_colors: None,
                 },
@@ -2034,6 +2039,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                         "planner".to_string(),
                         "m".to_string()
                     )])),
+                    default_model: None,
                     agent_instructions: None,
                     agent_colors: None,
                 },
@@ -2076,6 +2082,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: Some(std::collections::BTreeMap::new()),
                 agent_colors: None,
             },
@@ -2106,6 +2113,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                     ranks: None,
                     agent_prefixes: None,
                     agent_models: None,
+                    default_model: None,
                     agent_instructions: Some(std::collections::BTreeMap::from([(
                         "planner".to_string(),
                         "x".to_string()
@@ -2132,6 +2140,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                     ranks: None,
                     agent_prefixes: None,
                     agent_models: None,
+                    default_model: None,
                     agent_instructions: Some(std::collections::BTreeMap::from([(
                         "research".to_string(),
                         "   ".to_string()
@@ -2158,6 +2167,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                     ranks: None,
                     agent_prefixes: None,
                     agent_models: None,
+                    default_model: None,
                     agent_instructions: None,
                     agent_colors: None,
                 },
@@ -2186,6 +2196,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                     ranks: None,
                     agent_prefixes: None,
                     agent_models: None,
+                    default_model: None,
                     agent_instructions: None,
                     agent_colors: None,
                 },
@@ -2267,6 +2278,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: None,
                 agent_colors: None,
             },
@@ -2328,6 +2340,7 @@ fn the_agent_color_map_follows_the_same_rules_as_the_other_two() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: None,
                 // A padded value is stored trimmed (`registry.ts:577`), and every accepted shape
                 // is 3/4/6/8 hex digits (`registry.ts:164`).
@@ -2376,6 +2389,7 @@ fn the_agent_color_map_follows_the_same_rules_as_the_other_two() {
                     ranks: None,
                     agent_prefixes: None,
                     agent_models: None,
+                    default_model: None,
                     agent_instructions: None,
                     agent_colors: Some(colors(&[("planner", "#fff")])),
                 },
@@ -2415,6 +2429,7 @@ fn the_agent_color_map_follows_the_same_rules_as_the_other_two() {
                     ranks: None,
                     agent_prefixes: None,
                     agent_models: None,
+                    default_model: None,
                     agent_instructions: None,
                     agent_colors: Some(colors(&[("research", value)])),
                 },
@@ -2561,6 +2576,7 @@ fn the_agent_color_map_follows_the_same_rules_as_the_other_two() {
         tools: legacy.tools.clone(),
         environment_tools: Some(legacy.environment_tools.clone()),
         agent_models: None,
+        default_model: None,
         agent_instructions: None,
         agent_colors: None,
         builtin: true,
@@ -2602,6 +2618,7 @@ fn the_harness_text_bounds_are_measured_in_utf16_units() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: Some(std::collections::BTreeMap::from([(
                     "research".to_string(),
                     instruction,
@@ -3011,6 +3028,7 @@ fn catalogue_ships_eight_profiles_and_replays_operator_edits() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: None,
                 agent_colors: None,
             },
@@ -3035,6 +3053,7 @@ fn catalogue_ships_eight_profiles_and_replays_operator_edits() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: None,
                 agent_colors: None,
             },
@@ -3063,6 +3082,7 @@ fn catalogue_ships_eight_profiles_and_replays_operator_edits() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: None,
                 agent_colors: None,
             },
@@ -3094,6 +3114,7 @@ fn catalogue_ships_eight_profiles_and_replays_operator_edits() {
                     ranks: None,
                     agent_prefixes: None,
                     agent_models: None,
+                    default_model: None,
                     agent_instructions: None,
                     agent_colors: None,
                 },
@@ -3117,6 +3138,7 @@ fn catalogue_ships_eight_profiles_and_replays_operator_edits() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: None,
                 agent_colors: None,
             },
@@ -3139,6 +3161,7 @@ fn catalogue_ships_eight_profiles_and_replays_operator_edits() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: None,
                 agent_colors: None,
             },
@@ -3379,6 +3402,7 @@ fn instruction_resolution_follows_harness_global_then_catalogue() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: Some(std::collections::BTreeMap::from([(
                     "instruct".to_string(),
                     "Harness-specific prompt.".to_string(),
@@ -3431,6 +3455,7 @@ fn instruction_resolution_follows_harness_global_then_catalogue() {
                 ranks: None,
                 agent_prefixes: None,
                 agent_models: None,
+                default_model: None,
                 agent_instructions: Some(std::collections::BTreeMap::new()),
                 agent_colors: None,
             },
@@ -3803,6 +3828,8 @@ fn tool_detail_execution_gate_and_card_membership_serialize_exactly() {
         ranks: std::collections::BTreeMap::from([("solo".to_string(), contract::AgentRank::B)]),
         agents: vec!["solo".to_string()],
         tools: vec!["read".to_string()],
+        // T6: absent, so the card keeps its exact pre-T6 key set in the assertion below.
+        default_model: None,
         builtin: true,
         definition_revision: 3,
     };
@@ -3971,4 +3998,393 @@ fn result_event(id: &str, content: &str, is_error: bool) -> HarnessEvent {
         pending: Vec::new(),
         thread: None,
     }
+}
+
+/// T6: the harness-wide `default_model` scalar through the registry's create/update rules.
+///
+/// Expectations are the reference's: `normalizeDefaultModel` (`registry.ts:692-715`), create
+/// (`:2085-2088`, `:2163-2165`) and update's three-way scalar (`:2326-2333`, `:2389-2396`).
+/// A non-blank id is trimmed and stored; `null`, a blank string and an omitted field all mean "no
+/// default" on create; update keeps the value when omitted and CLEARS it on `null`/blank. Nothing
+/// ever persists an empty string, which is what keeps a default-less definition byte-identical to
+/// its pre-T6 row.
+#[test]
+fn a_harness_default_model_is_a_validated_scalar_that_clears_to_absence() {
+    let agents = AgentCatalogue::builtin();
+    let mut registry = HarnessRegistry::shipped(&settings(), Vec::new());
+    let hub = EventHub::new();
+
+    let roster = || Some(json!(["planner".to_string(), "research".to_string()]));
+
+    let created = registry
+        .create(
+            contract::CreateHarnessRequest {
+                name: "t6-defaulted".to_string(),
+                title: None,
+                description: None,
+                agents: roster(),
+                entry: Some(json!("planner")),
+                ranks: None,
+                agent_prefixes: None,
+                agent_models: Some(std::collections::BTreeMap::from([(
+                    "research".to_string(),
+                    "override/one".to_string(),
+                )])),
+                default_model: Some(json!("  shared/default  ")),
+                agent_instructions: None,
+                agent_colors: None,
+            },
+            &agents,
+        )
+        .expect("a stated default is a valid creation");
+
+    assert_eq!(
+        created.default_model.as_deref(),
+        Some("shared/default"),
+        "the SET value is stored trimmed"
+    );
+    assert_eq!(
+        created.agent_models.get("research").map(String::as_str),
+        Some("override/one"),
+        "a per-agent override beside the default is untouched: `default_model` is a baseline, not a map"
+    );
+
+    // The card and the identified read emit it, and a shipped card that states none omits the KEY.
+    let card = registry.card("t6-defaulted", &hub).expect("a card");
+    assert_eq!(card.default_model.as_deref(), Some("shared/default"));
+    let definition = registry
+        .definition("t6-defaulted", &hub, &agents)
+        .expect("a definition");
+    assert_eq!(
+        definition.card.default_model.as_deref(),
+        Some("shared/default"),
+        "the identified read composes the card, so it carries the scalar too"
+    );
+    let shipped_card = registry.card("general", &hub).expect("a shipped card");
+    assert_eq!(shipped_card.default_model, None);
+    assert!(
+        serde_json::to_value(&shipped_card)
+            .expect("serializable")
+            .get("default_model")
+            .is_none(),
+        "an unset default is an ABSENT wire key, not an empty string"
+    );
+
+    // CREATE's other arms all normalize to "no default": absent, `null`, and a blank string.
+    for (name, value) in [
+        ("t6-absent", None),
+        ("t6-null", Some(Value::Null)),
+        ("t6-blank", Some(json!("   "))),
+    ] {
+        let made = registry
+            .create(
+                contract::CreateHarnessRequest {
+                    name: name.to_string(),
+                    title: None,
+                    description: None,
+                    agents: Some(json!(["planner".to_string()])),
+                    entry: None,
+                    ranks: None,
+                    agent_prefixes: None,
+                    agent_models: None,
+                    default_model: value,
+                    agent_instructions: None,
+                    agent_colors: None,
+                },
+                &agents,
+            )
+            .expect("a default-less creation is valid");
+
+        assert_eq!(made.default_model, None, "`{name}` stores no default");
+        assert!(
+            serde_json::to_value(made.to_record())
+                .expect("serializable")
+                .get("defaultModel")
+                .is_none(),
+            "`{name}` writes no `defaultModel` key"
+        );
+    }
+
+    // The refusals name `defaultModel` and reuse the model-id safety rules.
+    let mut attempt = |value: Value| {
+        registry.create(
+            contract::CreateHarnessRequest {
+                name: "t6-invalid".to_string(),
+                title: None,
+                description: None,
+                agents: Some(json!(["planner".to_string()])),
+                entry: None,
+                ranks: None,
+                agent_prefixes: None,
+                agent_models: None,
+                default_model: Some(value),
+                agent_instructions: None,
+                agent_colors: None,
+            },
+            &agents,
+        )
+    };
+
+    let wrong_type = attempt(json!(42)).expect_err("a number is not a model id");
+    assert_eq!(wrong_type.status, 400);
+    assert_eq!(
+        wrong_type.message,
+        "`defaultModel` must be a model id string or null."
+    );
+
+    let over_long = attempt(json!("m".repeat(201))).expect_err("201 units is past the bound");
+    assert_eq!(over_long.status, 400);
+    assert_eq!(
+        over_long.message,
+        "`defaultModel` cannot exceed 200 characters."
+    );
+
+    let control = attempt(json!("bad\u{7f}id")).expect_err("a control character is refused");
+    assert_eq!(control.status, 400);
+    assert_eq!(
+        control.message,
+        "`defaultModel` contains control characters."
+    );
+
+    // The bound is TypeScript's `.length`, i.e. UTF-16 code units: 101 astral glyphs are 202 units.
+    let astral = attempt(json!("😀".repeat(101))).expect_err("202 units is past the bound");
+    assert_eq!(
+        astral.message,
+        "`defaultModel` cannot exceed 200 characters."
+    );
+
+    // UPDATE: omitted keeps, a stated id replaces, `null` and blank clear.
+    let untouched = registry
+        .update(
+            "t6-defaulted",
+            contract::UpdateHarnessRequest {
+                title: Some("T6 Defaulted".to_string()),
+                ..contract::UpdateHarnessRequest::default()
+            },
+            &agents,
+        )
+        .expect("a prose patch is valid");
+
+    assert_eq!(
+        untouched.default_model.as_deref(),
+        Some("shared/default"),
+        "an omitted `default_model` keeps the current value"
+    );
+
+    let replaced = registry
+        .update(
+            "t6-defaulted",
+            contract::UpdateHarnessRequest {
+                default_model: Some(json!("next/model")),
+                ..contract::UpdateHarnessRequest::default()
+            },
+            &agents,
+        )
+        .expect("a stated id replaces the scalar");
+
+    assert_eq!(replaced.default_model.as_deref(), Some("next/model"));
+
+    let cleared = registry
+        .update(
+            "t6-defaulted",
+            contract::UpdateHarnessRequest {
+                default_model: Some(Value::Null),
+                ..contract::UpdateHarnessRequest::default()
+            },
+            &agents,
+        )
+        .expect("a stated `null` is a real change, not an empty patch");
+
+    assert_eq!(cleared.default_model, None, "a stated `null` clears it");
+    assert!(
+        serde_json::to_value(cleared.to_record())
+            .expect("serializable")
+            .get("defaultModel")
+            .is_none(),
+        "the clear drops the key rather than storing an empty string"
+    );
+
+    // A blank string clears too - and counts as a stated change (no "must change at least one field").
+    registry
+        .update(
+            "t6-defaulted",
+            contract::UpdateHarnessRequest {
+                default_model: Some(json!("third/model")),
+                ..contract::UpdateHarnessRequest::default()
+            },
+            &agents,
+        )
+        .expect("a set");
+
+    let cleared_blank = registry
+        .update(
+            "t6-defaulted",
+            contract::UpdateHarnessRequest {
+                default_model: Some(json!("   ")),
+                ..contract::UpdateHarnessRequest::default()
+            },
+            &agents,
+        )
+        .expect("a blank clear");
+
+    assert_eq!(cleared_blank.default_model, None);
+
+    // An update validates the same way a create does, and the message names the field.
+    for (value, message) in [
+        (
+            json!(false),
+            "`defaultModel` must be a model id string or null.",
+        ),
+        (
+            json!("m".repeat(201)),
+            "`defaultModel` cannot exceed 200 characters.",
+        ),
+        (
+            json!("bad\u{7f}id"),
+            "`defaultModel` contains control characters.",
+        ),
+    ] {
+        assert_eq!(
+            registry
+                .update(
+                    "t6-defaulted",
+                    contract::UpdateHarnessRequest {
+                        default_model: Some(value),
+                        ..contract::UpdateHarnessRequest::default()
+                    },
+                    &agents,
+                )
+                .unwrap_err()
+                .message,
+            message
+        );
+    }
+}
+
+/// T6: the default model in the durable row, the frozen descriptor and the boot replay.
+///
+/// The reference keeps the scalar on `HarnessPresetRecord.defaultModel` (`persistence.ts:309-314`),
+/// writes it only when set (`registry.ts:2165`, `:1650`), replays it on restore (`:1805-1808`,
+/// `:1869-1873`) and treats a stated default as a CUSTOMISATION of a built-in row (`:1730-1733`).
+#[test]
+fn a_harness_default_model_survives_the_row_the_frozen_copy_and_the_boot_replay() {
+    let agents = AgentCatalogue::builtin();
+    let mut registry = HarnessRegistry::shipped(&settings(), Vec::new());
+
+    let created = registry
+        .create(
+            contract::CreateHarnessRequest {
+                name: "t6-persisted".to_string(),
+                title: None,
+                description: None,
+                agents: Some(json!(["planner".to_string(), "research".to_string()])),
+                entry: None,
+                ranks: None,
+                agent_prefixes: None,
+                agent_models: None,
+                default_model: Some(json!("persisted/default")),
+                agent_instructions: None,
+                agent_colors: None,
+            },
+            &agents,
+        )
+        .expect("a created definition");
+
+    let row = created.to_record();
+    assert_eq!(
+        serde_json::to_value(&row).expect("serializable")["defaultModel"],
+        json!("persisted/default"),
+        "the durable row states the baseline"
+    );
+    assert_eq!(
+        typecrate_harness::registry::HarnessDescriptor::from_record(&row).default_model,
+        Some("persisted/default".to_string()),
+        "the row rebuilds the same definition"
+    );
+
+    // The FROZEN descriptor a session carries states it too, and rebuilds verbatim.
+    let frozen = typecrate_harness::registry::descriptor_record_of(&created);
+    assert_eq!(frozen.default_model.as_deref(), Some("persisted/default"));
+    assert_eq!(
+        serde_json::to_value(&frozen).expect("serializable")["defaultModel"],
+        json!("persisted/default")
+    );
+    assert_eq!(
+        typecrate_harness::registry::definition_from_descriptor_record(&frozen).default_model,
+        Some("persisted/default".to_string()),
+        "the frozen copy is what a `model: null` reset restores"
+    );
+
+    // A PRE-T6 document: the key is gone, and it still restores with no default (not an error).
+    let mut legacy = frozen.clone();
+    legacy.default_model = None;
+    let mut legacy_value = serde_json::to_value(&legacy).expect("serializable");
+    assert!(
+        legacy_value
+            .as_object_mut()
+            .expect("an object")
+            .remove("defaultModel")
+            .is_none()
+    );
+    let decoded: persistence::HarnessDescriptorRecord =
+        serde_json::from_value(legacy_value).expect("an old frozen copy is still valid");
+    assert_eq!(decoded.default_model, None);
+    assert_eq!(
+        typecrate_harness::registry::definition_from_descriptor_record(&decoded).default_model,
+        None,
+        "a document written before T6 restores with the historical `settings.model` fallback"
+    );
+
+    // BOOT REPLAY: a user row with a default comes back with it, byte for byte.
+    let replayed =
+        HarnessRegistry::from_records(&settings(), vec![row.clone()], Vec::new(), &agents)
+            .expect("the saved row replays");
+
+    assert_eq!(
+        replayed
+            .get("t6-persisted")
+            .expect("the row is listed")
+            .default_model
+            .as_deref(),
+        Some("persisted/default")
+    );
+
+    // ... and a row saved with no default replays with none rather than inheriting a newer value.
+    let mut cleared_row = row.clone();
+    cleared_row.default_model = None;
+    let replayed_cleared =
+        HarnessRegistry::from_records(&settings(), vec![cleared_row], Vec::new(), &agents)
+            .expect("the cleared row replays");
+    let cleared_definition = replayed_cleared
+        .get("t6-persisted")
+        .expect("the row is listed");
+    assert_eq!(cleared_definition.default_model, None);
+
+    // A DEFAULT on a built-in row is a customisation: the prose-only refresh must not drop it, and
+    // the replay states it explicitly (the reference sends `record.defaultModel ?? null`).
+    let mut customised = registry.get("instruct").expect("a shipped row").to_record();
+    customised.default_model = Some("builtin/default".to_string());
+
+    let legacy_definition = presets::legacy_preset_definitions()
+        .get("instruct")
+        .expect("a legacy row")
+        .clone();
+    assert!(
+        !typecrate_harness::registry::is_legacy_shipped_definition(&legacy_definition, &customised),
+        "a stated default is executable state, not an unmodified shipped default"
+    );
+
+    let replayed_builtin =
+        HarnessRegistry::from_records(&settings(), vec![customised], Vec::new(), &agents)
+            .expect("the customised built-in replays");
+
+    assert_eq!(
+        replayed_builtin
+            .get("instruct")
+            .expect("the built-in is listed")
+            .default_model
+            .as_deref(),
+        Some("builtin/default"),
+        "the replay keeps the operator's baseline"
+    );
 }

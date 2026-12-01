@@ -26,7 +26,7 @@ use crate::events::ResourceRef;
 use crate::read;
 use crate::registry::{self, HarnessDescriptor};
 
-/// The ten body fields `POST /harnesses` accepts (`api.ts:2372-2383`).
+/// The eleven body fields `POST /harnesses` accepts (`api.ts:2372-2383`).
 ///
 /// THE ORDER IS THE MESSAGE: an unknown field is refused with this list verbatim ("Unknown field
 /// ... Allowed fields: ..."), so a client reading the refusal sees the contract's own order.
@@ -35,7 +35,7 @@ use crate::registry::{self, HarnessDescriptor};
 /// sending them lands in that refusal, which is the intended migration signal rather than a
 /// regression - silently accepting the old pair would invent authority for a roster the client never
 /// ranked (`api.ts:2372-2377`).
-const CREATE_FIELDS: [&str; 10] = [
+const CREATE_FIELDS: [&str; 11] = [
     "name",
     "title",
     "description",
@@ -46,6 +46,9 @@ const CREATE_FIELDS: [&str; 10] = [
     // AUTHORITY: agent id -> rank letter.
     "ranks",
     "agent_models",
+    // T6: the harness-wide default model rides the same edge as the override map; the registry
+    // owns the trim, the 200-character bound and the control-character refusal (`api.ts:2385`).
+    "default_model",
     "agent_instructions",
     // U6: preset-history bands ride the same edge as the other maps - membership, band shape, roles
     // and the turn/character bounds are the registry's decision (`registry.ts:946-970`), which is
@@ -56,15 +59,16 @@ const CREATE_FIELDS: [&str; 10] = [
     "agent_colors",
 ];
 
-/// The nine body fields `PATCH /harnesses/{name}` accepts (`api.ts:2444-2453`), the same set as the
+/// The ten body fields `PATCH /harnesses/{name}` accepts (`api.ts:2444-2453`), the same set as the
 /// create minus the immutable `name`.
-const UPDATE_FIELDS: [&str; 9] = [
+const UPDATE_FIELDS: [&str; 10] = [
     "title",
     "description",
     "agents",
     "entry",
     "ranks",
     "agent_models",
+    "default_model",
     "agent_instructions",
     "agent_prefixes",
     "agent_colors",

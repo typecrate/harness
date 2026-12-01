@@ -1603,9 +1603,9 @@ impl SessionStore {
                 .unwrap_or_default(),
             tools: self.declarations_for(state),
             // The trio is the session override merged over the deployment, and the MODEL is the agent's
-            // own: `agentModels[agent]` wins over the session model (`read::agent_model`,
-            // `api-reads.ts:740-752`), which is the figure the roster row advertises, so a run never uses
-            // a model its own row denies.
+            // own: `agentModels[agent]` wins over the frozen harness default, which wins over the session
+            // model (`read::agent_model`, `api-reads.ts:740-752`), which is the figure the roster row
+            // advertises, so a run never uses a model its own row denies.
             provider: {
                 let mut provider = self.provider_of(inner, state);
                 provider.model = state.agent_model(agent);

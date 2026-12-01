@@ -1395,9 +1395,11 @@ async fn a_harness_write_round_trips_persists_and_deletes() {
         ),
         (
             json!({ "name": "x", "agents": ["planner"], "color": "red" }),
-            // The accepted set is the contract's ten create fields IN DECLARATION ORDER, because
-            // the sentence prints them as declared (`api.ts` postHarness + `requireBodyFields`).
-            "Unknown field \"color\". Allowed fields: name, title, description, agents, entry, ranks, agent_models, agent_instructions, agent_prefixes, agent_colors.",
+            // The accepted set is the contract's ELEVEN create fields IN DECLARATION ORDER,
+            // because the sentence prints them as declared (`api.ts` postHarness +
+            // `requireBodyFields`). T6 added `default_model` between `agent_models` and
+            // `agent_instructions`.
+            "Unknown field \"color\". Allowed fields: name, title, description, agents, entry, ranks, agent_models, default_model, agent_instructions, agent_prefixes, agent_colors.",
         ),
         (
             json!({"name": "t5a-color", "agents": ["planner"], "agent_colors": {"ghost": "#fff"}}),

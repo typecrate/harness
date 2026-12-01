@@ -72,9 +72,22 @@ pub struct HarnessDescriptor {
     pub tools: Vec<String>,
     /// The environment-backed declarations this card advertises (`["search", "fetch"]`).
     pub environment_tools: Vec<String>,
-    /// Per-agent MODEL overrides: agent id -> model id. An agent it omits uses the session's model
-    /// (`protocol.ts:279-283`).
+    /// Per-agent MODEL overrides: agent id -> model id. An agent it omits uses
+    /// [`Self::default_model`] and then the session's model (`protocol.ts:415-421`).
     pub agent_models: BTreeMap<String, String>,
+    /// THE HARNESS-WIDE DEFAULT MODEL (T6): one model id every member WITHOUT an explicit
+    /// [`Self::agent_models`] entry inherits (`protocol.ts:412-419`). `None` means "no harness
+    /// default", which is the pre-T6 behaviour byte for byte - a member then falls through to the
+    /// session's `settings.model`.
+    ///
+    /// It is a SCALAR, not a map, so it is stored as an `Option` and never as an empty string: the
+    /// create path normalizes `null`/blank to `None` and the patch path clears back to `None`, which
+    /// is what keeps an unset default out of every persisted record and every card.
+    ///
+    /// EXECUTABLE in the same sense the override maps are: it decides what every un-overridden
+    /// member runs, and a session freezes the value it was created with, so a later patch moves
+    /// FUTURE sessions only.
+    pub default_model: Option<String>,
     /// Per-agent INSTRUCTION overrides: agent id -> instruction text. The override replaces only
     /// the identity sentence - a member's trusted guidelines still apply - and it never rewrites
     /// the shipped profile (`protocol.ts:284-291`).
@@ -212,6 +225,10 @@ impl HarnessDescriptor {
             } else {
                 Some(self.agent_models.clone())
             },
+            // T6: absent stays absent, so a row written before the harness default existed keeps
+            // its exact pre-T6 key set (`registry.ts:1650`, `:2165`). A value is the SET default -
+            // the create/patch paths never store the empty string this would have to encode.
+            default_model: self.default_model.clone(),
             agent_instructions: if self.agent_instructions.is_empty() {
                 None
             } else {
@@ -282,6 +299,15 @@ impl HarnessDescriptor {
             tools: record.tools.clone(),
             environment_tools: record.environment_tools.clone().unwrap_or_default(),
             agent_models: record.agent_models.clone().unwrap_or_default(),
+            // T6: absent stays absent, so a pre-T6 record rebuilds a definition with no default
+            // and therefore keeps the historical `settings.model` fallback (`registry.ts:1650`).
+            // A stored blank is read as "no default" rather than carried: the create/patch surface
+            // never writes one, and a hand-edited blank must not become the baseline every member
+            // runs (the same statement TS's reader makes by REFUSING a blank, `persistence.ts:990`).
+            default_model: record
+                .default_model
+                .clone()
+                .filter(|model| !model.trim().is_empty()),
             agent_instructions: record.agent_instructions.clone().unwrap_or_default(),
             // An absent map is "no configured color", which is what TS's `presetFromRecord`
             // normalizes it to (`registry.ts:793-795`).

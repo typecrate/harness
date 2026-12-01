@@ -242,6 +242,10 @@ fn live_preset(
             .map(|tool| (*tool).to_string())
             .collect(),
         agent_models: BTreeMap::new(),
+        // T6: no shipped template declares a harness-wide default either: an operator statement,
+        // and an absent scalar is what keeps every shipped row's exact pre-T6 shape
+        // (`registry.ts:1730-1733` records that no shipped template declares one).
+        default_model: None,
         agent_instructions: BTreeMap::new(),
         // A shipped template carries no colors: R2's map is an operator/client decision, and an
         // empty map is what makes the persisted row keep its pre-R2 shape (`presets.ts:180-573`).

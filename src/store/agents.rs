@@ -641,9 +641,16 @@ impl Store {
             .insert(agent_id.to_owned(), entry.clone());
 
         // The live model map is what `PATCH /sessions/:id` and the run read, so a model override written
-        // through the roster has to land there too.
-        if let Some(model) = entry.model.clone() {
-            state.set_agent_model(agent_id, &model);
+        // through the roster has to land there too - and a `null` has to be REMOVED from it, not only
+        // from the binding copy: the map is the first rung of `read::agent_model`, so leaving it behind
+        // would make the reset read back the old model (T6 acceptance: `model: null` restores the
+        // inherited baseline - explicit creation-time override, then the frozen harness default, then
+        // the session settings).
+        if sent_model {
+            match entry.model.clone() {
+                Some(model) => state.set_agent_model(agent_id, &model),
+                None => state.clear_agent_model(agent_id),
+            }
         }
 
         let agents = read::session_agent_rows_of(state, self.hub(), &catalogue);
@@ -918,11 +925,14 @@ pub fn binding_of(
         rank: read::session_agent_rank(&entry.agent_id, Some(entry), &state.definition()),
         origin: entry.origin,
         model: state.agent_model(&entry.agent_id),
+        // T6: explicit creation-time override -> frozen harness default -> session settings, the
+        // same baseline the list route reports (`api-reads.ts:1544-1548`).
         inherited_model: state
             .definition()
             .agent_models
             .get(&entry.agent_id)
             .cloned()
+            .or_else(|| state.definition().default_model.clone())
             .unwrap_or_else(|| state.record.settings.model.clone()),
         instruction_source: source,
         // `chars` is `instruction.length` (`api-reads.ts`'s roster row), i.e. UTF-16 code units.

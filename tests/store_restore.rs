@@ -1245,3 +1245,177 @@ async fn a_record_without_the_plugin_slot_boots_empty_and_gains_it_on_the_first_
         "the counter starts at 0 on the new boot, as every other restored figure does"
     );
 }
+
+/// T6: the harness-wide default model is FROZEN into a session at creation and restored with it.
+///
+/// The durable carrying surface is the session's own `preset`/`definition` copies
+/// (`persistence.ts:309-314`, `:412-419`), so a restart must answer the same baseline the
+/// conversation was built with even when the live registry entry has moved on - "later harness
+/// edits do not retroactively move existing sessions" (`harness-api.ts:1814-1830`).
+#[tokio::test]
+async fn a_harness_default_model_is_frozen_into_the_session_and_survives_a_restart() {
+    use typecrate_harness::config::ServerConfig;
+    use typecrate_harness::contract::{CreateHarnessRequest, UpdateHarnessRequest};
+
+    let fixture = Fixture::new("t6-default-model");
+    let deployment = HarnessRuntimeSettings {
+        base_url: "http://localhost:8800/providers/private/v1".to_owned(),
+        api_key: "deployment-key".to_owned(),
+        model: "merge/ds4-flash".to_owned(),
+    };
+    let catalogue = AgentCatalogue::builtin();
+    let mut registry = HarnessRegistry::shipped(&deployment, Vec::new());
+
+    registry
+        .create(
+            CreateHarnessRequest {
+                name: "t6-defaulted".to_owned(),
+                title: None,
+                description: None,
+                agents: Some(json!(["planner".to_owned(), "research".to_owned()])),
+                entry: None,
+                ranks: None,
+                agent_prefixes: None,
+                agent_models: None,
+                default_model: Some(json!("frozen/default")),
+                agent_instructions: None,
+                agent_colors: None,
+            },
+            &catalogue,
+        )
+        .expect("a defaulted harness is created");
+
+    let host_config = || ServerConfig {
+        base_url: deployment.base_url.clone(),
+        api_key: deployment.api_key.clone(),
+        model: deployment.model.clone(),
+        ..ServerConfig::default()
+    };
+
+    let store = fixture.open(Vec::new(), "deployment-key");
+    store.set_host_view(
+        Arc::new(registry.clone()),
+        Arc::new(catalogue.clone()),
+        host_config(),
+    );
+
+    let created = store
+        .create_session(&CreateSessionRequest {
+            harness: "t6-defaulted".to_owned(),
+            title: None,
+            settings: None,
+        })
+        .await
+        .expect("a session on the defaulted harness is created");
+    let id = created["session"]["id"]
+        .as_str()
+        .expect("the answer names the session")
+        .to_owned();
+
+    assert_eq!(
+        created["session"]["model"], "frozen/default",
+        "creation-time resolution: no override -> the preset default -> (never reached) settings.model"
+    );
+    assert_eq!(
+        created["session"]["agent_models"],
+        json!({ "planner": "frozen/default", "research": "frozen/default" })
+    );
+    assert_eq!(
+        created["session"]["endpoint"]["model"], "merge/ds4-flash",
+        "the session's own settings model is untouched"
+    );
+
+    // The durable copies carry the scalar: the session's `preset` and its frozen `definition`.
+    let document = persistence::read_harness_database(&fixture.directory)
+        .expect("the document reads")
+        .expect("a document was written");
+    let row = document
+        .registry
+        .iter()
+        .find(|row| row.name == "t6-defaulted")
+        .expect("the created harness is a row");
+    assert_eq!(row.default_model.as_deref(), Some("frozen/default"));
+
+    let session_record = document
+        .sessions
+        .iter()
+        .find(|record| record.id == id)
+        .expect("the session is a row");
+    assert_eq!(
+        session_record.preset.default_model.as_deref(),
+        Some("frozen/default"),
+        "the session's own preset copy carries the baseline"
+    );
+    assert_eq!(
+        session_record.definition.default_model.as_deref(),
+        Some("frozen/default"),
+        "and so does its FROZEN definition - the copy a `model: null` reset restores"
+    );
+
+    // RESTART. The live registry has since moved to a different default; the restored session
+    // must still report and run the one it froze.
+    drop(store);
+
+    let mut moved = registry;
+    moved
+        .update(
+            "t6-defaulted",
+            UpdateHarnessRequest {
+                default_model: Some(json!("moved/default")),
+                ..UpdateHarnessRequest::default()
+            },
+            &catalogue,
+        )
+        .expect("a later patch sets a new baseline");
+    assert_eq!(
+        moved
+            .get("t6-defaulted")
+            .expect("the live row")
+            .default_model
+            .as_deref(),
+        Some("moved/default")
+    );
+
+    let reopened = fixture.open(Vec::new(), "deployment-key");
+    reopened.set_host_view(Arc::new(moved), Arc::new(catalogue), host_config());
+
+    {
+        let inner = reopened.lock();
+        let state = inner.session(&id).expect("the session restored");
+
+        assert_eq!(
+            state.record.settings.model, "merge/ds4-flash",
+            "the restored session settings are unchanged"
+        );
+        assert_eq!(
+            state.agent_model("planner"),
+            "frozen/default",
+            "the restored member runs the frozen baseline, not the live registry's newer value"
+        );
+        assert_eq!(
+            state.record.definition.default_model.as_deref(),
+            Some("frozen/default"),
+            "the frozen copy survives the restart verbatim"
+        );
+        assert_eq!(
+            state.record.preset.default_model.as_deref(),
+            Some("frozen/default")
+        );
+    }
+
+    // A member with no harness default at all still falls through to `settings.model`, the
+    // pre-T6 behaviour byte for byte.
+    let plain = reopened
+        .create_session(&CreateSessionRequest {
+            harness: "instruct".to_owned(),
+            title: None,
+            settings: None,
+        })
+        .await
+        .expect("a shipped session is created");
+
+    assert_eq!(
+        plain["session"]["model"], "merge/ds4-flash",
+        "a definition with no default keeps the historical `settings.model` fallback"
+    );
+}

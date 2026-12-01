@@ -165,6 +165,10 @@ impl HarnessRegistry {
                         // everyone else `B`) - the exact statement that row's `primary`/`subagents` pair made.
                         ranks: record.ranks.as_ref().map(json_ranks),
                         agent_models: record.agent_models.clone(),
+                        // T6: a saved row's default is replayed as the scalar create expects. The
+                        // create surface treats `None` as "no default", which is the same answer
+                        // the reference states with an absent field (`registry.ts:1805-1808`).
+                        default_model: record.default_model.clone().map(Value::String),
                         agent_instructions: record.agent_instructions.clone(),
                         // U6 MIRRORS TypeScript exactly, including where it stops: `restoreHarnessRegistry`
                         // replays models, instructions and colors but NOT `agentPrefixes` (`registry.ts:1660-1676`),
@@ -240,6 +244,18 @@ impl HarnessRegistry {
                         .flatten(),
                     agent_models: executable
                         .then_some(record.agent_models.clone().unwrap_or_default()),
+                    // T6: the saved row is the definition, so its default is replayed WITH it. A
+                    // row that carries none states the explicit CLEAR (`Value::Null`), exactly as
+                    // the reference sends `record.defaultModel ?? null` - an omitted field would
+                    // keep a newer shipped template's default instead of the row's decision
+                    // (`registry.ts:1869-1873`). A scripted row keeps its captured factory, so its
+                    // default stays metadata-only like the maps around it.
+                    default_model: executable.then(|| {
+                        record
+                            .default_model
+                            .clone()
+                            .map_or(Value::Null, Value::String)
+                    }),
                     agent_instructions: executable
                         .then_some(record.agent_instructions.clone().unwrap_or_default()),
                     // U6: as in `create` above, TS does not restate a registry row's bands here, so the
@@ -506,6 +522,12 @@ impl HarnessRegistry {
             None => std::collections::BTreeMap::new(),
         };
 
+        // T6: THE HARNESS-WIDE DEFAULT MODEL, normalized by `normalize_default_model`. `None` and a
+        // stated `null` both mean "no default" on create (TS's `normalizeDefaultModel` returns
+        // `undefined` for both, `registry.ts:2088`), and a blank string joins them, so an unset
+        // default never reaches the stored descriptor as an empty string.
+        let default_model = normalize_default_model(request.default_model.as_ref())?;
+
         let agent_instructions = match &request.agent_instructions {
             Some(map) => normalize_agent_instructions(map, &members)?,
             None => std::collections::BTreeMap::new(),
@@ -560,6 +582,9 @@ impl HarnessRegistry {
                 .map(|tool| (*tool).to_string())
                 .collect(),
             agent_models,
+            // T6: the normalized scalar, or no key at all when the definition states no default
+            // (`registry.ts:2163-2165`: absent vs null vs blank all collapse to "no default" here).
+            default_model,
             agent_instructions,
             agent_colors,
             agent_prefixes,
@@ -605,6 +630,9 @@ impl HarnessRegistry {
             && request.entry.is_none()
             && request.ranks.is_none()
             && request.agent_models.is_none()
+            // T6: a stated `null` (the CLEAR) or a stated string is a real change, so the field
+            // counts on presence alone - the same rule `agent_prefixes` uses below.
+            && request.default_model.is_none()
             && request.agent_instructions.is_none()
             // U6: an explicit `{}` or `{"member": []}` is a REAL change, so the field counts on
             // presence alone - the same rule the other three maps use (`api.ts:2464-2466`).
@@ -685,6 +713,15 @@ impl HarnessRegistry {
             None => retain_members(&current.agent_models, &members),
         };
 
+        // T6: THE HARNESS-WIDE DEFAULT MODEL is a SCALAR, so its three states are carried by the
+        // value itself (`registry.ts:2326-2333`): an ABSENT field keeps the current default, a
+        // stated `null` or blank string CLEARS it, and a non-blank id SETS it (trimmed and
+        // validated by the shared model-id rules). Clearing stores `None`, never an empty string.
+        let default_model = match &request.default_model {
+            None => current.default_model.clone(),
+            Some(value) => normalize_default_model(Some(value))?,
+        };
+
         let agent_instructions = match &request.agent_instructions {
             Some(map) => normalize_agent_instructions(map, &members)?,
             None => retain_members(&current.agent_instructions, &members),
@@ -714,6 +751,11 @@ impl HarnessRegistry {
             || request.ranks.is_some()
             || request.agents.is_some()
             || request.agent_models.is_some()
+            // T6: a default change is EXECUTABLE in the same sense - the value is the baseline
+            // every un-overridden member is built from, so a stated value must rebuild the
+            // definition (and upgrade the scripted demo) rather than sit there as metadata
+            // (`registry.ts:2394-2396`).
+            || request.default_model.is_some()
             || request.agent_instructions.is_some()
             // R2: a color is display-only, but it is still EXECUTABLE in this sense (`registry.ts
             // :1411-1416`): the map reaches every agent built from this definition, so a stated
@@ -758,6 +800,10 @@ impl HarnessRegistry {
                 current.environment_tools.clone()
             },
             agent_models,
+            // T6: stated-not-inherited for the same reason the maps are, but as a normalized
+            // scalar: `None` from a stated `null`/blank IS the clear, so `current` alone could not
+            // produce it (`registry.ts:2326-2333`).
+            default_model,
             agent_instructions,
             // Stated explicitly, not inherited from `current`: `{}` from a patch means "no
             // colors", which `current` alone would not produce (`registry.ts:1460-1465`).
@@ -902,6 +948,10 @@ pub fn descriptor_record_of(definition: &HarnessDescriptor) -> HarnessDescriptor
         } else {
             Some(definition.agent_models.clone())
         },
+        // T6: the frozen baseline, under the same non-empty omission rule the maps above use, so a
+        // session frozen on a default-less definition keeps its exact pre-T6 descriptor
+        // (`descriptor.ts:114-117`, `protocol.ts:412-419`).
+        default_model: definition.default_model.clone(),
         agent_instructions: if definition.agent_instructions.is_empty() {
             None
         } else {
@@ -960,6 +1010,13 @@ pub fn definition_from_descriptor_record(record: &HarnessDescriptorRecord) -> Ha
         // the environment half is empty on the rebuilt copy: re-deriving it would double-list.
         environment_tools: Vec::new(),
         agent_models: record.agent_models.clone().unwrap_or_default(),
+        // T6: the CREATION-TIME baseline comes back verbatim - it is what a `model: null` reset
+        // restores and what `inherited_model` reports (`api-reads.ts:1546`). A blank is read as
+        // "no default" for the same reason `descriptor::HarnessDescriptor::from_record` filters one.
+        default_model: record
+            .default_model
+            .clone()
+            .filter(|model| !model.trim().is_empty()),
         agent_instructions: record.agent_instructions.clone().unwrap_or_default(),
         agent_colors: record.agent_colors.clone().unwrap_or_default(),
         // The frozen bands are the UNTOUCHED definition copy a `null` prefix patch restores from
@@ -1431,6 +1488,63 @@ fn normalize_agent_prefixes(
     Ok(resolved)
 }
 
+/// `normalizeDefaultModel` (`registry.ts:692-715`): the HARNESS-WIDE default model (T6).
+///
+/// THREE STATES, and the caller's context decides what they mean:
+///   * absent (`None`) - create treats it as "no default"; update keeps the current scalar (the
+///     caller never reaches this function for an absent field, `registry.rs` matches on it first);
+///   * `null` or a blank string - "no default": create stores nothing, update CLEARS;
+///   * a non-blank string - SET, after trimming.
+///
+/// The SET value follows the same safety rules as a per-agent model id (trimmed, bounded at
+/// `MAX_MODEL_ID_LENGTH` UTF-16 code units, no control characters), but every message names
+/// `defaultModel` rather than `agentModels.<agent>` so a client can point at the right editor.
+/// A value that is neither a string nor `null` is REFUSED with the contract's own sentence rather
+/// than serde's type error - which is why [`CreateHarnessRequest`]/[`UpdateHarnessRequest`] carry
+/// the field as a raw `Value`.
+///
+/// # Errors
+///
+/// [`ApiError::bad_request`] (`registry.ts:696-713`): the wrong JSON type, an over-long id, or a
+/// control character.
+fn normalize_default_model(value: Option<&Value>) -> Result<Option<String>, ApiError> {
+    match value {
+        // No key, or an explicit `null`: the same "no default" answer the reference gives both
+        // arms on create and the clear on update (`registry.ts:693-694`).
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => {
+            let model = text.trim();
+
+            // A blank string is "no default", never a stored empty id: TS returns `undefined` for
+            // it, which is what keeps an empty string out of every persisted record.
+            if model.is_empty() {
+                return Ok(None);
+            }
+
+            // The bound is TypeScript's `.length`, i.e. UTF-16 code units, not scalar characters -
+            // the same unit `requireModelId` counts.
+            if model.encode_utf16().count() > presets::MAX_MODEL_ID_LENGTH {
+                return Err(registry_bad_request(format!(
+                    "`defaultModel` cannot exceed {} characters.",
+                    presets::MAX_MODEL_ID_LENGTH
+                )));
+            }
+
+            if !presets::is_model_id(model) {
+                return Err(registry_bad_request(
+                    "`defaultModel` contains control characters.".to_string(),
+                ));
+            }
+
+            Ok(Some(model.to_string()))
+        }
+        // Anything else is the contract's type refusal, byte for byte (`registry.ts:695-697`).
+        Some(_) => Err(registry_bad_request(
+            "`defaultModel` must be a model id string or null.".to_string(),
+        )),
+    }
+}
+
 /// `requireModelId` (`registry.ts:395-424`).
 fn require_model_id(value: &str, agent: &str) -> Result<String, ApiError> {
     let model = value.trim();
@@ -1735,6 +1849,10 @@ pub fn preset_records_equal(left: &HarnessPresetRecord, right: &HarnessPresetRec
         && left.tools == right.tools
         && same_list(&left.environment_tools, &right.environment_tools)
         && same_map(&left.agent_models, &right.agent_models)
+        // T6: the default is executable state too, and it sits in the fixed key order, so a row
+        // that states one compares UNEQUAL to a rebuilt entry without it - which routes the restore
+        // through the replay instead of skipping it (`registry.ts:1499-1502`).
+        && left.default_model == right.default_model
         && same_map(&left.agent_instructions, &right.agent_instructions)
         // R2: colors are part of the fixed shape too, so a saved row that carries them compares
         // equal to the entry rebuilt from it (`registry.ts:790-795`).
@@ -1805,6 +1923,10 @@ pub fn is_legacy_shipped_definition(
             .unwrap_or_else(|| "live".to_string())
             == definition.template
         && record.agent_models.clone().unwrap_or_default().is_empty()
+        // T6: a harness-wide default is a real executable choice too. No shipped template declares
+        // one, and the prose-only refresh would drop the row's scalar, so a row that states a
+        // default must be replayed rather than refreshed away (`registry.ts:1730-1733`).
+        && record.default_model.is_none()
         && record
             .agent_instructions
             .clone()
