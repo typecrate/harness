@@ -65,9 +65,9 @@ use serde_json::{Value, json};
 
 use crate::action_wire::{ActionQuestion, assert_exact_keys, validate_action_question};
 use crate::contract::{
-    ActionAnswerSource, HarnessActionAnswer, HarnessActionChoice, ToolAvailability,
-    ToolAvailabilityState, ToolDecl, ToolDetail, ToolExecutionScope, ToolExecutionScopeKind,
-    ToolSummary,
+    ActionAnswerSource, HarnessActionAnswer, HarnessActionChoice, MODEL_TOOL_RESULT_BUDGET_BYTES,
+    ToolAvailability, ToolAvailabilityState, ToolDecl, ToolDetail, ToolExecutionScope,
+    ToolExecutionScopeKind, ToolSummary,
 };
 use crate::ports::{ToolCallOrigin, ToolExecCtx, ToolExecOutcome, ToolPolicy, ToolRuntime};
 
@@ -942,7 +942,14 @@ async fn dispatch(
                     let answer = host
                         .request(question.to_request())
                         .await
-                        .map_err(ToolFailure::Failed)?;
+                        // D9 (2026-12-02): the single form shares TS's prefix
+                        // (`harness.ts:14954-14960`) instead of leaking the raw host string, so a
+                        // caller can tell an owner-handler failure from every other failed call.
+                        .map_err(|message| {
+                            ToolFailure::Failed(format!(
+                                "actionRequest owner handler failed: {message}"
+                            ))
+                        })?;
 
                     // D13: the recorded answer is an INTERNAL envelope; project it to the TS tool
                     // result before it reaches the model.
@@ -1188,10 +1195,32 @@ fn validated_question(value: &Value, index: Option<usize>) -> Result<ActionQuest
 /// after ALL N futures settle: that is the contract's "the run resumes only after EVERY question
 /// is answered".
 ///
-/// A failure does NOT cut the wait short. The store owns the oneshot senders, so this layer
-/// cannot cancel them; every future is awaited and the whole batch is then reported as a FAILED
-/// call naming the offending question index. Returning a partial `answers` array as a success
-/// would read as a complete batch, which is the silent drop this avoids.
+/// WHY THE FAILURE PATH STILL SETTLES EVERY QUESTION - A HOST-DRIVEN DIFFERENCE FROM TS (D9,
+/// 2026-12-02): TS's batch runs every host promise under ONE `AbortController` and aborts the
+/// siblings on the first rejection (`harness.ts:14808-14912`). That works there because its
+/// handler receives the signal and its promises are in-process and cooperative. [`ActionHost`]
+/// has NO cancellation method ON PURPOSE: the store owns the oneshot senders and has already
+/// registered a pending entry per question, so dropping a request future would leave that entry
+/// (and its card) pending forever. This layer therefore awaits all N futures and reports the
+/// failures afterwards. It is parity in the REPORTED contract, not in cancellation: do not claim
+/// the two sides abort identically.
+///
+/// THE FAILURE SENTENCE IS TS'S (D9): the primary failure - the LOWEST failed INPUT index, so the
+/// sentence is deterministic even when several questions fail - is named 1-based, exactly
+/// `actionRequest owner handler failed for question N of M: <message>`. Any other failed
+/// questions follow in TS's plural vocabulary but keep this crate's 0-based `questions[i]`
+/// spelling: ` Other questions also failed: questions[a], questions[b].` (the 0-based spelling is
+/// never used for the primary sentence). The answers that DID settle ride along in the same
+/// compact `{"answers":[...]}` document the SUCCESS result uses (1-based `index`, option
+/// descriptions omitted), inside TS's `actionObtainedAnswersNote` prose (TS D2/T-A): a failed call
+/// still hands the model what it got.
+///
+/// THE NOTE IS CAPPED HERE because a failure is delivered through
+/// [`crate::tools::result::failed_outcome`]'s ordinary [`MODEL_TOOL_RESULT_BUDGET_BYTES`] envelope
+/// - only the SUCCESS batch result gets `ACTION_BATCH_RESULT_BUDGET_BYTES` - and an over-budget
+/// prose message is head/tail CUT by that envelope. Answers are dropped from the END of the
+/// input-ordered list until the wrapped sentence fits, and an explicit marker states how many were
+/// omitted; the document that remains is never sliced, so it still parses.
 async fn dispatch_action_batch(
     host: &dyn crate::ports::ActionHost,
     questions: Vec<ActionQuestion>,
@@ -1220,25 +1249,120 @@ async fn dispatch_action_batch(
         }
     }
 
-    if !failures.is_empty() {
-        let indices = failures
-            .iter()
-            .map(|(index, _)| format!("questions[{index}]"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let detail = failures
-            .iter()
-            .map(|(index, message)| format!("questions[{index}]: {message}"))
-            .collect::<Vec<_>>()
-            .join("; ");
+    // The loop above walks the input order, so `failures` is ascending and `.first()` IS the
+    // lowest failed index - the primary question the model must re-ask.
+    if let Some((primary_index, primary_message)) = failures.first() {
+        let mut sentence = format!(
+            "actionRequest owner handler failed for question {} of {total}: {primary_message}",
+            primary_index + 1
+        );
 
-        return Err(ToolFailure::Failed(format!(
-            "actionRequest could not resolve every question ({}/{total} failed: {indices}). {detail}",
-            failures.len()
+        // TS reports only the FIRST rejection by time because it aborts the rest; this host seam
+        // cannot cancel (see the doc comment), so every other failure is named too rather than
+        // silently dropped. `failures[1..]` is already ascending, so the suffix is deterministic.
+        if failures.len() > 1 {
+            let others = failures[1..]
+                .iter()
+                .map(|(index, _)| format!("questions[{index}]"))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            sentence.push_str(&format!(" Other questions also failed: {others}."));
+        }
+
+        return Err(ToolFailure::Failed(failure_with_obtained_answers(
+            sentence, &answers,
         )));
     }
 
     Ok(json!({ "answers": answers }))
+}
+
+/// TS's `actionObtainedAnswersNote` (`harness.ts:14421-14438`, D2/T-A): the answers obtained before
+/// a failed batch, as ONE sentence plus the compact `{"answers":[...]}` document the success
+/// result uses.
+///
+/// The indices are read from each compact entry's own 1-based `index`, so the prose cannot drift
+/// from the document. `compact_batch_answer` always writes that field; the `filter_map` is a shape
+/// guard, not a branch a built batch can reach. An empty list answers an EMPTY note, exactly like
+/// TS's early return.
+fn obtained_answers_note(answers: &[Value]) -> String {
+    if answers.is_empty() {
+        return String::new();
+    }
+
+    let questions = answers
+        .iter()
+        .filter_map(|answer| answer.get("index").and_then(Value::as_u64))
+        .map(|index| index.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let noun = if answers.len() == 1 {
+        "answer".to_owned()
+    } else {
+        format!("{} answers", answers.len())
+    };
+    let verb = if answers.len() == 1 { "was" } else { "were" };
+    let question = if answers.len() == 1 {
+        "question"
+    } else {
+        "questions"
+    };
+
+    format!(
+        "\n\nThe {noun} already obtained before the failure {verb} for {question} {questions}: {}.",
+        json!({ "answers": answers })
+    )
+}
+
+/// The truncation marker for [`failure_with_obtained_answers`]: the answers that did not fit the
+/// failure's delivery envelope, counted but not named (the array is input-ordered, so they are the
+/// highest-index entries).
+fn omitted_answers_marker(omitted: usize) -> String {
+    format!(
+        "\n\n({omitted} further obtained {} {} omitted: the failure must stay inside the \
+         {MODEL_TOOL_RESULT_BUDGET_BYTES}-byte tool-result budget.)",
+        if omitted == 1 { "answer" } else { "answers" },
+        if omitted == 1 { "is" } else { "are" },
+    )
+}
+
+/// Assembles a failed-batch sentence plus its obtained-answer note so the text the MODEL receives
+/// stays inside [`MODEL_TOOL_RESULT_BUDGET_BYTES`].
+///
+/// WHY THE WRAPPER IS INCLUDED: [`crate::tools::result::failed_outcome`] delivers exactly
+/// `Tool "actionRequest" failed: <message>` and gates on [`result::model_payload_bytes`] (the
+/// escaped width in the model request), not on text bytes. Measuring the wrapped sentence is the
+/// only honest fit test, and it is why a quote-heavy `{"answers":[...]}` costs more than its
+/// `len()`.
+///
+/// WHY DROP FROM THE END: the surviving note is in input order and the document stays a legal,
+/// parseable `{"answers":[...]}` for exactly the questions it names. Dropping from the middle, or
+/// slicing the document, would lose the pairing the model needs. If even the bare sentence does
+/// not fit (a host can return an arbitrarily long message), the loop returns it at `kept == 0` and
+/// the ordinary result envelope handles that pre-existing case.
+fn failure_with_obtained_answers(sentence: String, answers: &[Value]) -> String {
+    let mut kept = answers.len();
+
+    loop {
+        let mut candidate = sentence.clone();
+
+        if kept > 0 {
+            candidate.push_str(&obtained_answers_note(&answers[..kept]));
+        }
+
+        if kept < answers.len() {
+            candidate.push_str(&omitted_answers_marker(answers.len() - kept));
+        }
+
+        let delivered = format!("Tool \"actionRequest\" failed: {candidate}");
+
+        if result::model_payload_bytes(&delivered) <= MODEL_TOOL_RESULT_BUDGET_BYTES || kept == 0 {
+            return candidate;
+        }
+
+        kept -= 1;
+    }
 }
 
 /// Decodes the host's recorded [`HarnessActionAnswer`] envelope. Every answer-shaped helper starts

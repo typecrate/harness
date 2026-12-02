@@ -3307,18 +3307,23 @@ async fn an_action_request_waits_answers_and_expires_with_its_run() {
         })
         .await;
     assert_eq!(fixture.waiting_actions(&id).len(), 10);
-    assert_eq!(
-        host.request(json!({
+    let refusal = host
+        .request(json!({
             "question": "The eleventh?",
             "recommended": "yes",
             "options": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}],
         }))
         .await
-        .expect_err("an eleventh question is refused"),
-        // The reference's guard is SESSION-wide (`sessions.ts:3604`), not per run: every live
-        // question counts whichever turn/run parked it.
-        "This session already has 10 unanswered action requests; answer one before asking another."
+        .expect_err("an eleventh question is refused");
+    // The reference's guard is SESSION-wide (`sessions.ts:3604`), not per run: every live
+    // question counts whichever turn/run parked it. D3 wording (`sessions.ts:3621`): the host
+    // owner answers, the requester cannot answer its own questions, and it retries after an
+    // answer lands.
+    assert_eq!(
+        refusal,
+        "This session already has 10 unanswered action requests. The host owner must answer at least one of them before another request can start; this requester cannot answer its own questions. Wait for an answer to land, then retry (optionally with fewer questions)."
     );
+    assert!(!refusal.contains("answer one before asking another"));
 
     // And a question cannot outlive its run: the expiry rejects the promise with the sentence the
     // model reads back (`sessions.ts:7377-7382`). The settled ids are what the store announces, one
@@ -4211,13 +4216,17 @@ async fn the_live_action_cap_is_session_wide_across_runs() {
     );
 
     // The eleventh live question is refused whichever run asks it: the cap is the session's.
+    // D3 wording (`sessions.ts:3621`): the host owner answers, the requester cannot answer its own
+    // questions, and it retries after an answer lands.
+    let refusal = second
+        .request(question(10))
+        .await
+        .expect_err("the session has no free slot");
     assert_eq!(
-        second
-            .request(question(10))
-            .await
-            .expect_err("the session has no free slot"),
-        "This session already has 10 unanswered action requests; answer one before asking another."
+        refusal,
+        "This session already has 10 unanswered action requests. The host owner must answer at least one of them before another request can start; this requester cannot answer its own questions. Wait for an answer to land, then retry (optionally with fewer questions)."
     );
+    assert!(!refusal.contains("answer one before asking another"));
 
     let expired = {
         let mut inner = store.lock();

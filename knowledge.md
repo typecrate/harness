@@ -656,7 +656,17 @@ expires that conversation's unanswered action requests, and checkpoints before i
   label/description resolved from the question, never `source`/`branchId`), and the compact
   `{answers:[{index, requestId, answeredBy, choice}]}` array for the batch form (`index` 1-based
   and FIRST, matching TS's literal key order; descriptions omitted). That batch result is delivered against the action-batch budget (320 KiB of model payload, C3)
-  because ten 4,000-character custom answers exceed the ordinary 32 KiB per-result cap. A custom
+  because ten 4,000-character custom answers exceed the ordinary 32 KiB per-result cap. A FAILED
+  batch keeps TS's sentence (D9): the LOWEST failed input index is named 1-based
+  (`actionRequest owner handler failed for question N of M: <message>`), other failures follow as
+  ` Other questions also failed: questions[a], questions[b].` (0-based here), and the answers that
+  settled ride in the same compact document inside TS's obtained-answer note, capped at the
+  ordinary 32 KiB failure envelope (`failed_outcome`) with an explicit omission marker. A
+  single-form rejection is `actionRequest owner handler failed: <message>`. Sibling CANCELLATION
+  is the one deliberate difference: TS aborts the batch through its `AbortSignal`, while
+  `ActionHost` deliberately has no cancellation and the store owns one pending entry per question,
+  so every Rust future is awaited and every failure reported afterwards - reported parity, not
+  cancellation parity. A custom
   answer is capped at 4,000 UTF-16 code units on BOTH answer doors (`src/action_wire.rs`
   `ACTION_CUSTOM_TEXT_MAX`), so an oversized answer is a 400 instead of a batch document the
   budget must refuse whole. The batch is the only way to have more than one live owner question per
@@ -665,7 +675,10 @@ expires that conversation's unanswered action requests, and checkpoints before i
   crate has no background tool-call mode, so the switch is ignored and the call always runs inline;
   a non-boolean is a readable type refusal, and every other undeclared key stays rejected. The
   strict question validator (`src/action_wire.rs`) is shared by the model tool path, the host seam
-  and the answer route, so those three cannot drift.
+  and the answer route, so those three cannot drift. Every bounded text description in the
+  catalogue mirror states UTF-16 code units ("one astral character such as an emoji counts as 2"),
+  matching that runtime count rather than a JSON Schema `maxLength` code-point count (D4; the
+  4000/120/500/32 limits themselves are unchanged).
 * `reset_session` refuses with its own sentence while a run or a backlog exists; the shared busy
   sentence is used by exactly two verbs (`agents.rs:174`, `threads.rs:376`), and a declarative PATCH
   lands during a run. `delete_thread` states the specific "still has live work" refusal first.

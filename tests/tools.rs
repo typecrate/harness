@@ -316,6 +316,23 @@ impl ActionHost for AnsweringActionHost {
     }
 }
 
+/// An action host that REFUSES. The single form must wrap the host's sentence in TS's
+/// `actionRequest owner handler failed: …` prefix (D9), never expose the raw string.
+struct RejectingActionHost {
+    calls: AtomicUsize,
+}
+
+impl ActionHost for RejectingActionHost {
+    fn request(
+        &self,
+        _request: Value,
+    ) -> futures_util::future::BoxFuture<'static, Result<Value, String>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+
+        Box::pin(async move { Err("the owner went offline".to_owned()) })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The catalogue
 // ---------------------------------------------------------------------------
@@ -2668,12 +2685,13 @@ async fn the_reserved_async_switch_is_accepted_and_stripped_before_action_valida
 /// The `actionRequest` row's two-form schema: the legacy `question/recommended/options` keys and
 /// the batch `questions` array, joined by `anyOf` and closed at both levels. Pins the contract
 /// C5: the catalogue description is TS `ACTION_REQUEST_METADATA.description` (`actionRequest.tool.ts`
-/// `:13-28`) BYTE FOR BYTE, including the D2/D4 facts the model must know: an automatic owner fork
-/// can answer a child/delegated run's question (`answeredBy: "auto"` in the result), and a pending
-/// question has no deadline and no clock. The wording deliberately avoids the substring "time":
-/// discovery scores name/description substring hits and the reference pins that a `{"tags":["time"]}`
-/// query must NOT surface actionRequest. The full-text equality is the pin, so a future edit to
-/// either side fails here instead of silently drifting.
+/// `:13-28` as of the D4 fix) BYTE FOR BYTE, including the D2/D4 facts the model must know: all
+/// length limits are UTF-16 code units (one astral character such as an emoji counts as 2), an
+/// automatic owner fork can answer a child/delegated run's question (`answeredBy: "auto"` in the
+/// result), and a pending question has no deadline and no clock. The wording deliberately avoids
+/// the substring "time": discovery scores name/description substring hits and the reference pins
+/// that a `{"tags":["time"]}` query must NOT surface actionRequest. The full-text equality is the
+/// pin, so a future edit to either side fails here instead of silently drifting.
 #[test]
 fn the_action_request_description_carries_the_auto_owner_and_no_deadline_facts() {
     let entry = catalogue::find("actionRequest").expect("the actionRequest row is catalogued");
@@ -2681,7 +2699,7 @@ fn the_action_request_description_carries_the_auto_owner_and_no_deadline_facts()
 
     assert_eq!(
         description,
-        "Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself. A child or delegated run's question may be answered automatically by an owner fork (an LLM reading that owner's history); such an answer is real, and `answeredBy: \"auto\"` in the result means exactly that. A pending question has no deadline and no clock: it is settled only by an owner answer, `toolCancel`, an abort, the end of the run, or session teardown, and the run stays paused until then."
+        "Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. All length limits in this schema are UTF-16 code units rather than Unicode code points, so one astral character such as an emoji counts as 2. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself. A child or delegated run's question may be answered automatically by an owner fork (an LLM reading that owner's history); such an answer is real, and `answeredBy: \"auto\"` in the result means exactly that. A pending question has no deadline and no clock: it is settled only by an owner answer, `toolCancel`, an abort, the end of the run, or session teardown, and the run stays paused until then."
     );
 
     // The discovery guard, asserted on its own so the reason survives a future re-wording: neither
@@ -2696,6 +2714,17 @@ fn the_action_request_description_carries_the_auto_owner_and_no_deadline_facts()
             .tags
             .iter()
             .any(|tag| tag.to_ascii_lowercase().contains("time"))
+    );
+
+    // D4: one sentence at the top of the description states the unit for the WHOLE schema, because
+    // the runtime gate counts UTF-16 code units (`src/action_wire.rs:21-23`) while a JSON Schema
+    // `maxLength` counts Unicode code points.
+    assert!(
+        description.contains(
+            "All length limits in this schema are UTF-16 code units rather than Unicode code \
+             points, so one astral character such as an emoji counts as 2."
+        ),
+        "the description must state the UTF-16 unit once for the whole schema"
     );
 }
 
@@ -2733,13 +2762,13 @@ fn the_action_request_schema_declares_the_single_and_batch_forms() {
     assert_eq!(
         schema["properties"]["question"]["description"],
         json!(
-            "The one question to ask. Be specific about the decision and why it matters. Maximum 4000 characters."
+            "The one question to ask. Be specific about the decision and why it matters. Maximum 4000 UTF-16 code units (one astral character such as an emoji counts as 2)."
         )
     );
     assert_eq!(
         schema["properties"]["recommended"]["description"],
         json!(
-            "Id of the option you recommend. MUST exactly match one of the supplied option ids; an unknown id is rejected (there is no automatic fallback)."
+            "Id of the option you recommend, at most 32 UTF-16 code units (one astral character such as an emoji counts as 2). MUST exactly match one of the supplied option ids; an unknown id is rejected (there is no automatic fallback)."
         )
     );
     assert_eq!(schema["properties"]["options"]["minItems"], json!(2));
@@ -2757,7 +2786,19 @@ fn the_action_request_schema_declares_the_single_and_batch_forms() {
     assert_eq!(
         schema["properties"]["options"]["items"]["properties"]["id"]["description"],
         json!(
-            "Stable id, 1-32 characters of letters, digits, \"_\" or \"-\". Unique within this request."
+            "Stable id, 1-32 UTF-16 code units of letters, digits, \"_\" or \"-\" (one astral character such as an emoji counts as 2). Unique within this request."
+        )
+    );
+    assert_eq!(
+        schema["properties"]["options"]["items"]["properties"]["label"]["description"],
+        json!(
+            "Short human-visible label, 1-120 UTF-16 code units (one astral character such as an emoji counts as 2)."
+        )
+    );
+    assert_eq!(
+        schema["properties"]["options"]["items"]["properties"]["description"]["description"],
+        json!(
+            "Optional supporting detail, at most 500 UTF-16 code units (one astral character such as an emoji counts as 2)."
         )
     );
 
@@ -2775,7 +2816,7 @@ fn the_action_request_schema_declares_the_single_and_batch_forms() {
     assert_eq!(
         questions["description"],
         json!(
-            "Batch form: 1-10 independent questions asked in ONE call. Each entry has the same {question, recommended, options} shape as the single form. Every entry becomes its own card and the run resumes only after EVERY entry is answered. Do not send question/recommended/options alongside this key."
+            "Batch form: 1-10 independent questions asked in ONE call. Each entry has the same {question, recommended, options} shape as the single form and the same limits in UTF-16 code units: 4000 per question, 2-8 options, 32 per id, 120 per label and 500 per option description (one astral character such as an emoji counts as 2). Every entry becomes its own card and the run resumes only after EVERY entry is answered. Do not send question/recommended/options alongside this key."
         )
     );
     assert_eq!(questions["items"]["additionalProperties"], json!(false));
@@ -2786,13 +2827,13 @@ fn the_action_request_schema_declares_the_single_and_batch_forms() {
     assert_eq!(
         questions["items"]["properties"]["question"]["description"],
         json!(
-            "One question of the batch. Be specific about the decision and why it matters. Maximum 4000 characters."
+            "One question of the batch. Be specific about the decision and why it matters. Maximum 4000 UTF-16 code units (one astral character such as an emoji counts as 2)."
         )
     );
     assert_eq!(
         questions["items"]["properties"]["recommended"]["description"],
         json!(
-            "Id of the option you recommend for THIS question. MUST exactly match one of this entry's option ids; an unknown id is rejected."
+            "Id of the option you recommend for THIS question, at most 32 UTF-16 code units (one astral character such as an emoji counts as 2). MUST exactly match one of this entry's option ids; an unknown id is rejected."
         )
     );
     assert_eq!(
@@ -2813,6 +2854,38 @@ fn the_action_request_schema_declares_the_single_and_batch_forms() {
         questions["items"]["properties"]["options"]["maxItems"],
         json!(8)
     );
+
+    // D4 (2026-12-02): the runtime counts JS `String.length` (UTF-16 code units) while a JSON
+    // Schema `maxLength` counts Unicode code points, so EVERY bounded text field states the unit
+    // and the astral-character cost. The exact pins above catch wording drift; this loop states
+    // the invariant directly, so a NEW bounded field cannot silently omit it.
+    for pointer in [
+        "/properties/question/description",
+        "/properties/recommended/description",
+        "/properties/options/items/properties/id/description",
+        "/properties/options/items/properties/label/description",
+        "/properties/options/items/properties/description/description",
+        "/properties/questions/description",
+        "/properties/questions/items/properties/question/description",
+        "/properties/questions/items/properties/recommended/description",
+        "/properties/questions/items/properties/options/items/properties/id/description",
+        "/properties/questions/items/properties/options/items/properties/label/description",
+        "/properties/questions/items/properties/options/items/properties/description/description",
+    ] {
+        let text = schema
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        assert!(
+            text.contains("UTF-16 code units"),
+            "{pointer} must state that its bound is counted in UTF-16 code units: {text}"
+        );
+        assert!(
+            text.contains("one astral character such as an emoji counts as 2"),
+            "{pointer} must state the astral-character cost: {text}"
+        );
+    }
 
     // The description is what the model reads: it must state the 1-10 range, the grouping, the
     // all-answers resume rule, and the no-mixing rule.
@@ -2964,13 +3037,16 @@ impl ActionHost for FixedCustomBatchHost {
     }
 }
 
-/// A batch host that FAILS one question and answers the rest, to prove the batch waits for every
-/// future and reports the failure by index instead of returning a partial success.
-struct OneFailingBatchHost {
+/// A batch host that REJECTS every question whose text contains one of `failures` (each with its
+/// own message) and answers the rest with option `a`. Distinct messages make the PRIMARY-failure
+/// selection observable when more than one entry fails: the sentence must name the lowest index,
+/// never the first one by time.
+struct BatchHostWithFailures {
+    failures: Vec<(&'static str, &'static str)>,
     calls: AtomicUsize,
 }
 
-impl ActionHost for OneFailingBatchHost {
+impl ActionHost for BatchHostWithFailures {
     fn request(
         &self,
         request: Value,
@@ -2981,15 +3057,95 @@ impl ActionHost for OneFailingBatchHost {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        let failure = self
+            .failures
+            .iter()
+            .find(|(needle, _)| question.contains(*needle))
+            .map(|(_, message)| (*message).to_owned());
 
         Box::pin(async move {
-            if question.contains("two") {
-                return Err("the owner went offline".to_owned());
+            if let Some(message) = failure {
+                return Err(message);
             }
 
             Ok(json!({
                 "requestId": format!("req-{question}"),
                 "choice": { "kind": "option", "optionId": "a" },
+                "source": "owner",
+            }))
+        })
+    }
+}
+
+/// A batch host that returns `payload` for the question whose text contains `bad_answer_at` and a
+/// normal option-a answer for the rest. Used to prove a `compact_batch_answer` PROJECTION failure
+/// (bad envelope, unoffered option id) is reported as that question's failure - with the other
+/// answers preserved - rather than as a host rejection or a partial success.
+struct ProjectionFailingBatchHost {
+    bad_answer_at: &'static str,
+    payload: Value,
+    calls: AtomicUsize,
+}
+
+impl ActionHost for ProjectionFailingBatchHost {
+    fn request(
+        &self,
+        request: Value,
+    ) -> futures_util::future::BoxFuture<'static, Result<Value, String>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let question = request
+            .get("question")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let payload = self.payload.clone();
+        let bad = question.contains(self.bad_answer_at);
+
+        Box::pin(async move {
+            if bad {
+                return Ok(payload);
+            }
+
+            Ok(json!({
+                "requestId": format!("req-{question}"),
+                "choice": { "kind": "option", "optionId": "a" },
+                "source": "owner",
+            }))
+        })
+    }
+}
+
+/// A batch host for the failure-budget test: nine 4,000-character custom answers and a rejection
+/// for the last question. The recovered document is far larger than the 32 KiB failure envelope,
+/// so the note must drop answers and SAY SO instead of letting `failed_outcome` cut the message.
+struct LongAnswerFailingBatchHost {
+    calls: AtomicUsize,
+}
+
+impl ActionHost for LongAnswerFailingBatchHost {
+    fn request(
+        &self,
+        request: Value,
+    ) -> futures_util::future::BoxFuture<'static, Result<Value, String>> {
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        let question = request
+            .get("question")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+
+        Box::pin(async move {
+            if question.ends_with("ten?") {
+                return Err("the owner went offline".to_owned());
+            }
+
+            Ok(json!({
+                "requestId": format!("req-long-{index:02}"),
+                "choice": {
+                    "kind": "custom",
+                    // "a0:" is 3 characters, so 3 + 3,997 = 4,000.
+                    "text": format!("a{index}:{}", "x".repeat(3_997)),
+                },
                 "source": "owner",
             }))
         })
@@ -3366,14 +3522,18 @@ async fn a_ten_question_batch_delivers_control_character_answers_at_the_characte
     }
 }
 
-/// One failed question makes the whole batch a FAILED call naming its index; the other futures
-/// are still awaited (all three host calls happen) and no partial `answers` array is returned as
-/// if the batch were complete.
+/// D9 (2026-12-02) - one failed question still fails the whole batch (a partial `answers` array as
+/// a SUCCESS would read as a complete batch), but the failure now speaks TS's vocabulary: the
+/// primary failure is named 1-based (`actionRequest owner handler failed for question 2 of 3: …`),
+/// and the answers that DID settle ride along in the compact `{"answers":[…]}` document inside
+/// TS's obtained-answer note (D2/T-A). Every future is still awaited: all three host calls happen,
+/// because this host seam has no cancellation.
 #[tokio::test]
-async fn a_failed_batch_question_names_its_index_and_never_reports_partial_success() {
+async fn a_failed_batch_question_names_its_1_based_index_and_carries_the_obtained_answers() {
     let runtime = registry();
     let fixture = Fixture::new("action-batch-failure");
-    let host = std::sync::Arc::new(OneFailingBatchHost {
+    let host = std::sync::Arc::new(BatchHostWithFailures {
+        failures: vec![("two", "the owner went offline")],
         calls: AtomicUsize::new(0),
     });
 
@@ -3403,10 +3563,326 @@ async fn a_failed_batch_question_names_its_index_and_never_reports_partial_succe
         3,
         "every question was still asked"
     );
-    let expected = "Tool \"actionRequest\" failed: actionRequest could not resolve every question \
-                    (1/3 failed: questions[1]). questions[1]: the owner went offline";
+    let expected = concat!(
+        "Tool \"actionRequest\" failed: actionRequest owner handler failed for question 2 of 3: ",
+        "the owner went offline\n\n",
+        "The 2 answers already obtained before the failure were for questions 1, 3: ",
+        "{\"answers\":[",
+        "{\"index\":1,\"requestId\":\"req-Question one?\",\"answeredBy\":\"owner\",",
+        "\"choice\":{\"kind\":\"option\",\"optionId\":\"a\",\"label\":\"A\"}},",
+        "{\"index\":3,\"requestId\":\"req-Question three?\",\"answeredBy\":\"owner\",",
+        "\"choice\":{\"kind\":\"option\",\"optionId\":\"a\",\"label\":\"A\"}}",
+        "]}."
+    );
     assert_eq!(outcome.error.as_deref(), Some(expected));
     assert_eq!(outcome.content, expected);
+}
+
+/// D9 - when MORE THAN ONE question fails, the sentence names the LOWEST failed input index as the
+/// primary (deterministic, independent of settlement order) and lists the rest in this crate's
+/// 0-based `questions[i]` spelling. The single obtained answer keeps the singular grammar.
+#[tokio::test]
+async fn a_batch_with_several_failures_names_the_lowest_and_lists_the_rest() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-batch-multi-failure");
+    let host = std::sync::Arc::new(BatchHostWithFailures {
+        failures: vec![
+            ("three", "the answer door was closed"),
+            ("two", "the owner went offline"),
+        ],
+        calls: AtomicUsize::new(0),
+    });
+
+    let question = |label: &str| {
+        json!({
+            "question": format!("Question {label}?"),
+            "recommended": "a",
+            "options": [
+                { "id": "a", "label": "A" },
+                { "id": "b", "label": "B" }
+            ]
+        })
+    };
+
+    let outcome = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({ "questions": [question("one"), question("two"), question("three")] }),
+        &fixture.directory,
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn ActionHost>,
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        host.calls.load(Ordering::SeqCst),
+        3,
+        "every question was still asked"
+    );
+    // The host's `failures` vector is deliberately out of index order; the SENTENCE still names
+    // question 2 (index 1) as primary because the dispatch walks the input order.
+    let expected = concat!(
+        "Tool \"actionRequest\" failed: actionRequest owner handler failed for question 2 of 3: ",
+        "the owner went offline Other questions also failed: questions[2].\n\n",
+        "The answer already obtained before the failure was for question 1: ",
+        "{\"answers\":[{\"index\":1,\"requestId\":\"req-Question one?\",\"answeredBy\":\"owner\",",
+        "\"choice\":{\"kind\":\"option\",\"optionId\":\"a\",\"label\":\"A\"}}]}."
+    );
+    assert_eq!(outcome.error.as_deref(), Some(expected));
+    assert_eq!(outcome.content, expected);
+}
+
+/// D9 - a `compact_batch_answer` PROJECTION failure is that question's failure, reported with the
+/// same primary sentence and the other answers preserved. (The host answered; the recorded choice
+/// names an option the question never offered, which is a host/runtime contract break.)
+#[tokio::test]
+async fn a_batch_projection_failure_is_a_question_failure_and_keeps_the_other_answers() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-batch-projection-failure");
+    let host = std::sync::Arc::new(ProjectionFailingBatchHost {
+        bad_answer_at: "two",
+        payload: json!({
+            "requestId": "req-bad",
+            "choice": { "kind": "option", "optionId": "zzz" },
+            "source": "owner",
+        }),
+        calls: AtomicUsize::new(0),
+    });
+
+    let question = |label: &str| {
+        json!({
+            "question": format!("Question {label}?"),
+            "recommended": "a",
+            "options": [
+                { "id": "a", "label": "A" },
+                { "id": "b", "label": "B" }
+            ]
+        })
+    };
+
+    let outcome = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({ "questions": [question("one"), question("two"), question("three")] }),
+        &fixture.directory,
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn ActionHost>,
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        host.calls.load(Ordering::SeqCst),
+        3,
+        "every question was still asked"
+    );
+    let expected = concat!(
+        "Tool \"actionRequest\" failed: actionRequest owner handler failed for question 2 of 3: ",
+        "the answer chose option \"zzz\", which this question never offered\n\n",
+        "The 2 answers already obtained before the failure were for questions 1, 3: ",
+        "{\"answers\":[",
+        "{\"index\":1,\"requestId\":\"req-Question one?\",\"answeredBy\":\"owner\",",
+        "\"choice\":{\"kind\":\"option\",\"optionId\":\"a\",\"label\":\"A\"}},",
+        "{\"index\":3,\"requestId\":\"req-Question three?\",\"answeredBy\":\"owner\",",
+        "\"choice\":{\"kind\":\"option\",\"optionId\":\"a\",\"label\":\"A\"}}",
+        "]}."
+    );
+    assert_eq!(outcome.error.as_deref(), Some(expected));
+    assert_eq!(outcome.content, expected);
+}
+
+/// The OTHER `compact_batch_answer` projection failure: an answer envelope that is not a
+/// `HarnessActionAnswer` at all. It is that question's failure (TS validates an answer before
+/// reporting it), and the note still carries the answers that projected cleanly. The serde tail is
+/// quoted in full because it is deterministic for an in-memory `Value` input.
+#[tokio::test]
+async fn a_batch_bad_answer_envelope_is_a_question_failure_and_keeps_the_other_answers() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-batch-envelope-failure");
+    let host = std::sync::Arc::new(ProjectionFailingBatchHost {
+        bad_answer_at: "two",
+        payload: json!({ "unexpected": true }),
+        calls: AtomicUsize::new(0),
+    });
+
+    let question = |label: &str| {
+        json!({
+            "question": format!("Question {label}?"),
+            "recommended": "a",
+            "options": [
+                { "id": "a", "label": "A" },
+                { "id": "b", "label": "B" }
+            ]
+        })
+    };
+
+    let outcome = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({ "questions": [question("one"), question("two"), question("three")] }),
+        &fixture.directory,
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn ActionHost>,
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        host.calls.load(Ordering::SeqCst),
+        3,
+        "every question was still asked"
+    );
+    let expected = concat!(
+        "Tool \"actionRequest\" failed: actionRequest owner handler failed for question 2 of 3: ",
+        "the host returned an answer that is not a HarnessActionAnswer: missing field `requestId`",
+        "\n\nThe 2 answers already obtained before the failure were for questions 1, 3: ",
+        "{\"answers\":[",
+        "{\"index\":1,\"requestId\":\"req-Question one?\",\"answeredBy\":\"owner\",",
+        "\"choice\":{\"kind\":\"option\",\"optionId\":\"a\",\"label\":\"A\"}},",
+        "{\"index\":3,\"requestId\":\"req-Question three?\",\"answeredBy\":\"owner\",",
+        "\"choice\":{\"kind\":\"option\",\"optionId\":\"a\",\"label\":\"A\"}}",
+        "]}."
+    );
+    assert_eq!(outcome.error.as_deref(), Some(expected));
+    assert_eq!(outcome.content, expected);
+}
+
+/// D9 - the SINGLE form shares TS's owner-handler sentence too: a rejecting host answers exactly
+/// `actionRequest owner handler failed: <message>` (`harness.ts:14954-14960`), so a caller can
+/// tell an owner-handler failure from every other failed call. Before D9 the raw host string was
+/// the failure message.
+#[tokio::test]
+async fn a_rejecting_single_action_host_uses_the_ts_owner_handler_sentence() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-single-failure");
+    let host = std::sync::Arc::new(RejectingActionHost {
+        calls: AtomicUsize::new(0),
+    });
+
+    let outcome = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({
+            "question": "Which build should ship?",
+            "recommended": "a",
+            "options": [
+                { "id": "a", "label": "Debug" },
+                { "id": "b", "label": "Release" }
+            ],
+        }),
+        &fixture.directory,
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn ActionHost>,
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        host.calls.load(Ordering::SeqCst),
+        1,
+        "the single question reached the host once"
+    );
+    let expected = "Tool \"actionRequest\" failed: actionRequest owner handler failed: the owner \
+                    went offline";
+    assert_eq!(outcome.error.as_deref(), Some(expected));
+    assert_eq!(outcome.content, expected);
+}
+
+/// The failure that rides the batch's 32 KiB envelope is bounded HERE, before delivery: nine
+/// full-length recovered answers cannot fit, so the note keeps what fits, drops the rest from the
+/// END, and says how many were omitted. The delivered failure must stay inside
+/// `MODEL_TOOL_RESULT_BUDGET_BYTES` (an over-budget prose message would be head/tail cut by
+/// `failed_outcome`, and a cut document would not parse).
+#[tokio::test]
+async fn a_failed_batch_with_large_answers_stays_inside_the_failure_budget_and_marks_truncation() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-batch-failure-budget");
+    let host = std::sync::Arc::new(LongAnswerFailingBatchHost {
+        calls: AtomicUsize::new(0),
+    });
+
+    let questions = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    ]
+    .iter()
+    .map(|label| {
+        json!({
+            "question": format!("Question {label}?"),
+            "recommended": "a",
+            "options": [
+                { "id": "a", "label": "A" },
+                { "id": "b", "label": "B" }
+            ]
+        })
+    })
+    .collect::<Vec<_>>();
+
+    let outcome = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({ "questions": questions }),
+        &fixture.directory,
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn ActionHost>,
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        host.calls.load(Ordering::SeqCst),
+        10,
+        "every question was still asked"
+    );
+    assert_eq!(
+        outcome.error.as_deref(),
+        Some(outcome.content.as_str()),
+        "the failure itself is delivered, never re-cut by the result envelope"
+    );
+    assert!(
+        typecrate_harness::payload::model_payload_bytes(&outcome.content)
+            <= typecrate_harness::contract::MODEL_TOOL_RESULT_BUDGET_BYTES,
+        "the capped failure must fit the ordinary 32 KiB failure envelope ({} payload bytes)",
+        typecrate_harness::payload::model_payload_bytes(&outcome.content)
+    );
+    assert!(
+        outcome.content.starts_with(
+            "Tool \"actionRequest\" failed: actionRequest owner handler failed for question 10 of \
+             10: the owner went offline"
+        ),
+        "{}",
+        &outcome.content[..200]
+    );
+
+    // The note's document must still be a LEGAL array of the answers that fit, and the marker must
+    // count the rest. The surviving entries are the earliest questions, in input order.
+    let document_start = outcome
+        .content
+        .find("{\"answers\":[")
+        .expect("the obtained-answer note carries its document");
+    let document_end = outcome
+        .content
+        .find("]}.\n\n(")
+        .expect("the document is followed by the omission marker")
+        // The match starts at the closing `]}`, so +2 ends the document exactly there.
+        + 2;
+    let document: Value = serde_json::from_str(&outcome.content[document_start..document_end])
+        .expect("the surviving document is never sliced");
+    let kept = document["answers"]
+        .as_array()
+        .expect("the answers array")
+        .len();
+    let omitted = 9 - kept;
+
+    assert!(
+        (1..9).contains(&kept),
+        "some answers fit and some do not ({kept} kept, {omitted} omitted)"
+    );
+    assert!(
+        outcome.content.ends_with(&format!(
+            "({omitted} further obtained {} {} omitted: the failure must stay inside the \
+             32768-byte tool-result budget.)",
+            if omitted == 1 { "answer" } else { "answers" },
+            if omitted == 1 { "is" } else { "are" },
+        )),
+        "the marker must state how many answers were omitted: {}",
+        &outcome.content[outcome.content.len() - 200..]
+    );
 }
 
 /// Validation parity for both forms: exact keys at every level, the 1-10 batch range, and the

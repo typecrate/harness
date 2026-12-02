@@ -277,6 +277,12 @@ registers. The corrections, all pinned by tests:
   states 1-10. Per question: question trimmed 1-4,000, options 2-8, option id 1-32 matching
   `/^[A-Za-z0-9_-]+$/ and unique within its question, label 1-120, description ≤500,
   `recommended` an offered id. Mixing the forms is a readable tool rejection.
+* **Schema text counts UTF-16 code units (D4).** Every bounded text description says the limit is
+  UTF-16 code units and that "one astral character such as an emoji counts as 2", matching the
+  runtime gate (`src/action_wire.rs:21-23`, JS `String.length`) rather than a JSON Schema
+  `maxLength` code-point count. The wording is repeated per field because a provider may project
+  only one property description, and stated once at the top of the tool description. The
+  4,000/120/500/32 limits themselves are unchanged.
 * **Reserved `async` switch** (`src/tools/mod.rs`, `src/tools/validate.rs`): `async` is a
   CALL-LEVEL switch, not an action argument, so the shared `strip_reserved_async` gate removes it
   before the exact-key check - the TS harness accepts `{"async": true}` on `actionRequest`
@@ -288,9 +294,23 @@ registers. The corrections, all pinned by tests:
 * **Fan-out** (`src/tools/mod.rs`): `join_all` mints N ordinary `ActionHost::request` calls, whose
   store host registers one pending entry (one `requestId`, one card, one
   `/actions/{request_id}/answer`) per question on the future's first poll. No route or wire
-  request/answer shape changed. The tool result is withheld until EVERY future settles; a failure
-  is reported as a failed call naming `questions[i]` (the store owns the oneshots, so no answer is
-  dropped by racing past it).
+  request/answer shape changed. The tool result is withheld until EVERY future settles. A failure
+  fails the whole call (a partial `answers` array as a SUCCESS would read as a complete batch),
+  but the sentence is TS's (D9): the PRIMARY failure is the LOWEST failed input index, named
+  1-based as `actionRequest owner handler failed for question N of M: <message>`, with
+  ` Other questions also failed: questions[a], questions[b].` (0-based, this crate's spelling)
+  when more than one question failed. The answers that DID settle are preserved in the same
+  compact `{"answers":[…]}` document the success result uses, inside TS's obtained-answer note
+  (D2/T-A). A single-form host rejection is `actionRequest owner handler failed: <message>`.
+  Because `failed_outcome` delivers failures against the ordinary 32 KiB envelope, the note is
+  capped there (answers dropped from the end, with an explicit omission marker) rather than letting
+  the envelope cut it.
+* **No sibling cancellation - host-driven difference.** TS runs the batch under one
+  `AbortController` and aborts the siblings on the first rejection; `ActionHost` deliberately has
+  no cancellation method, because the store owns the oneshot senders and a pending entry per
+  question, so dropping a request future would leave a card pending forever. This crate therefore
+  awaits all N futures and reports every failure afterwards. The REPORTED sentence matches; the
+  cancellation behaviour intentionally does not.
 * **Delivery** (`src/contract.rs`, `src/tools/result.rs`): the batch result is bounded at
   `ACTION_BATCH_RESULT_BUDGET_BYTES` (320 KiB of model payload since C3, via
   `completed_outcome_with_budget`), because ten 4,000-character custom answers can exceed the
@@ -319,11 +339,13 @@ registers. The corrections, all pinned by tests:
   the compact batch entry (with `index`) for a `questions` call. `branchId` never reaches the
   model, matching TS.
 
-The contract is pinned by `tests/tools.rs` (schema, reserved-`async` acceptance/strip, fan-out
-registration/wait, both result projections, 10×4,000 delivery, failure index, validation table),
-`tests/store.rs` (session-wide cap, the strict parser table, the 4,000 answer bound, newest-64
-history pruning and the listener-reentrancy proof) and `tests/http_sessions.rs` (two cards,
-reverse-order answers, resume after the last answer, the 4,001-character 400).
+The contract is pinned by `tests/tools.rs` (schema and its UTF-16 wording, reserved-`async`
+acceptance/strip, fan-out registration/wait, both result projections, 10×4,000 delivery, the
+failure contract - 1-based primary index, other failed indices, preserved answers, single-form
+prefix and the failure-budget cap - validation table), `tests/store.rs` (session-wide cap, the
+strict parser table, the 4,000 answer bound, newest-64 history pruning and the listener-reentrancy
+proof) and `tests/http_sessions.rs` (two cards, reverse-order answers, resume after the last
+answer, the 4,001-character 400).
 
 ## Deliberate deltas
 

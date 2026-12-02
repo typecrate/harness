@@ -648,8 +648,14 @@ impl ActionHost for StoreActionHost {
                     .filter(|entry| entry.is_live())
                     .count();
                 if parked >= MAX_PARKED_ACTIONS {
+                    // D3 parity (`sessions.ts:3621`): the runtime wraps this sentence as
+                    // `actionRequest owner handler failed: <message>`, so it names the HOST OWNER
+                    // as the answerer and says the ASKING model cannot answer its own questions -
+                    // the old "answer one before asking another" told the requester to do exactly
+                    // the thing it has no door to do. The retry hint keeps the request actionable
+                    // once an answer lands; a smaller batch can fit the freed slots.
                     return Err(format!(
-                        "This session already has {MAX_PARKED_ACTIONS} unanswered action requests; answer one before asking another."
+                        "This session already has {MAX_PARKED_ACTIONS} unanswered action requests. The host owner must answer at least one of them before another request can start; this requester cannot answer its own questions. Wait for an answer to land, then retry (optionally with fewer questions)."
                     ));
                 }
 
