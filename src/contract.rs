@@ -80,13 +80,14 @@ pub const MAX_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 /// `#LABEL` references one turn may carry (`result_references`).
 pub const MAX_RESULT_REFERENCES: usize = 16;
-/// Owner questions waiting at once (`pending_actions`).
+/// Owner questions waiting at once, PER SESSION (`pending_actions`).
 ///
 /// 10 is the batch ceiling: one `actionRequest` call may carry up to ten questions
 /// (`actionRequest.questions`, `src/tools/mod.rs`), and every one of them parks a normal
-/// single-question request in this same per-run list. The two figures must stay equal or a
-/// full batch would refuse its own tail. The value is published as
-/// [`service_limits`]'s `pending_actions` too (the TS boot document must move with it).
+/// single-question request in the SESSION-wide live set (`sessions.ts:3604` counts the whole
+/// session's `pendingActions` map, not one run). The two figures must stay equal or a full batch
+/// would refuse its own tail. The value is published as [`service_limits`]'s `pending_actions` too
+/// (the TS boot document must move with it).
 pub const MAX_PENDING_ACTIONS: usize = 10;
 /// Steer audit entries per turn (`steer_records`).
 pub const MAX_STEER_RECORDS: usize = 64;
@@ -157,21 +158,59 @@ pub const MAX_CREATED_TOOLS: usize = 32;
 ///    caller hands the runtime without sizing it.
 pub const MODEL_TOOL_RESULT_BUDGET_BYTES: usize = 32 * 1024;
 
-/// The per-result delivery budget for the `actionRequest` **batch** form: **65,536** bytes.
+/// The per-result delivery budget for the `actionRequest` **batch** form: **327,680** bytes
+/// (320 KiB), measured in the MODEL-PAYLOAD currency.
 ///
-/// A batch of ten questions can return ten free-text answers of up to 4,000 characters each
-/// (`ACTION_REQUEST_LIMITS.customTextMax`, mirrored in `src/tools/mod.rs`), so the compact
-/// `{answers:[...]}` document can legitimately reach roughly 40 KB before JSON escaping. The
-/// ordinary 32 KiB cap would refuse that whole document (a JSON value is refused, never sliced -
-/// see `crate::tools::result`'s `bound_with_reason`), which would drop answers the owner already
-/// gave. This larger budget is used ONLY for the batch-form result
-/// (`tools::result::completed_outcome_with_budget`); the legacy single-question form stays at
-/// [`MODEL_TOOL_RESULT_BUDGET_BYTES`], and the GLOBAL per-result constant is not moved.
+/// C3: the budget is counted in `crate::payload::model_payload_bytes` - the ESCAPED width the
+/// batch document takes once it is serialized as a JSON string into the model request - because
+/// that is the currency `tools::result::bound_with_reason` gates on. The answer bound is counted
+/// in UTF-16 CODE UNITS (`ACTION_REQUEST_LIMITS.customTextMax` /
+/// [`crate::action_wire::ACTION_CUSTOM_TEXT_MAX`], 4,000, enforced on BOTH answer doors -
+/// `api::actions::normalize_choice` and `store::actions::Store::answer_action`). The currencies
+/// diverge in BOTH directions, and the widest case is worse than "4,000 characters = 4,000 bytes":
 ///
-/// The per-turn aggregate ([`MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES`], 96 KiB) is unchanged and
-/// still applies on top: one full 10-question batch fits, and a turn that asks for more than one
-/// large batch spills later results through the aggregate ledger exactly as any other turn does.
-pub const ACTION_BATCH_RESULT_BUDGET_BYTES: usize = 64 * 1024;
+/// * a control character (U+0000-U+001F) is written into the batch JSON as `\u00XX` (6 bytes),
+///   and that backslash is then escaped AGAIN when the document becomes a JSON string, so one
+///   legal code unit costs **7 payload bytes** - the true maximum per code unit;
+/// * an astral scalar is 2 code units and 4 UTF-8 bytes (2 bytes/unit);
+/// * other BMP text is at most 3 bytes/unit, and a literal `"` in an answer is written as `\"` in
+///   the document, whose backslash costs 2 again in the payload (4 bytes/unit - still below 7).
+///
+/// So ONE answer's legal worst case is `4,000 x 7 = 28,000` payload bytes plus at most 256 of
+/// envelope (`index`, a 36-byte request id, `answeredBy`, and the `"`-heavy `choice` keys, each
+/// quote costing 2). Ten of them are `10 x (28,000 + 256) = 282,560`, plus 64 for
+/// `{"answers":[...]}` and the separators. The `const` assertion below pins that arithmetic, so a
+/// future move of the character cap or this budget fails to compile rather than silently
+/// reintroducing the bug. Ten answers of 2,000 emoji each (4,000 units, ~80 KB of document text)
+/// fit comfortably too.
+///
+/// The previous 64 KiB figure was sized on an ASCII assumption ("roughly 40 KB before JSON
+/// escaping") in the WRONG currency and therefore refused a LEGAL multi-byte batch WHOLE:
+/// [`crate::tools::result`]'s `bound_with_reason` refuses a JSON document rather than slicing it,
+/// so every answer in it was lost. Measured in the payload currency, even ten ASCII 4,000-character
+/// answers spend ~40 KB, and a worst-case control-character batch spends ~282 KB. Raising this
+/// budget (rather than lowering [`crate::action_wire::ACTION_CUSTOM_TEXT_MAX`]) keeps the
+/// user-visible 4,000-character limit exactly where TS declares it.
+///
+/// Used ONLY for the batch-form result (`tools::result::completed_outcome_with_budget`); the
+/// legacy single-question form and every other tool stay at [`MODEL_TOOL_RESULT_BUDGET_BYTES`], and
+/// the global per-result constant is not moved.
+///
+/// The per-turn aggregate ([`MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES`], 96 KiB) is a separate TS
+/// ledger ([`crate::tools::result::ToolResultTurnBudget`]). NOTE: that ledger has no production
+/// caller in this build - `ToolRegistry::execute` bounds each result with
+/// `completed_outcome_with_budget` and never charges a turn aggregate - so it does not re-refuse a
+/// full batch here. If the aggregate is ever wired in, it has to move with this figure: a legal
+/// worst-case batch (~282 KB of payload) cannot fit in 96 KiB, and TS has the same tension.
+pub const ACTION_BATCH_RESULT_BUDGET_BYTES: usize = 320 * 1024;
+
+// The worst-case arithmetic above, checked at compile time so a future tweak to the character cap
+// (or to this budget) cannot quietly reintroduce the "legal batch refused whole" bug. Seven bytes
+// per code unit is the maximum payload width (a `\u00XX` escape plus the escaped backslash).
+const _: () = assert!(
+    ACTION_BATCH_RESULT_BUDGET_BYTES
+        >= 10 * (crate::action_wire::ACTION_CUSTOM_TEXT_MAX * 7 + 256) + 64
+);
 
 /// The `tool_result_bytes` figure THIS crate's boot document publishes: **32768**, identical to
 /// the TS boot document (`harness-api.ts` `HARNESS_SERVICE_LIMITS`,
@@ -3108,8 +3147,9 @@ pub struct PendingAction {
 }
 
 /// Envelope of the owner questions still waiting (`harness-api.ts:1296`): live requests only,
-/// in the order they were opened, at most `MAX_PENDING_ACTIONS`. A request restored from disk
-/// is expired and is NOT listed, because its promise no longer exists.
+/// in the order they were opened, at most `MAX_PENDING_ACTIONS` PER SESSION (the live questions of
+/// every run/turn in the session share that budget, `sessions.ts:3604`). A request restored from
+/// disk is expired and is NOT listed, because its promise no longer exists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct PendingActionListResponse {

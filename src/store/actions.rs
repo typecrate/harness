@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 
 use crate::contract::{
     ActionAnswerSource, ActionChoiceInput, AnswerActionResult, HarnessActionAnswer,
-    HarnessActionChoice, HarnessActionRequest, HarnessEvent, PendingAction,
+    HarnessActionChoice, HarnessEvent, PendingAction,
 };
 use crate::error::{ApiError, HarnessResult};
 use crate::ports::{ActionHost, Query};
@@ -28,21 +28,24 @@ use crate::store::{
 };
 use futures_util::future::BoxFuture;
 
-/// Questions one run may have parked at once (`core/action.ts MAX_PENDING_ACTIONS`, re-exported
-/// through `contract::MAX_PENDING_ACTIONS`). 10 is also the `actionRequest` batch ceiling, so a
-/// full batch can register every question through this same per-run cap.
+// The `actionRequest` bounds live in ONE module (`crate::action_wire`, the port of
+// `core/action.ts ACTION_REQUEST_LIMITS`) and are re-exported here because this is where the crate
+// historically exposed them. `ACTION_CUSTOM_TEXT_MAX` is the D9 answer-path cap; the others bound
+// a question body.
+pub use crate::action_wire::{
+    ACTION_CUSTOM_TEXT_MAX, ACTION_OPTIONS_MAX, ACTION_OPTIONS_MIN, ACTION_QUESTION_MAX_CHARS,
+};
+// `parse_action_request` is the host seam's parser and now runs the SAME strict validator the model
+// tool path runs (D10). Re-exported under the historical path.
+pub use crate::action_wire::parse_action_request;
+
+/// Live owner questions one SESSION may have parked at once (`sessions.ts:3604`
+/// `MAX_PENDING_ACTIONS`, re-exported through `contract::MAX_PENDING_ACTIONS`).
+///
+/// SESSION-wide, not per-run: the reference's `pendingActions` map is keyed by request id for the
+/// whole session (`sessions.ts:3604`), so two turns/runs in one session share this budget. 10 is
+/// also the `actionRequest` batch ceiling, so a full batch can register every question.
 pub const MAX_PARKED_ACTIONS: usize = crate::contract::MAX_PENDING_ACTIONS;
-
-/// An option list must have at least this many entries (`core/action.ts ACTION_REQUEST_LIMITS`), and
-/// at most eight. The minimum is what makes "Recommended" mean something; the maximum is the same
-/// `2-8` the advertised `actionRequest` schema declares, so the schema is real rather than prose.
-pub const ACTION_OPTIONS_MIN: usize = 2;
-pub const ACTION_OPTIONS_MAX: usize = 8;
-
-/// The longest question the host accepts (`ACTION_REQUEST_LIMITS.questionMax`). This matches the
-/// tool schema's `maxLength: 4000`; the old 2,000 here refused questions the advertised schema
-/// accepted.
-pub const ACTION_QUESTION_MAX_CHARS: usize = 4_000;
 
 /// Tasks one session may hold (`core/task.ts MAX_TASKS`).
 pub const MAX_TASKS: usize = 1_000;
@@ -593,10 +596,20 @@ impl StoreActionHost {
 impl ActionHost for StoreActionHost {
     /// Records the question on the session and waits for its owner.
     ///
-    /// The lock is taken to REGISTER (a synchronous mutation plus one publish) and released BEFORE the
-    /// await, so a parked question never blocks the store. The publish happens under the lock because
-    /// the payload is the row that was just inserted; the hub's fan-out tolerates that, and a listener
-    /// must not call back into the store synchronously (see `mod.rs` "THE LOCK").
+    /// The lock is taken to REGISTER (push the entry + `hub.bump("actions", ...)`) and released
+    /// BEFORE the `action.opened` publish and before the await. The publish is deliberately OUTSIDE
+    /// the guard (D16): `EventHub::fan_out` is synchronous, so a listener that re-enters the store
+    /// (for example to read the row it was just told about) would deadlock against a non-reentrant
+    /// `std::sync::Mutex` if the frame were published while the guard was held. The payload row is
+    /// built under the lock from the just-inserted snapshot, and the bump stays under the lock so
+    /// the frame reports the revision the same mutation produced.
+    ///
+    /// C7: because the publish is deferred, the revision is CAPTURED at bump time
+    /// (`EventHub::revision_record_at`) and handed to
+    /// `EventHub::publish_with_ops_at_revisions`. Re-reading the counter at publish time could
+    /// report a later writer's number on this earlier frame. Frame ORDER across overlapping
+    /// publishers remains best-effort; see that method's RESIDUAL note for why a publish gate is not
+    /// clean here.
     fn request(&self, request: Value) -> BoxFuture<'static, Result<Value, String>> {
         let inner = Arc::clone(&self.inner);
         let hub = Arc::clone(&self.hub);
@@ -607,13 +620,16 @@ impl ActionHost for StoreActionHost {
 
         Box::pin(async move {
             // The runtime's parser is the authority on the SHAPE; a malformed question is a tool
-            // failure the model can read (`core/action.ts:140-176`).
+            // failure the model can read (`core/action.ts:140-176`). It is the SAME strict validator
+            // the model tool path runs (D10), not a weaker host-only copy.
             let parsed = parse_action_request(&request)?;
 
             let (sender, receiver) = tokio::sync::oneshot::channel();
             let opened_at = now_ms();
 
-            {
+            // The mutation and the revision bump are one guarded step; only the PUBLISH is deferred
+            // outside the guard (see the method doc). `(kind, payload)` is the ready-to-send frame.
+            let (kind, payload, action_revision) = {
                 let mut guard = inner
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -622,17 +638,18 @@ impl ActionHost for StoreActionHost {
                 };
 
                 // The cap is enforced HERE, before anything is recorded, so an over-limit request never
-                // appears in the list its owner would read (`core/action.ts:181-186`).
+                // appears in the list its owner would read (`core/action.ts:181-186`,
+                // `sessions.ts:3604`: the reference counts its SESSION-wide `pendingActions` map).
+                // It counts every live entry, whichever turn/run parked it, so two concurrent runs
+                // share one budget instead of getting ten each.
                 let parked = state
                     .pending_actions
                     .iter()
-                    .filter(|entry| {
-                        entry.is_live() && entry.turn_id.as_deref() == Some(turn_id.as_str())
-                    })
+                    .filter(|entry| entry.is_live())
                     .count();
                 if parked >= MAX_PARKED_ACTIONS {
                     return Err(format!(
-                        "This run already has {MAX_PARKED_ACTIONS} action requests waiting; answer one before asking again."
+                        "This session already has {MAX_PARKED_ACTIONS} unanswered action requests; answer one before asking another."
                     ));
                 }
 
@@ -665,8 +682,16 @@ impl ActionHost for StoreActionHost {
                 // The `actions` counter is the one this frame reports (`api.ts:1109`
                 // `events.bumpRevision('actions', record.id)`), so a listener that re-reads
                 // `GET /sessions/:id/actions` after this frame compares equal figures. The `session`
-                // counter is NOT the addressed resource here.
-                let _revision = hub.bump("actions", Some(&session_id));
+                // counter is NOT the addressed resource here. The bump stays UNDER the guard; only
+                // the publish moves out.
+                let revision = hub.bump("actions", Some(&session_id));
+
+                // C7: the revision is captured HERE, while it is this mutation's value. The frame
+                // is published after the guard drops, so re-reading the counter at publish time
+                // could report a LATER writer's number on this earlier frame. Ordering across
+                // concurrent publishes is still best-effort (see the hub method's RESIDUAL note).
+                let action_revision =
+                    hub.revision_record_at("actions", Some(&session_id), revision);
 
                 let (kind, payload) = match action {
                     Some(row) => ("action.opened", serde_json::json!({ "action": row })),
@@ -684,18 +709,25 @@ impl ActionHost for StoreActionHost {
                     ),
                 };
 
-                let _ = hub.publish(
-                    kind,
-                    &[crate::events::ResourceRef::new(
-                        "actions",
-                        Some(&session_id),
-                    )],
+                (kind, payload, action_revision)
+            };
+
+            // The guard is dropped HERE. A listener may now re-enter the store without deadlocking;
+            // the frame is still the snapshot the guarded mutation produced, and the bump already
+            // happened, so the reported revision matches the row.
+            let _ = hub.publish_with_ops_at_revisions(
+                kind,
+                &[crate::events::ResourceRef::new(
+                    "actions",
                     Some(&session_id),
-                    thread_id.as_deref(),
-                    Some(&turn_id),
-                    payload,
-                );
-            }
+                )],
+                vec![action_revision],
+                Some(&session_id),
+                thread_id.as_deref(),
+                Some(&turn_id),
+                payload,
+                Vec::new(),
+            );
 
             match receiver.await {
                 // The promise's payload IS the tool result: `answer_action` sends
@@ -711,94 +743,21 @@ impl ActionHost for StoreActionHost {
     }
 }
 
-/// `core/action.ts parseActionRequest`: the model's JSON, validated.
-///
-/// The `recommended` id must be one of the options — TS refuses an unknown id rather than defaulting
-/// it, because a silently-ignored recommendation changes what a model believes it asked.
-pub fn parse_action_request(request: &Value) -> Result<HarnessActionRequest, String> {
-    let question = request
-        .get("question")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    if question.is_empty() {
-        return Err("An action request needs a question.".to_owned());
-    }
-    // The bound is `.length`, i.e. UTF-16 code units (`core/action.ts`).
-    if question.encode_utf16().count() > ACTION_QUESTION_MAX_CHARS {
-        return Err(format!(
-            "An action question cannot exceed {ACTION_QUESTION_MAX_CHARS} characters."
-        ));
-    }
-
-    let options_value = request.get("options").cloned().unwrap_or(Value::Null);
-    let Some(entries) = options_value.as_array() else {
-        return Err("An action request needs an options array.".to_owned());
-    };
-    if entries.len() < ACTION_OPTIONS_MIN {
-        return Err(format!(
-            "An action request needs at least {ACTION_OPTIONS_MIN} options."
-        ));
-    }
-    if entries.len() > ACTION_OPTIONS_MAX {
-        return Err(format!(
-            "An action request can carry at most {ACTION_OPTIONS_MAX} options."
-        ));
-    }
-
-    let options = serde_json::from_value::<Vec<crate::contract::HarnessActionOption>>(
-        Value::Array(entries.clone()),
-    )
-    .map_err(|error| format!("An action option is malformed: {error}"))?;
-
-    for option in &options {
-        if option.id.trim().is_empty() {
-            return Err("An action option needs an id.".to_owned());
-        }
-    }
-
-    let recommended = request
-        .get("recommended")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    if !options.iter().any(|option| option.id == recommended) {
-        return Err(format!(
-            "\"recommended\" must be one of the options: {}.",
-            options
-                .iter()
-                .map(|option| option.id.clone())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-
-    // The id is the RUNTIME's, never the model's (`types/index.ts:865`), so a submitted
-    // `requestId` is replaced rather than trusted.
-    Ok(HarnessActionRequest {
-        request_id: crate::ids::new_request_id(),
-        question,
-        recommended,
-        options,
-        allow_custom: true,
-    })
-}
-
 /// `actionClosedReason` (`sessions.ts:361-370`): the contract's closed `action.closed` reason set
 /// (`WsActionClosed.reason`, `shared/harness-stream.ts`), derived from the REJECTION TEXT the runtime
-/// already sees rather than from a guess. The store's sentences are stable constants, so the
-/// classification is a phrase test on them: cancellation wording is `cancelled`, a run that finished
-/// without an answer is `ended`, and everything else (a removed session, a stale promise) is
-/// `expired`.
+/// already sees rather than from a guess.
+///
+/// EXACT matching, not a substring test (D15): the TS regexes classify "cancel"/"ended" wording,
+/// but a phrase test in this crate's public function also matched unrelated prose such as
+/// "The wait extended past the deadline." (`extended` contains `ended`). Every call site passes one
+/// of the store's stable message constants, so comparing against the constants is both stricter and
+/// sufficient: a cancellation is `cancelled`, a run that finished without an answer is `ended`, and
+/// everything else (a removed session, a stale promise, any future message) is `expired`.
 #[must_use]
 pub fn action_closed_reason(message: &str) -> &'static str {
-    let text = message.to_lowercase();
-
-    if text.contains("cancel") {
+    if message == crate::store::session::ACTION_CANCELLED_MESSAGE {
         "cancelled"
-    } else if text.contains("ended") {
+    } else if message == crate::store::session::ACTION_RUN_ENDED_MESSAGE {
         "ended"
     } else {
         "expired"
@@ -843,6 +802,50 @@ impl SessionState {
             .filter(|entry| entry.is_live())
             .map(|entry| read::pending_action_row_of(self, entry))
             .collect()
+    }
+
+    /// Re-appends the just-settled entries at the END of `pending_actions`, in the order given.
+    ///
+    /// INVARIANT (D11/C1): the vector is `[live entries in OPENING order][settled entries in
+    /// SETTLEMENT order]`. A question is pushed at the end when it OPENS, so the live prefix is
+    /// opening order and `pending_action_rows()` keeps returning that order; this helper moves a
+    /// settled entry out of the live prefix and behind every already-settled entry, so the settled
+    /// tail is SETTLEMENT order. That is what TS's `rememberCompletedAction` FIFO does
+    /// (`sessions.ts:3741-3745`: the id is pushed when the question SETTLES, never when it opens),
+    /// and it is what makes `completed_actions`/`prune_actions` — which read the settled tail —
+    /// report and drop by settlement time.
+    ///
+    /// Without the move, a batch answered second-then-first (the reference's own case,
+    /// `tests/http_sessions.rs`) would report the question answered FIRST as the newer one, and at
+    /// the 64-entry boundary would prune the question that settled LAST.
+    fn reorder_settled(&mut self, settled_ids: &[String]) {
+        if settled_ids.is_empty() {
+            return;
+        }
+
+        // One pass over the vector: live rows and untouched settled rows keep their relative
+        // order, and the named entries are collected for re-appending.
+        let mut settled: Vec<PendingActionEntry> = Vec::with_capacity(settled_ids.len());
+        let mut rest: Vec<PendingActionEntry> = Vec::with_capacity(self.pending_actions.len());
+        for entry in std::mem::take(&mut self.pending_actions) {
+            if settled_ids.iter().any(|id| id == &entry.request.request_id) {
+                settled.push(entry);
+            } else {
+                rest.push(entry);
+            }
+        }
+
+        // Append in the CALLER's order, not vector order: the settled tail must be settlement
+        // order even if a caller settles several entries in one pass.
+        settled.sort_by_key(|entry| {
+            settled_ids
+                .iter()
+                .position(|id| id == &entry.request.request_id)
+                .unwrap_or(usize::MAX)
+        });
+        rest.extend(settled);
+
+        self.pending_actions = rest;
     }
 
     /// Drops every live question in scope and rejects the promise each run is waiting on
@@ -891,34 +894,85 @@ impl SessionState {
         if thread_id.is_none() {
             self.steer_mailbox.clear();
         }
+
+        // C1/C2: an expiry is a SETTLEMENT, so it must be ordered like an answer and bounded like
+        // one. Re-append the expired questions behind the live prefix (settlement order for the
+        // completed history), then run the SAME prune path `answer_action` runs. Without the prune,
+        // a session whose questions only ever expire (the live cap of 10 means many waves) could
+        // exceed `COMPLETED_TASK_LIMIT`: `completed_actions(64)` would silently omit rows while
+        // `ActionList::truncated` stayed false and `pruned_actions` stayed 0.
+        self.reorder_settled(&expired);
+        self.prune_actions();
+
         expired
     }
 
-    /// The answered and expired questions, oldest first, bounded (`api-reads.ts:494-504`).
+    /// The answered and expired questions, bounded to the NEWEST `limit` settlements, oldest-first
+    /// (`api-reads.ts:494-504`; the reference keeps the newest ids via `rememberCompletedAction`'s
+    /// `shift()` at `sessions.ts:3738-3759`).
+    ///
+    /// "Newest" is SETTLEMENT time, not opening time: `SessionState::reorder_settled` keeps the
+    /// settled tail of `pending_actions` in the order the questions settled, which is what this
+    /// traversal reads. Live questions never appear here, and the window is chronological
+    /// internally so a caller renders it top-to-bottom without reversing.
     #[must_use]
     pub fn completed_actions(&self, limit: usize) -> Vec<PendingAction> {
-        self.pending_actions
+        let settled: Vec<&PendingActionEntry> = self
+            .pending_actions
             .iter()
             .filter(|entry| !entry.is_live())
-            .take(limit)
+            .collect();
+
+        // `skip` drops the OLDEST SETTLEMENTS: TS's bounded FIFO shifts from the front, so the
+        // newest `limit` survive and the earliest-settled fall out first (the settled traversal is
+        // settlement-ordered by the `reorder_settled` invariant).
+        let start = settled.len().saturating_sub(limit);
+
+        settled
+            .into_iter()
+            .skip(start)
             .map(|entry| read::pending_action_row_of(self, entry))
             .collect()
     }
 
-    /// Prunes answered questions so a long-lived session does not grow one list forever
-    /// (`sessions.ts:2745 answeredActionLimit`).
+    /// Prunes settled questions so a long-lived session does not grow one list forever
+    /// (`sessions.ts:2738-2759` `rememberCompletedAction`: push, then `shift()` while over
+    /// `MAX_COMPLETED_ACTIONS`).
+    ///
+    /// The OLDEST SETTLEMENTS are dropped; live entries always survive, whatever the history
+    /// size. Ordering comes from `SessionState::reorder_settled`: the settled tail is in
+    /// settlement order, so the first `settled - COMPLETED_TASK_LIMIT` settled rows visited by
+    /// `retain` are exactly the earliest-settled ones. (The previous retain kept the OLDEST 64 and
+    /// therefore pruned each new answer immediately once the history filled - D11; ordering by
+    /// opening time instead of settlement time was C1.)
     pub fn prune_actions(&mut self) {
-        if self.pending_actions.len() <= COMPLETED_TASK_LIMIT {
+        let settled = self
+            .pending_actions
+            .iter()
+            .filter(|entry| !entry.is_live())
+            .count();
+        if settled <= COMPLETED_TASK_LIMIT {
             return;
         }
-        let keep = COMPLETED_TASK_LIMIT;
-        let mut answered = 0usize;
+
+        // Every entry dropped here is history the session can no longer show, which is the ONE
+        // figure `ActionList::truncated` reports (D14). It cannot be derived later, because the
+        // vector is capped AT the limit.
+        let dropped = settled - COMPLETED_TASK_LIMIT;
+        self.pruned_actions = self.pruned_actions.saturating_add(dropped as u64);
+
+        // `retain` visits in vector order, and the settled tail is settlement-ordered, so the
+        // first `settled - limit` settled entries it sees are exactly the earliest settlements.
+        let mut drop_settled = dropped;
         self.pending_actions.retain(|entry| {
             if entry.is_live() {
                 return true;
             }
-            answered += 1;
-            answered <= keep
+            if drop_settled > 0 {
+                drop_settled -= 1;
+                return false;
+            }
+            true
         });
     }
 
@@ -982,20 +1036,44 @@ impl Store {
 
     /// `GET /api/actions` (`api.ts:1266-1300`): the live questions, plus the bounded answered history
     /// when the caller asks for it.
+    ///
+    /// FIELD SEMANTICS (D14): `ActionList` has no TS wire twin - the HTTP route answers with
+    /// `PendingActionListResponse` - so the two figures below are DEFINED here instead of being
+    /// accidental properties of the mixed storage vector:
+    ///
+    /// * `total` is the number of LIVE pending rows, i.e. exactly `pending.len()`. It is not
+    ///   `state.pending_actions.len()`, which also counts settled history.
+    /// * `truncated` says whether the completed history is INCOMPLETE because older settled entries
+    ///   were dropped by [`SessionState::prune_actions`]. It reads
+    ///   [`SessionState::pruned_actions`], the count of entries that fell out of the newest-64
+    ///   window: the vector itself is capped AT [`COMPLETED_TASK_LIMIT`], so `settled > LIMIT` could
+    ///   never be true and the flag would be dead. Meaningful only when `include_completed` was
+    ///   requested; without history the flag is always `false`.
     #[must_use]
     pub fn list_actions(&self, state: &SessionState, query: &Query, revision: u64) -> ActionList {
         let include_completed = query
             .get("completed")
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+
+        let pending = state.pending_action_rows();
+        let total = u64::try_from(pending.len()).unwrap_or(u64::MAX);
+
+        // `total` counts the LIVE rows only; the settled half of the mixed vector is the history,
+        // so one live question plus one settled answer is `total == 1`, not 2.
+        let (completed, truncated) = if include_completed {
+            (
+                state.completed_actions(COMPLETED_TASK_LIMIT),
+                state.pruned_actions > 0,
+            )
+        } else {
+            (Vec::new(), false)
+        };
+
         ActionList {
-            pending: state.pending_action_rows(),
-            completed: if include_completed {
-                state.completed_actions(COMPLETED_TASK_LIMIT)
-            } else {
-                Vec::new()
-            },
-            total: u64::try_from(state.pending_actions.len()).unwrap_or(u64::MAX),
-            truncated: state.pending_actions.len() > COMPLETED_TASK_LIMIT,
+            pending,
+            completed,
+            total,
+            truncated,
             revision,
         }
     }
@@ -1058,15 +1136,14 @@ impl Store {
                 }
             }
             ActionChoiceInput::Custom { text } => {
-                let text = text.trim();
-                if text.is_empty() {
-                    return Err(ApiError::bad_request(
-                        "A custom answer cannot be empty.".to_owned(),
-                    ));
-                }
-                HarnessActionChoice::Custom {
-                    text: text.to_owned(),
-                }
+                // D9: the SAME shared gate the HTTP route runs. The store door is the in-process
+                // one (`StoreActionHost` answers, tests, restores), so the cap cannot be skipped by
+                // bypassing `api::actions::normalize_choice`. The sentence is TS's
+                // (`actionRequest.choice.text is N characters; the maximum is 4000.`) and the count
+                // is UTF-16 code units, like the question bounds.
+                let text = crate::action_wire::validate_custom_action_text(text)
+                    .map_err(ApiError::bad_request)?;
+                HarnessActionChoice::Custom { text }
             }
         };
 
@@ -1135,6 +1212,13 @@ impl Store {
         entry.resolved_at = Some(at);
         state.answered_actions += 1;
         let sender = entry.responder.take();
+
+        // C1: the history is ordered by SETTLEMENT, not by opening. Moving the entry behind the
+        // live prefix (and behind every earlier settlement) is what makes `completed_actions` and
+        // `prune_actions` agree with TS's `rememberCompletedAction` FIFO. The id is the only handle
+        // used afterwards, so the move cannot invalidate anything below.
+        let settled_ids = [request_id.to_owned()];
+        state.reorder_settled(&settled_ids);
 
         // T16: the settlement frame is the contract's `action.closed` with reason `answered`
         // (`sessions.ts:2325-2335` + `api.ts:1126-1138`), addressed at the `actions` resource the
@@ -1409,13 +1493,26 @@ pub fn command_task(store: &Store, _state: &SessionState, args: &str) -> String 
     task_board_page(host)
 }
 
-/// `GET /api/actions`' body (`api.ts:1266-1278`).
+/// `GET /api/actions`' body as this crate's store exposes it (`api.ts:1266-1278`).
+///
+/// `total` and `truncated` are defined by [`Store::list_actions`] (D14): `total` counts the LIVE
+/// pending rows, `truncated` reports an omitted completed history. The HTTP route answers with
+/// `contract::PendingActionListResponse` instead, so this type has no wire twin to inherit stale
+/// semantics from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ActionList {
+    /// The live questions only, in the order they were opened.
     pub pending: Vec<PendingAction>,
+    /// The newest `COMPLETED_TASK_LIMIT` settled questions, oldest-first, when `?completed=` asked
+    /// for them; empty otherwise.
     pub completed: Vec<PendingAction>,
+    /// The number of LIVE pending rows (`pending.len()`).
     pub total: u64,
+    /// Whether settled history is INCOMPLETE because older entries were dropped by `prune_actions`
+    /// (only meaningful when the completed history was requested). `prune_actions` keeps the newest
+    /// `COMPLETED_TASK_LIMIT` settled entries, so this is the count of entries that fell out of that
+    /// window rather than a comparison against the vector, which can never exceed the limit.
     pub truncated: bool,
     pub revision: u64,
 }

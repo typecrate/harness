@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -3272,6 +3272,13 @@ async fn an_action_request_waits_answers_and_expires_with_its_run() {
         assert!(list.pending.is_empty());
         assert_eq!(list.completed.len(), 1);
         assert_eq!(list.completed[0].request.request_id, request_id);
+        // D14: `total` is the LIVE pending count, not the mixed storage length. The answered
+        // question is history now, so it does not raise the live figure.
+        assert_eq!(list.total, 0);
+        assert!(
+            !list.truncated,
+            "one settled answer is inside the newest-64 window"
+        );
     }
 
     // `pending_action_count` is the ENTRY count, not the live count: TS reports
@@ -3308,7 +3315,9 @@ async fn an_action_request_waits_answers_and_expires_with_its_run() {
         }))
         .await
         .expect_err("an eleventh question is refused"),
-        "This run already has 10 action requests waiting; answer one before asking again."
+        // The reference's guard is SESSION-wide (`sessions.ts:3604`), not per run: every live
+        // question counts whichever turn/run parked it.
+        "This session already has 10 unanswered action requests; answer one before asking another."
     );
 
     // And a question cannot outlive its run: the expiry rejects the promise with the sentence the
@@ -3356,22 +3365,26 @@ async fn a_malformed_action_request_is_a_tool_failure_the_model_can_read() {
 
     // The runtime's parser is the authority on the SHAPE, and every refusal is a tool error the
     // model reads rather than a 4xx (`core/action.ts:140-176`).
+    // D10: the host seam now runs the SAME strict validator as the model tool path. Every case
+    // below was accepted (or silently ignored) by the old host-only parser and is now refused with
+    // the model path's exact sentence.
+    let pair = json!([{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]);
     let cases: Vec<(Value, &str)> = vec![
         (
-            json!({"recommended": "a", "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}),
-            "An action request needs a question.",
+            json!({"recommended": "a", "options": pair}),
+            "actionRequest question must be a non-blank string of at most 4000 characters.",
         ),
         (
             json!({"question": "No array?", "recommended": "a"}),
-            "An action request needs an options array.",
+            "actionRequest options must be an array of 2-8 options.",
         ),
         (
             json!({"question": "One option?", "recommended": "a", "options": [{"id": "a", "label": "A"}]}),
-            "An action request needs at least 2 options.",
+            "actionRequest options must hold between 2 and 8 entries; received 1.",
         ),
         (
             json!({"question": "None?", "recommended": "a", "options": []}),
-            "An action request needs at least 2 options.",
+            "actionRequest options must hold between 2 and 8 entries; received 0.",
         ),
         (
             json!({"question": "Too many?", "recommended": "a", "options": [
@@ -3379,19 +3392,82 @@ async fn a_malformed_action_request_is_a_tool_failure_the_model_can_read() {
                 {"id": "d", "label": "D"}, {"id": "e", "label": "E"}, {"id": "f", "label": "F"},
                 {"id": "g", "label": "G"}, {"id": "h", "label": "H"}, {"id": "i", "label": "I"},
             ]}),
-            "An action request can carry at most 8 options.",
+            "actionRequest options must hold between 2 and 8 entries; received 9.",
         ),
         (
-            json!({"question": "q".repeat(4_001), "recommended": "a", "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}),
-            "An action question cannot exceed 4000 characters.",
+            json!({"question": "q".repeat(4_001), "recommended": "a", "options": pair}),
+            "actionRequest question must be a non-blank string of at most 4000 characters.",
         ),
         (
             json!({"question": "Blank id?", "recommended": "a", "options": [{"id": " ", "label": "A"}, {"id": "b", "label": "B"}]}),
-            "An action option needs an id.",
+            "actionRequest options[0].id must be a string of letters, digits, \"_\" or \"-\" (1-32 characters).",
         ),
         (
-            json!({"question": "Bad recommendation?", "recommended": "missing", "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}),
-            "\"recommended\" must be one of the options: a, b.",
+            json!({"question": "Bad recommendation?", "recommended": "missing", "options": pair}),
+            "actionRequest recommended \"missing\" is not one of the supplied option ids.",
+        ),
+        // Unknown keys: top level, and inside an option. `allowCustom` is NOT a model argument and
+        // is not in the workspace; it is only accepted by the HOST envelope (checked below), which
+        // strips it before this exact-key gate.
+        (
+            json!({"question": "Extra?", "recommended": "a", "options": pair, "extra": 1}),
+            "actionRequest has unknown property \"extra\". Allowed properties: question, recommended, options.",
+        ),
+        (
+            json!({"question": "Extra option key?", "recommended": "a", "options": [
+                {"id": "a", "label": "A"},
+                {"id": "b", "label": "B", "extra": 1},
+            ]}),
+            "actionRequest options[1] has unknown property \"extra\". Allowed properties: id, label, description.",
+        ),
+        (
+            json!({"question": "Submitted id?", "recommended": "a", "options": pair, "requestId": "req-mine"}),
+            "actionRequest has unknown property \"requestId\". Allowed properties: question, recommended, options.",
+        ),
+        // The id grammar and length bound the old parser never checked.
+        (
+            json!({"question": "Bad grammar?", "recommended": "a", "options": [{"id": "bad id", "label": "A"}, {"id": "b", "label": "B"}]}),
+            "actionRequest options[0].id must be a string of letters, digits, \"_\" or \"-\" (1-32 characters).",
+        ),
+        (
+            json!({"question": "Long id?", "recommended": "a", "options": [{"id": "a".repeat(33), "label": "A"}, {"id": "b", "label": "B"}]}),
+            "actionRequest options[0].id must be a string of letters, digits, \"_\" or \"-\" (1-32 characters).",
+        ),
+        (
+            json!({"question": "Duplicate?", "recommended": "a", "options": [{"id": "a", "label": "A"}, {"id": "a", "label": "Again"}]}),
+            "actionRequest options[1].id duplicates option id \"a\".",
+        ),
+        // Label and description bounds the old parser never checked.
+        (
+            json!({"question": "Blank label?", "recommended": "a", "options": [{"id": "a", "label": " "}, {"id": "b", "label": "B"}]}),
+            "actionRequest options[0].label must be a non-empty string of at most 120 characters for \"a\".",
+        ),
+        (
+            json!({"question": "Long label?", "recommended": "a", "options": [{"id": "a", "label": "L".repeat(121)}, {"id": "b", "label": "B"}]}),
+            "actionRequest options[0].label must be a non-empty string of at most 120 characters for \"a\".",
+        ),
+        (
+            json!({"question": "Null description?", "recommended": "a", "options": [{"id": "a", "label": "A", "description": null}, {"id": "b", "label": "B"}]}),
+            "actionRequest options[0].description must be a string of at most 500 characters.",
+        ),
+        (
+            json!({"question": "Long description?", "recommended": "a", "options": [{"id": "a", "label": "A", "description": "D".repeat(501)}, {"id": "b", "label": "B"}]}),
+            "actionRequest options[0].description must be a string of at most 500 characters.",
+        ),
+        // C4: `recommended` runs the SAME id gate each option id runs (TS routes both through
+        // `optionId`, `action.ts:236`/`:246`), so length and grammar are refused with the id
+        // sentence BEFORE the membership test.
+        (
+            json!({"question": "Long recommendation?", "recommended": "a".repeat(33), "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}),
+            "actionRequest recommended must be a string of letters, digits, \"_\" or \"-\" (1-32 characters).",
+        ),
+        (
+            json!({"question": "Bad recommendation grammar?", "recommended": "bad id", "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}),
+            "actionRequest recommended must be a string of letters, digits, \"_\" or \"-\" (1-32 characters).",
+        ),
+        (
+            json!({"question": "Null recommendation?", "recommended": null, "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}),
+            "actionRequest recommended must be a string of letters, digits, \"_\" or \"-\" (1-32 characters).",
         ),
     ];
 
@@ -3406,6 +3482,27 @@ async fn a_malformed_action_request_is_a_tool_failure_the_model_can_read() {
     // Nothing was recorded by any refusal.
     assert!(fixture.waiting_actions(&id).is_empty());
 
+    // The runtime's own `allowCustom: true` envelope flag is the ONE extra key the host seam
+    // accepts (the model path strips/ignores it); it is stripped before the strict body check, and
+    // the runtime still mints the id and records `allowCustom: true`.
+    let accepted = typecrate_harness::store::actions::parse_action_request(&json!({
+        "question": "Ship it?",
+        "recommended": "yes",
+        "options": [
+            {"id": "yes", "label": "Yes"},
+            {"id": "no", "label": "No"},
+        ],
+        "allowCustom": true,
+    }))
+    .expect("the host envelope is a valid request");
+    assert_eq!(accepted.question, "Ship it?");
+    assert_eq!(accepted.recommended, "yes");
+    assert!(accepted.allow_custom);
+    assert!(
+        !accepted.request_id.is_empty(),
+        "the host still mints the runtime id"
+    );
+
     // Answering a question that was never asked is a 404 naming it.
     let error = {
         let mut inner = store.lock();
@@ -3414,6 +3511,968 @@ async fn a_malformed_action_request_is_a_tool_failure_the_model_can_read() {
             .unwrap_err()
     };
     assert_eq!(refused(error).0, 404);
+}
+
+/// Parks one owner question through the production host and waits until the store lists it.
+///
+/// Returns the runtime-minted request id and the host task, which stays parked until the test
+/// answers or expires the question.
+///
+/// The id is selected as the one that was NOT already waiting, snapshotted before the spawn.
+/// `wait_until` runs its FIRST probe before the spawned task has been polled at all, so on a
+/// current-thread runtime `.last()` would hand back a question that was already live — which is
+/// exactly what the history test does (it keeps a sentinel parked). Answering that sentinel would
+/// settle the wrong task and leave the newly parked question waiting forever.
+async fn park_action(
+    fixture: &Fixture,
+    host: &Arc<StoreActionHost>,
+    session_id: &str,
+    question: Value,
+) -> (String, tokio::task::JoinHandle<Result<Value, String>>) {
+    let before: Vec<String> = fixture
+        .waiting_actions(session_id)
+        .into_iter()
+        .map(|row| row.request.request_id)
+        .collect();
+
+    let waiting = {
+        let host = Arc::clone(host);
+        tokio::spawn(async move { host.request(question).await })
+    };
+
+    let request_id = fixture
+        .wait_until("the new owner question to be listed", || {
+            fixture
+                .waiting_actions(session_id)
+                .into_iter()
+                .map(|row| row.request.request_id)
+                .find(|request_id| !before.contains(request_id))
+        })
+        .await;
+
+    (request_id, waiting)
+}
+
+/// Answers one parked question with free text through the STORE door (not the HTTP route), which is
+/// the in-process path `StoreActionHost` serves.
+fn answer_with_custom(
+    store: &Store,
+    session_id: &str,
+    request_id: &str,
+    text: &str,
+) -> Result<(), ApiError> {
+    let mut inner = store.lock();
+
+    store
+        .answer_action(
+            &mut inner,
+            session_id,
+            request_id,
+            &ActionChoiceInput::Custom {
+                text: text.to_owned(),
+            },
+        )
+        .map(|_outcome| ())
+}
+
+/// D9: a free-text answer is capped at TS's `ACTION_REQUEST_LIMITS.customTextMax` (4,000) on the
+/// STORE door, counted in UTF-16 code units exactly like the question bounds.
+///
+/// The old store only trimmed and rejected empty text, so a ~1 MB answer (still under
+/// `MAX_BODY_BYTES`) was accepted and later made the batch `{answers:[...]}` document exceed
+/// `ACTION_BATCH_RESULT_BUDGET_BYTES`; `tools/result.rs` refuses a JSON document WHOLE, which would
+/// drop every answer in the batch. Rejecting here is what keeps a multi-KB answer out of that
+/// document.
+#[tokio::test]
+async fn a_custom_action_answer_is_capped_at_the_typescript_limit() {
+    let fixture = Fixture::with_scripts("action-custom-cap", Vec::new());
+    let store = &fixture.store;
+    let id = fixture.session(None).await;
+    let host = Arc::new(StoreActionHost::new(
+        store.inner_arc(),
+        store.hub_arc(),
+        &id,
+        "turn-cap",
+        None,
+        "instruct",
+    ));
+    let question = || {
+        json!({
+            "question": "Anything else?",
+            "recommended": "yes",
+            "options": [
+                {"id": "yes", "label": "Yes"},
+                {"id": "no", "label": "No"},
+            ],
+        })
+    };
+
+    // ---- 4,001 characters is the exact boundary+1, with TS's sentence. ----
+    let (request_id, waiting) = park_action(&fixture, &host, &id, question()).await;
+    let error = answer_with_custom(store, &id, &request_id, &"x".repeat(4_001))
+        .expect_err("4,001 characters is over the cap");
+    assert_eq!(
+        refused(error),
+        (
+            400,
+            "actionRequest.choice.text is 4001 characters; the maximum is 4000.".to_owned()
+        )
+    );
+    assert_eq!(
+        fixture.waiting_actions(&id).len(),
+        1,
+        "a rejected answer leaves the question live"
+    );
+
+    // The count is UTF-16 code units: 2,001 astral characters are 4,002 code units and refused,
+    // even though Rust sees only 2,001 `char`s.
+    let emoji = "😀".repeat(2_001);
+    let error = answer_with_custom(store, &id, &request_id, &emoji)
+        .expect_err("4,002 UTF-16 code units is over the cap");
+    assert_eq!(
+        refused(error),
+        (
+            400,
+            "actionRequest.choice.text is 4002 characters; the maximum is 4000.".to_owned()
+        )
+    );
+
+    // The D9 shape itself: a ~100 KB answer is rejected instead of entering the batch document.
+    let huge = "v".repeat(100_000);
+    let error = answer_with_custom(store, &id, &request_id, &huge)
+        .expect_err("a 100 KB answer is far over the cap");
+    assert_eq!(
+        refused(error),
+        (
+            400,
+            "actionRequest.choice.text is 100000 characters; the maximum is 4000.".to_owned()
+        )
+    );
+
+    // ---- exactly 4,000 ASCII characters is ACCEPTED and recorded verbatim. ----
+    let exact = "x".repeat(4_000);
+    answer_with_custom(store, &id, &request_id, &exact).expect("exactly 4,000 is accepted");
+    let answered = waiting
+        .await
+        .expect("the host task ran")
+        .expect("the question is answered");
+    let answer: HarnessActionAnswer =
+        serde_json::from_value(answered).expect("the promise payload is the recorded answer");
+    assert_eq!(
+        answer.choice,
+        typecrate_harness::contract::HarnessActionChoice::Custom {
+            text: exact.clone()
+        }
+    );
+    // ---- exactly 4,000 UTF-16 code units of astral text is also accepted (2,000 emoji). ----
+    let (request_id, waiting) = park_action(&fixture, &host, &id, question()).await;
+    let astral = "😀".repeat(2_000);
+    answer_with_custom(store, &id, &request_id, &astral)
+        .expect("4,000 UTF-16 code units is exactly the cap");
+    let answered = waiting
+        .await
+        .expect("the host task ran")
+        .expect("the question is answered");
+    let answer: HarnessActionAnswer =
+        serde_json::from_value(answered).expect("the promise payload is the recorded answer");
+    assert_eq!(
+        answer.choice,
+        typecrate_harness::contract::HarnessActionChoice::Custom { text: astral }
+    );
+}
+
+/// D11: the bounded completed history keeps the NEWEST 64 settled entries (TS shifts the oldest id
+/// out of its FIFO), preserves live questions, and `list_actions` computes `total`/`truncated` from
+/// the live/settled split (D14).
+#[tokio::test]
+async fn the_completed_action_history_keeps_the_newest_sixty_four() {
+    let fixture = Fixture::with_scripts("action-history", Vec::new());
+    let store = &fixture.store;
+    let id = fixture.session(None).await;
+    let host = Arc::new(StoreActionHost::new(
+        store.inner_arc(),
+        store.hub_arc(),
+        &id,
+        "turn-history",
+        None,
+        "instruct",
+    ));
+    let question = |ordinal: usize| {
+        json!({
+            "question": format!("Question {ordinal}?"),
+            "recommended": "yes",
+            "options": [
+                {"id": "yes", "label": "Yes"},
+                {"id": "no", "label": "No"},
+            ],
+        })
+    };
+
+    // A live sentinel stays parked through the whole run: pruning history must never touch it.
+    let (sentinel_id, sentinel_task) = park_action(&fixture, &host, &id, question(0)).await;
+
+    let mut answered_ids: Vec<String> = Vec::new();
+
+    for ordinal in 0..65 {
+        let (request_id, waiting) = park_action(&fixture, &host, &id, question(ordinal + 1)).await;
+        answer_with_custom(store, &id, &request_id, &format!("answer-{ordinal}"))
+            .expect("the test answer is inside the cap");
+        waiting
+            .await
+            .expect("the host task ran")
+            .expect("the question is answered");
+        answered_ids.push(request_id);
+
+        if ordinal == 63 {
+            // Exactly 64 settled entries: still the whole window, nothing omitted, and the live
+            // sentinel is the ONLY pending row.
+            let inner = store.lock();
+            let state = inner.session(&id).expect("the session");
+            let list =
+                store.list_actions(state, &query(&[("completed", "1")]), store.revision_of(&id));
+
+            assert_eq!(list.completed.len(), 64);
+            assert_eq!(
+                list.completed[0].request.request_id, answered_ids[0],
+                "at the boundary the FIRST settled entry is still inside the window"
+            );
+            assert_eq!(
+                list.completed[63].request.request_id, answered_ids[63],
+                "and the newest settled entry is the last row"
+            );
+            assert_eq!(
+                list.total, 1,
+                "D14: `total` counts the live sentinel, not the 64 settled entries"
+            );
+            assert!(!list.truncated);
+        }
+    }
+
+    // The 65th answer drops the OLDEST settled entry (the one answered first), never the newest.
+    // The read is scoped in a block: `store.lock()` is a `std::sync::Mutex`, so its guard must be
+    // OUT OF SCOPE before the sentinel's `await` below (clippy's `await_holding_lock` is scope-based
+    // and a textual `drop` in the same scope does not satisfy it).
+    {
+        let inner = store.lock();
+        let state = inner.session(&id).expect("the session");
+        let list = store.list_actions(state, &query(&[("completed", "1")]), store.revision_of(&id));
+
+        assert_eq!(list.completed.len(), 64);
+        assert_eq!(
+            list.completed[0].request.request_id, answered_ids[1],
+            "the oldest settled entry fell out of the newest-64 window"
+        );
+        assert_eq!(
+            list.completed[63].request.request_id, answered_ids[64],
+            "the answer that just settled is retained"
+        );
+        assert_eq!(list.completed.len(), answered_ids.len() - 1);
+        assert!(
+            !list
+                .completed
+                .iter()
+                .any(|row| row.request.request_id == answered_ids[0]),
+            "the first answer is gone"
+        );
+        assert_eq!(list.total, 1, "the live sentinel is still live");
+        assert!(
+            list.truncated,
+            "one settled entry has fallen out of the newest-64 window, so the history the caller \
+             received is incomplete"
+        );
+        assert_eq!(
+            list.pending
+                .iter()
+                .map(|row| row.request.request_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![sentinel_id.as_str()],
+            "pruning history preserves the live question"
+        );
+
+        // Without `?completed=`, the history is empty and `truncated` is FALSE: the flag is meaningful
+        // only when the caller asked for the history.
+        let bare = store.list_actions(state, &Query::new(), store.revision_of(&id));
+        assert!(bare.completed.is_empty());
+        assert!(!bare.truncated);
+        assert_eq!(bare.total, 1);
+        assert_eq!(bare.pending.len(), 1);
+    }
+
+    answer_with_custom(store, &id, &sentinel_id, "sentinel done").expect("the sentinel answers");
+    sentinel_task
+        .await
+        .expect("the host task ran")
+        .expect("the sentinel is answered");
+}
+
+/// C1: the completed history is ordered by SETTLEMENT time, not by opening time. TS pushes an id
+/// into `completedActions` when the question settles (`sessions.ts:3741-3745`), so the reference's
+/// own second-then-first batch answer must report the FIRST answer as the older entry.
+#[tokio::test]
+async fn questions_report_the_order_they_settled_not_the_order_they_opened() {
+    let fixture = Fixture::with_scripts("action-settlement-basic", Vec::new());
+    let store = &fixture.store;
+    let id = fixture.session(None).await;
+    let host = Arc::new(StoreActionHost::new(
+        store.inner_arc(),
+        store.hub_arc(),
+        &id,
+        "turn-settlement",
+        None,
+        "instruct",
+    ));
+    let question = |ordinal: usize| {
+        json!({
+            "question": format!("Question {ordinal}?"),
+            "recommended": "yes",
+            "options": [
+                {"id": "yes", "label": "Yes"},
+                {"id": "no", "label": "No"},
+            ],
+        })
+    };
+
+    // Three questions open in order 1,2,3 and settle in order 1,3,2: q2 is the NEWEST settlement
+    // even though it is not the newest opening.
+    let (q1, task1) = park_action(&fixture, &host, &id, question(1)).await;
+    let (q2, task2) = park_action(&fixture, &host, &id, question(2)).await;
+    let (q3, task3) = park_action(&fixture, &host, &id, question(3)).await;
+
+    for (request_id, task) in [
+        (q1.as_str(), task1),
+        (q3.as_str(), task3),
+        (q2.as_str(), task2),
+    ] {
+        answer_with_custom(store, &id, request_id, "settled")
+            .expect("the answer is inside the cap");
+        task.await
+            .expect("the host task ran")
+            .expect("the question is answered");
+    }
+
+    let (newest_two, whole_window) = {
+        let inner = store.lock();
+        let state = inner.session(&id).expect("the session");
+        (state.completed_actions(2), state.completed_actions(3))
+    };
+    assert_eq!(
+        newest_two
+            .iter()
+            .map(|row| row.request.request_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![q3.as_str(), q2.as_str()],
+        "completed_actions(2) is the newest two SETTLEMENTS, oldest-first: q3 then q2"
+    );
+    assert_eq!(
+        whole_window
+            .iter()
+            .map(|row| row.request.request_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![q1.as_str(), q3.as_str(), q2.as_str()],
+        "the whole window is settlement order, not opening order"
+    );
+
+    // Live rows are unaffected: answering a MIDDLE question removes it without reordering the
+    // survivors (they keep OPENING order, which is what the action list must show).
+    let (l1, task_l1) = park_action(&fixture, &host, &id, question(4)).await;
+    let (l2, task_l2) = park_action(&fixture, &host, &id, question(5)).await;
+    let (l3, task_l3) = park_action(&fixture, &host, &id, question(6)).await;
+
+    answer_with_custom(store, &id, &l2, "middle").expect("the middle question answers");
+    task_l2
+        .await
+        .expect("the host task ran")
+        .expect("the middle question settled");
+
+    assert_eq!(
+        fixture
+            .waiting_actions(&id)
+            .iter()
+            .map(|row| row.request.request_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![l1.as_str(), l3.as_str()],
+        "removing a settled middle row must not reorder the live questions"
+    );
+
+    let after = {
+        let inner = store.lock();
+        let state = inner.session(&id).expect("the session");
+        state.completed_actions(4)
+    };
+    assert_eq!(
+        after
+            .iter()
+            .map(|row| row.request.request_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![q1.as_str(), q3.as_str(), q2.as_str(), l2.as_str()],
+        "the newest settlement is appended at the end of the history"
+    );
+
+    for (request_id, task) in [(l1.as_str(), task_l1), (l3.as_str(), task_l3)] {
+        answer_with_custom(store, &id, request_id, "done").expect("the question answers");
+        task.await
+            .expect("the host task ran")
+            .expect("the question is answered");
+    }
+}
+
+/// C1 at the pruning boundary: a question that OPENED first but SETTLED last must survive, and the
+/// question that SETTLED first must be pruned even though it opened second. Opening-order history
+/// treated the first-opened row as the oldest and dropped it immediately.
+#[tokio::test]
+async fn non_monotonic_settlement_keeps_the_newest_settlements() {
+    let fixture = Fixture::with_scripts("action-settlement-boundary", Vec::new());
+    let store = &fixture.store;
+    let id = fixture.session(None).await;
+    let host = Arc::new(StoreActionHost::new(
+        store.inner_arc(),
+        store.hub_arc(),
+        &id,
+        "turn-boundary",
+        None,
+        "instruct",
+    ));
+    let question = |ordinal: usize| {
+        json!({
+            "question": format!("Question {ordinal}?"),
+            "recommended": "yes",
+            "options": [
+                {"id": "yes", "label": "Yes"},
+                {"id": "no", "label": "No"},
+            ],
+        })
+    };
+
+    // Wave 1: six questions open; the FIRST stays parked, the other five settle in opening order.
+    // The first-OPENED question therefore becomes the LAST SETTLEMENT of the whole test.
+    let mut wave: Vec<(String, tokio::task::JoinHandle<Result<Value, String>>)> = Vec::new();
+    for ordinal in 0..6 {
+        wave.push(park_action(&fixture, &host, &id, question(ordinal)).await);
+    }
+    let mut wave = wave.into_iter();
+    let (first_opened, first_task) = wave.next().expect("the parked first question");
+    let (second_opened, second_task) = wave.next().expect("the parked second question");
+
+    let mut settlement_order: Vec<String> = Vec::new();
+
+    answer_with_custom(store, &id, &second_opened, "settled first")
+        .expect("the answer is inside the cap");
+    second_task
+        .await
+        .expect("the host task ran")
+        .expect("the question is answered");
+    settlement_order.push(second_opened.clone());
+
+    for (request_id, task) in wave {
+        answer_with_custom(store, &id, &request_id, "settled").expect("inside the cap");
+        task.await
+            .expect("the host task ran")
+            .expect("the question is answered");
+        settlement_order.push(request_id);
+    }
+
+    // Twelve waves of five: sixty more settlements, all LATER than the first five.
+    for wave_index in 0..12 {
+        let mut pool: Vec<(String, tokio::task::JoinHandle<Result<Value, String>>)> = Vec::new();
+        for ordinal in 0..5 {
+            pool.push(
+                park_action(
+                    &fixture,
+                    &host,
+                    &id,
+                    question(100 + wave_index * 5 + ordinal),
+                )
+                .await,
+            );
+        }
+        for (request_id, task) in pool {
+            answer_with_custom(store, &id, &request_id, "settled").expect("inside the cap");
+            task.await
+                .expect("the host task ran")
+                .expect("the question is answered");
+            settlement_order.push(request_id);
+        }
+    }
+
+    assert_eq!(settlement_order.len(), 65);
+    assert_eq!(
+        settlement_order[0], second_opened,
+        "the second-opened question settled first, so it is the oldest settlement"
+    );
+
+    let (window, pruned) = {
+        let inner = store.lock();
+        let state = inner.session(&id).expect("the session");
+        (state.completed_actions(64), state.pruned_actions)
+    };
+    assert_eq!(
+        pruned, 1,
+        "65 settlements exceed the 64-entry window by exactly one"
+    );
+    assert_eq!(window.len(), 64);
+    assert_eq!(
+        window[0].request.request_id, settlement_order[1],
+        "the earliest settlement was pruned, and the window starts at the second"
+    );
+    assert_eq!(
+        window[63].request.request_id,
+        *settlement_order.last().expect("the newest settlement"),
+        "the newest settlement is the last row"
+    );
+    assert!(
+        !window
+            .iter()
+            .any(|row| row.request.request_id == second_opened),
+        "the earliest settlement is gone"
+    );
+
+    // The first-OPENED question settles LAST: it must be the NEWEST row, not the oldest.
+    answer_with_custom(store, &id, &first_opened, "settled last")
+        .expect("the deferred answer is inside the cap");
+    first_task
+        .await
+        .expect("the host task ran")
+        .expect("the question is answered");
+
+    let (window, pruned) = {
+        let inner = store.lock();
+        let state = inner.session(&id).expect("the session");
+        (state.completed_actions(64), state.pruned_actions)
+    };
+    assert_eq!(
+        window[63].request.request_id, first_opened,
+        "the question that opened first but settled last is the newest entry"
+    );
+    assert_eq!(pruned, 2, "the next-earliest settlement was pruned");
+    assert_eq!(window.len(), 64);
+}
+
+/// C2: an expiry is a SETTLEMENT, so it must be bounded and counted exactly like an answer. Without
+/// the prune, a session whose questions only ever EXPIRE could exceed the 64-entry window while
+/// `ActionList::truncated` stayed false and `completed_actions(64)` silently omitted rows.
+#[tokio::test]
+async fn expiring_sixty_five_questions_prunes_and_reports_truncated() {
+    let fixture = Fixture::with_scripts("action-expiry-history", Vec::new());
+    let store = &fixture.store;
+    let id = fixture.session(None).await;
+    let host = Arc::new(StoreActionHost::new(
+        store.inner_arc(),
+        store.hub_arc(),
+        &id,
+        "turn-expiry",
+        None,
+        "instruct",
+    ));
+    let question = |ordinal: usize| {
+        json!({
+            "question": format!("Question {ordinal}?"),
+            "recommended": "yes",
+            "options": [
+                {"id": "yes", "label": "Yes"},
+                {"id": "no", "label": "No"},
+            ],
+        })
+    };
+
+    // The live cap is ten, so the history is filled in waves: 6 x 10 + 5 = 65 expiries.
+    let mut expired_ids: Vec<String> = Vec::new();
+    for wave in 0..7 {
+        let count = if wave == 6 { 5 } else { 10 };
+        let mut tasks: Vec<(String, tokio::task::JoinHandle<Result<Value, String>>)> = Vec::new();
+        for ordinal in 0..count {
+            tasks.push(park_action(&fixture, &host, &id, question(wave * 10 + ordinal)).await);
+        }
+
+        let expired = {
+            let mut inner = store.lock();
+            let state = inner.session_mut(&id).expect("the session");
+            state.expire_actions(
+                typecrate_harness::store::session::ACTION_RUN_ENDED_MESSAGE,
+                None,
+            )
+        };
+        assert_eq!(expired.len(), count);
+        for (_, task) in tasks {
+            assert!(
+                task.await.expect("the host task ran").is_err(),
+                "an expired question rejects the parked promise"
+            );
+        }
+        expired_ids.extend(expired);
+    }
+
+    assert_eq!(expired_ids.len(), 65);
+
+    let (list, pruned) = {
+        let inner = store.lock();
+        let state = inner.session(&id).expect("the session");
+        (
+            store.list_actions(state, &query(&[("completed", "1")]), store.revision_of(&id)),
+            state.pruned_actions,
+        )
+    };
+
+    assert_eq!(list.total, 0, "no question is live");
+    assert!(list.pending.is_empty());
+    assert_eq!(
+        pruned, 1,
+        "the expiry path dropped one row and counted it, with no answer involved"
+    );
+    assert!(list.truncated, "the oldest expiry fell out of the window");
+    assert_eq!(list.completed.len(), 64);
+    assert_eq!(
+        list.completed[0].request.request_id, expired_ids[1],
+        "the window starts at the second-oldest EXPIRY"
+    );
+    assert_eq!(
+        list.completed[63].request.request_id, expired_ids[64],
+        "the newest expiry is retained"
+    );
+
+    // The counter describes the history, so a RESET clears it with the history it describes.
+    store
+        .reset_session(&id)
+        .await
+        .expect("the idle session resets");
+    let (pruned, truncated) = {
+        let inner = store.lock();
+        let state = inner.session(&id).expect("the session");
+        (
+            state.pruned_actions,
+            store
+                .list_actions(state, &query(&[("completed", "1")]), store.revision_of(&id))
+                .truncated,
+        )
+    };
+    assert_eq!(pruned, 0, "a reset zeroes the dropped-history counter");
+    assert!(!truncated);
+}
+
+/// D12: the live-question cap is SESSION-wide (`sessions.ts:3604`), so two turns/runs in one
+/// session share one budget instead of getting ten slots each.
+#[tokio::test]
+async fn the_live_action_cap_is_session_wide_across_runs() {
+    let fixture = Fixture::with_scripts("action-cap-session", Vec::new());
+    let store = &fixture.store;
+    let id = fixture.session(None).await;
+    let first = Arc::new(StoreActionHost::new(
+        store.inner_arc(),
+        store.hub_arc(),
+        &id,
+        "turn-one",
+        None,
+        "instruct",
+    ));
+    let second = Arc::new(StoreActionHost::new(
+        store.inner_arc(),
+        store.hub_arc(),
+        &id,
+        "turn-two",
+        None,
+        "instruct",
+    ));
+    let question = |ordinal: usize| {
+        json!({
+            "question": format!("Question {ordinal}?"),
+            "recommended": "yes",
+            "options": [
+                {"id": "yes", "label": "Yes"},
+                {"id": "no", "label": "No"},
+            ],
+        })
+    };
+
+    let mut tasks = Vec::new();
+    for ordinal in 0..5 {
+        let host = Arc::clone(&first);
+        let question = question(ordinal);
+        tasks.push(tokio::spawn(async move { host.request(question).await }));
+    }
+    for ordinal in 5..10 {
+        let host = Arc::clone(&second);
+        let question = question(ordinal);
+        tasks.push(tokio::spawn(async move { host.request(question).await }));
+    }
+
+    fixture
+        .wait_until("ten session-wide questions to be parked", || {
+            (fixture.waiting_actions(&id).len() == 10).then_some(())
+        })
+        .await;
+
+    let rows = fixture.waiting_actions(&id);
+    assert_eq!(
+        rows.iter().filter(|row| row.turn_id == "turn-one").count(),
+        5
+    );
+    assert_eq!(
+        rows.iter().filter(|row| row.turn_id == "turn-two").count(),
+        5
+    );
+
+    // The eleventh live question is refused whichever run asks it: the cap is the session's.
+    assert_eq!(
+        second
+            .request(question(10))
+            .await
+            .expect_err("the session has no free slot"),
+        "This session already has 10 unanswered action requests; answer one before asking another."
+    );
+
+    let expired = {
+        let mut inner = store.lock();
+        let state = inner.session_mut(&id).expect("the session");
+
+        state.expire_actions(store::session::ACTION_RUN_ENDED_MESSAGE, None)
+    };
+    assert_eq!(expired.len(), 10);
+
+    for task in tasks {
+        assert!(
+            task.await
+                .expect("the run's task")
+                .expect_err("an expiry is a failure")
+                .contains("The run ended"),
+            "each parked question expired with the run-ended sentence"
+        );
+    }
+}
+
+/// D15: the closed-reason classifier matches the stable message constants EXACTLY. The old
+/// substring test misread "The wait extended past the deadline." as `ended` because
+/// "extended" contains "ended".
+#[test]
+fn the_action_closed_reason_matches_the_stable_messages_exactly() {
+    use typecrate_harness::store::actions::action_closed_reason;
+    use typecrate_harness::store::session::{
+        ACTION_CANCELLED_MESSAGE, ACTION_RUN_ENDED_MESSAGE, ACTION_SESSION_GONE_MESSAGE,
+    };
+
+    assert_eq!(action_closed_reason(ACTION_CANCELLED_MESSAGE), "cancelled");
+    assert_eq!(action_closed_reason(ACTION_RUN_ENDED_MESSAGE), "ended");
+    assert_eq!(
+        action_closed_reason(ACTION_SESSION_GONE_MESSAGE),
+        "expired",
+        "a removed session is the contract's expired case, not `cancelled`/`ended`"
+    );
+
+    assert_eq!(
+        action_closed_reason("The wait extended past the deadline."),
+        "expired",
+        "`extended` must not classify as `ended`"
+    );
+    assert_eq!(
+        action_closed_reason("cancel"),
+        "expired",
+        "a loose phrase is not the cancellation constant"
+    );
+    assert_eq!(
+        action_closed_reason("The run ended."),
+        "expired",
+        "only the exact stable constant maps to `ended`"
+    );
+}
+
+/// D16: publishing `action.opened` OUTSIDE the store guard lets a listener re-enter the store.
+///
+/// Before the move, the publisher held `StoreInner`'s non-reentrant `std::sync::Mutex` while
+/// `EventHub::fan_out` called the listener synchronously, so any listener that read the store
+/// deadlocked the host request (and every other store caller) forever.
+#[tokio::test]
+async fn an_action_opened_listener_may_reenter_the_store() {
+    let fixture = Fixture::with_scripts("action-listener-lock", Vec::new());
+    let store = &fixture.store;
+    let id = fixture.session(None).await;
+
+    let entered = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&entered);
+    let inner = store.inner_arc();
+    let _subscription = store.hub().subscribe(Arc::new(
+        move |event: &typecrate_harness::events::HubEvent| {
+            if event.kind != "action.opened" {
+                return;
+            }
+
+            // The regression: this lock is the listener's re-entry into the store. Holding the
+            // publisher's guard here would deadlock this thread, so the frame would never finish
+            // and the parked question would never be listed.
+            let guard = inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            drop(guard);
+            seen.fetch_add(1, Ordering::SeqCst);
+        },
+    ));
+
+    let host = Arc::new(StoreActionHost::new(
+        store.inner_arc(),
+        store.hub_arc(),
+        &id,
+        "turn-listener",
+        None,
+        "instruct",
+    ));
+    let waiting = tokio::spawn(host.request(json!({
+        "question": "Ship it?",
+        "recommended": "yes",
+        "options": [
+            {"id": "yes", "label": "Yes"},
+            {"id": "no", "label": "No"},
+        ],
+    })));
+
+    let observed = tokio::time::timeout(Duration::from_secs(2), async {
+        fixture
+            .wait_until("the listener to re-enter the store", || {
+                (entered.load(Ordering::SeqCst) == 1).then_some(())
+            })
+            .await;
+    })
+    .await;
+
+    assert!(
+        observed.is_ok(),
+        "the action.opened listener deadlocked against the store guard"
+    );
+
+    let request_id = fixture
+        .waiting_actions(&id)
+        .first()
+        .map(|row| row.request.request_id.clone())
+        .expect("the question is listed after the frame");
+    answer_with_custom(store, &id, &request_id, "ship it").expect("the question answers");
+    waiting
+        .await
+        .expect("the host task ran")
+        .expect("the question is answered");
+}
+
+/// C7: the `action.opened` revision is CAPTURED at bump time, so a frame whose publish is deferred
+/// (D16 moved it outside the store guard) reports the number ITS mutation produced rather than a
+/// later writer's. The frame ORDER is deliberately not asserted: the second publisher legitimately
+/// fans out while the first is suspended inside the listener, which is the documented residual.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_action_opened_frame_reports_the_revision_its_own_bump_produced() {
+    use std::sync::mpsc;
+
+    let fixture = Fixture::with_scripts("action-revision-capture", Vec::new());
+    let store = &fixture.store;
+    let id = fixture.session(None).await;
+
+    let frames: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let frames_cb = Arc::clone(&frames);
+
+    // The FIRST `action.opened` frame parks inside the listener until the test releases it; the
+    // second frames pass through. `entered` tells the test that the first publish is in flight.
+    let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_slot: Arc<Mutex<Option<mpsc::Receiver<()>>>> =
+        Arc::new(Mutex::new(Some(release_rx)));
+    let first = Arc::new(AtomicBool::new(true));
+
+    let _subscription = store.hub().subscribe(Arc::new(
+        move |event: &typecrate_harness::events::HubEvent| {
+            if event.kind != "action.opened" {
+                return;
+            }
+
+            let request_id = event.payload["action"]["request"]["requestId"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let revision = event.revisions.first().map_or(0, |record| record.revision);
+            frames_cb
+                .lock()
+                .expect("the frame log")
+                .push((request_id, revision));
+
+            if first.swap(false, Ordering::SeqCst) {
+                let _ = entered_tx.send(());
+                let receiver = release_slot.lock().expect("the release slot").take();
+                if let Some(receiver) = receiver {
+                    // Bounded so a broken test cannot wedge the worker thread forever.
+                    let _ = receiver.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        },
+    ));
+
+    let host = Arc::new(StoreActionHost::new(
+        store.inner_arc(),
+        store.hub_arc(),
+        &id,
+        "turn-revision",
+        None,
+        "instruct",
+    ));
+    let question = |ordinal: usize| {
+        json!({
+            "question": format!("Question {ordinal}?"),
+            "recommended": "yes",
+            "options": [
+                {"id": "yes", "label": "Yes"},
+                {"id": "no", "label": "No"},
+            ],
+        })
+    };
+
+    let first_task = {
+        let host = Arc::clone(&host);
+        let question = question(0);
+        tokio::spawn(async move { host.request(question).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("the first action.opened frame enters the listener")
+        .expect("the listener channel stays open");
+
+    // The second question parks and advances the session's `actions` counter to 2 while the first
+    // frame is still suspended inside the listener. A publish that RE-READ the counter here would
+    // report 2 on the first frame.
+    let second_task = {
+        let host = Arc::clone(&host);
+        let question = question(1);
+        tokio::spawn(async move { host.request(question).await })
+    };
+    fixture
+        .wait_until("both questions to be listed", || {
+            (fixture.waiting_actions(&id).len() == 2).then_some(())
+        })
+        .await;
+    assert_eq!(
+        store.hub().revision("actions", Some(&id)),
+        2,
+        "the second question bumped the counter while the first publish was suspended"
+    );
+
+    release_tx.send(()).expect("the first publish is released");
+
+    let waiting: Vec<String> = fixture
+        .waiting_actions(&id)
+        .into_iter()
+        .map(|row| row.request.request_id)
+        .collect();
+    for request_id in &waiting {
+        answer_with_custom(store, &id, request_id, "ok").expect("the question answers");
+    }
+    first_task
+        .await
+        .expect("the host task ran")
+        .expect("the first question is answered");
+    second_task
+        .await
+        .expect("the host task ran")
+        .expect("the second question is answered");
+
+    let recorded = frames.lock().expect("the frame log").clone();
+    assert_eq!(recorded.len(), 2, "one action.opened frame per question");
+    assert_eq!(
+        recorded[0].1, 1,
+        "the deferred first frame reports the revision ITS bump produced, not the later 2"
+    );
+    assert_eq!(recorded[1].1, 2);
+    assert_ne!(recorded[0].0, recorded[1].0);
 }
 
 // ---------------------------------------------------------------------------

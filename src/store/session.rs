@@ -587,6 +587,9 @@ impl SessionStore {
             // answered or expired one is the completed list `completed_actions(limit)` projects.
             state.pending_actions.clear();
             state.answered_actions = 0;
+            // The history this counter describes is gone too: after a reset there is no omitted
+            // completed list to report (`ActionList::truncated` starts false again).
+            state.pruned_actions = 0;
             state.record.turns.clear();
             state.record.queue.clear();
             state.record.thread_labels = None;
@@ -990,6 +993,9 @@ impl SessionStore {
             rebuilt.lanes = current.lanes;
             rebuilt.pending_actions = current.pending_actions;
             rebuilt.answered_actions = current.answered_actions;
+            // The dropped-history count belongs to the live session, not the record it was rebuilt
+            // from, so a rollback keeps reporting the same truncated history.
+            rebuilt.pruned_actions = current.pruned_actions;
             // The credential is not in the record by design, so a rollback that rebuilt the state from
             // one would otherwise silently drop the session's own endpoint key.
             rebuilt.provider_key = current.provider_key;

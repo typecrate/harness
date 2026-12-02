@@ -643,18 +643,29 @@ expires that conversation's unanswered action requests, and checkpoints before i
   `RH10`.
 * `pending_action_count` is the ENTRY count (`api-reads.ts:257` `pendingActions.size`), so an answered
   question keeps counting until it is pruned; the live list is `list_actions`'s `pending`.
+* The settled history keeps the NEWEST `COMPLETED_TASK_LIMIT` (64) entries - `prune_actions` drops the
+  OLDEST, mirroring `rememberCompletedAction`'s `shift()` (`sessions.ts:3738-3759`) - and
+  `completed_actions(limit)` answers with the newest `limit`, oldest-first. Because the vector is
+  capped AT 64, `ActionList::truncated` cannot be `settled > 64` (always false); it reads
+  `SessionState::pruned_actions`, the running count of entries that fell out of the window.
 * The action host mints its own `requestId` and REPLACES a submitted one (`types/index.ts:865`); the
-  cap is ten waiting questions per run (also the `actionRequest` batch ceiling, so a full 10-question
-  call can park every entry), and the resolved promise payload is the recorded
-  `HarnessActionAnswer` verbatim for the LEGACY single form. The batch form `{questions:[...]}` fans
-  out to N normal single-question requests and answers the model with the compact
-  `{answers:[requestId, answeredBy, choice]}` array instead; that result is delivered against the
-  action-batch budget (64 KiB) because ten 4,000-character custom answers exceed the ordinary 32 KiB
-  per-result cap. The batch is the only way to have more than one live owner question per run on
-  this build's sequentially executed turn loop. The reserved CALL-LEVEL `async` boolean is accepted
-  and stripped before the exact-key validator (TS accepts it on `actionRequest`), but this crate has
-  no background tool-call mode, so the switch is ignored and the call always runs inline; a
-  non-boolean is a readable type refusal, and every other undeclared key stays rejected.
+  cap is ten LIVE waiting questions per SESSION (`sessions.ts:3604`, also the `actionRequest` batch
+  ceiling, so a full 10-question call can park every entry) - all runs/turns share it. The resolved
+  host-promise payload is the recorded `HarnessActionAnswer` verbatim, but the TOOL result is TS's
+  model-facing projection: `{requestId, answeredBy, choice}` for the LEGACY single form (the option
+  label/description resolved from the question, never `source`/`branchId`), and the compact
+  `{answers:[{index, requestId, answeredBy, choice}]}` array for the batch form (`index` 1-based
+  and FIRST, matching TS's literal key order; descriptions omitted). That batch result is delivered against the action-batch budget (320 KiB of model payload, C3)
+  because ten 4,000-character custom answers exceed the ordinary 32 KiB per-result cap. A custom
+  answer is capped at 4,000 UTF-16 code units on BOTH answer doors (`src/action_wire.rs`
+  `ACTION_CUSTOM_TEXT_MAX`), so an oversized answer is a 400 instead of a batch document the
+  budget must refuse whole. The batch is the only way to have more than one live owner question per
+  run on this build's sequentially executed turn loop. The reserved CALL-LEVEL `async` boolean is
+  accepted and stripped before the exact-key validator (TS accepts it on `actionRequest`), but this
+  crate has no background tool-call mode, so the switch is ignored and the call always runs inline;
+  a non-boolean is a readable type refusal, and every other undeclared key stays rejected. The
+  strict question validator (`src/action_wire.rs`) is shared by the model tool path, the host seam
+  and the answer route, so those three cannot drift.
 * `reset_session` refuses with its own sentence while a run or a backlog exists; the shared busy
   sentence is used by exactly two verbs (`agents.rs:174`, `threads.rs:376`), and a declarative PATCH
   lands during a run. `delete_thread` states the specific "still has live work" refusal first.
@@ -1758,12 +1769,13 @@ the LEGACY array" bullet, T5c's "T6's seam" sentence, and T6's shutdown deviatio
    `https://deep.example` no longer reports the deployment's URL. `Store::provider_of` and
    `Store::session_resource` now take `(inner, state)` (`store/session.rs:887`) because the host view
    they consult is a field of the same guard.
-3. **The question channel reaches the wire** (`store/actions.rs:610-690`). `StoreActionHost::request`
-   records the entry, projects the ONE ready-to-answer row through the same `read::pending_action_row_of`
-   the REST read uses, bumps `actions`, and publishes `action.opened` addressed at
-   `("actions", session_id)` - the payload field is `action`, and a question that vanished between the
-   push and the read answers `action.closed{reason:"ended"}` instead of an empty `action.opened`
-   (`api.ts:1105-1125`).
+3. **The question channel reaches the wire** (`store/actions.rs`, `StoreActionHost::request`). The
+   entry and the `actions` bump happen under the store guard; the publish happens AFTER the guard is
+   dropped (D16), so a listener that re-enters the store cannot deadlock, while the payload is still
+   the just-inserted row projected through `read::pending_action_row_of` and the bump still precedes
+   the frame. `action.opened` is addressed at `("actions", session_id)` with payload field `action`;
+   a question that vanished between the push and the read answers `action.closed{reason:"ended"}`
+   instead of an empty `action.opened` (`api.ts:1105-1125`).
 4. **Live display ops carry the snapshot's section ids** (`projector.rs:2070` `section_wire_id`,
    `:2090` `stamp_turn_identity`, `:2127` `stamp_display_ops`; called from `store/mod.rs` `record_event`
    and from `store/read.rs:739-743`). The projector mints per-turn-local ids (`s1`); the REST display doc

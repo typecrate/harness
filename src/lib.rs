@@ -86,6 +86,10 @@ pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// The ONE `actionRequest` wire gate (`core/action.ts`): the strict question parser, the answer
+/// custom-text bound and the `ACTION_REQUEST_LIMITS` numbers. Shared by `tools`, `store::actions`
+/// and `api::actions` so the three validators cannot drift (D9/D10).
+pub mod action_wire;
 pub mod agents;
 pub mod api;
 pub mod attachments;

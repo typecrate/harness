@@ -5,8 +5,9 @@
 //!
 //! WHAT THE ROUTE OWNS AND THE STORE DOES
 //! --------------------------------------
-//! The action host (`store/actions.rs`) owns the four-waiting-questions cap, the minted
-//! `requestId`, the answer-once rule and the validation of a choice against the RECORDED request.
+//! The action host (`store/actions.rs`) owns the ten-waiting-questions per-session cap, the
+//! minted `requestId`, the answer-once rule and the validation of a choice against the RECORDED
+//! request.
 //! This file owns the wire envelope (`PendingActionListResponse`, the contract's
 //! `{session_id, actions, revision}`), the two `choice` shapes with TS's four refusal sentences, and
 //! the `actions` counter - the one figure only a request knows, which is why the answer route bumps
@@ -126,9 +127,15 @@ fn normalize_choice(value: &Value) -> Result<ActionChoiceInput, ApiError> {
                 ApiError::bad_request("A custom choice requires string \"text\".")
             })?;
 
-            Ok(ActionChoiceInput::Custom {
-                text: text.to_owned(),
-            })
+            // D9: the answer-path custom-text cap, shared with the store door
+            // (`store::actions::Store::answer_action`). A ~1 MB body is under `MAX_BODY_BYTES`, so
+            // this is the gate that keeps an oversized answer out of the batch `{answers:[...]}`
+            // result (whose batch budget refuses a JSON document whole). The helper returns the
+            // TS sentence `actionRequest.choice.text is N characters; the maximum is 4000.`
+            let text = crate::action_wire::validate_custom_action_text(text)
+                .map_err(ApiError::bad_request)?;
+
+            Ok(ActionChoiceInput::Custom { text })
         }
         // An absent or unrecognized `kind` is the shape refusal, and it comes LAST because an unknown
         // FIELD inside a well-formed `kind` is the more specific answer (`api.ts:2432-2450`).

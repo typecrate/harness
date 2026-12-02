@@ -295,6 +295,45 @@ impl EventHub {
         payload: serde_json::Value,
         ops: Vec<serde_json::Value>,
     ) -> HubEvent {
+        // Normalized ONCE, so the event's `resources` and its `revisions` name exactly the
+        // keys the counters are stored under (`api-events.ts:307-316`).
+        let normalized: Vec<ResourceRef> = resources.iter().map(ResourceRef::normalized).collect();
+        let revisions = self.read_records(&normalized);
+
+        self.publish_with_ops_at_revisions(
+            kind, resources, revisions, session_id, thread_id, turn_id, payload, ops,
+        )
+    }
+
+    /// [`EventHub::publish_with_ops`] with the revision records the PUBLISHER captured when it
+    /// called [`EventHub::bump`] (`api-events.ts:302-306`: the publisher owns its counters).
+    ///
+    /// WHY a caller needs this (D16/C7): `publish` is report-only and normally re-READS each
+    /// counter, which is exact while publish happens in the same critical section as the bump. A
+    /// publisher that bumps under a lock, drops it, and publishes afterwards (the action host, so a
+    /// subscriber may re-enter the store without deadlocking) can be overtaken by another writer:
+    /// re-reading would then report the LATER writer's number on the EARLIER mutation's frame. The
+    /// captured record makes the frame report the revision its own bump produced.
+    ///
+    /// RESIDUAL: this fixes the NUMBER, not the DELIVERY ORDER. Two publishers that overlap can
+    /// still fan their frames out in the other order (an `action.closed` can theoretically precede
+    /// the `action.opened` it settles). Serializing publishes would need a gate held across
+    /// bump+publish by every writer of the `actions` counter, including the ones that publish while
+    /// they already hold the store lock (`Store::publish_actions_closed`), which would invert the
+    /// lock order; so the ordering residual is documented rather than forced.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_with_ops_at_revisions(
+        &self,
+        kind: &str,
+        resources: &[ResourceRef],
+        revisions: Vec<RevisionRecord>,
+        session_id: Option<&str>,
+        thread_id: Option<&str>,
+        turn_id: Option<&str>,
+        payload: serde_json::Value,
+        ops: Vec<serde_json::Value>,
+    ) -> HubEvent {
         // THE UPDATE-KIND GATE. Every publish in the crate reports one of the 16 contract kinds
         // (`contract::HARNESS_WS_UPDATE_KINDS`, `harness-stream.ts:62`), and a kind outside that set
         // would reach a client as an `update` frame its `subscription_state.publishes` table never
@@ -310,7 +349,6 @@ impl EventHub {
         // Normalized ONCE, so the event's `resources` and its `revisions` name exactly the
         // keys the counters are stored under (`api-events.ts:307-316`).
         let normalized: Vec<ResourceRef> = resources.iter().map(ResourceRef::normalized).collect();
-        let revisions = self.read_records(&normalized);
 
         let event = HubEvent {
             kind: kind.to_owned(),
@@ -328,6 +366,26 @@ impl EventHub {
         self.fan_out(&event);
 
         event
+    }
+
+    /// The revision record for a counter the caller has just advanced, captured at BUMP time for
+    /// [`EventHub::publish_with_ops_at_revisions`]. The `(resource, id)` pair is normalized exactly
+    /// as [`EventHub::publish`] normalizes the references it reports.
+    #[must_use]
+    pub fn revision_record_at(
+        &self,
+        resource: &str,
+        id: Option<&str>,
+        revision: u64,
+    ) -> RevisionRecord {
+        let normalized = ResourceRef::new(resource, id).normalized();
+
+        RevisionRecord {
+            resource: normalized.resource,
+            id: normalized.id,
+            revision,
+            epoch: self.inner.epoch.clone(),
+        }
     }
 
     /// Reads each listed key WITHOUT advancing it, so the event and its revision records

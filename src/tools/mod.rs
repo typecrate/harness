@@ -63,13 +63,13 @@ use std::time::{Duration, Instant};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 
+use crate::action_wire::{ActionQuestion, assert_exact_keys, validate_action_question};
 use crate::contract::{
-    ActionAnswerSource, HarnessActionAnswer, HarnessActionChoice, HarnessActionOption,
-    ToolAvailability, ToolAvailabilityState, ToolDecl, ToolDetail, ToolExecutionScope,
-    ToolExecutionScopeKind, ToolSummary,
+    ActionAnswerSource, HarnessActionAnswer, HarnessActionChoice, ToolAvailability,
+    ToolAvailabilityState, ToolDecl, ToolDetail, ToolExecutionScope, ToolExecutionScopeKind,
+    ToolSummary,
 };
 use crate::ports::{ToolCallOrigin, ToolExecCtx, ToolExecOutcome, ToolPolicy, ToolRuntime};
-use crate::store::actions::{ACTION_OPTIONS_MAX, ACTION_OPTIONS_MIN, ACTION_QUESTION_MAX_CHARS};
 
 use catalogue::{ENTRIES, Entry, Group};
 use result::ToolFailure;
@@ -926,8 +926,9 @@ async fn dispatch(
 
         // The owner question: the host records the event and answers it. The call may carry ONE
         // question (legacy form) or a batch of up to MAX_PENDING_ACTIONS independent questions,
-        // fanned out to N ordinary single-question host requests. Only the legacy form returns
-        // the recorded HarnessActionAnswer; a batch returns the compact `{answers:[...]}` array.
+        // fanned out to N ordinary single-question host requests. BOTH forms answer with the
+        // model-facing TS projection: the single form `{requestId, answeredBy, choice}` (with the
+        // option's label/description), a batch `{answers:[...]}` with one compact answer each.
         "actionRequest" => {
             let Some(host) = ctx.action_host.as_ref() else {
                 return Err(ToolFailure::Failed(
@@ -937,8 +938,15 @@ async fn dispatch(
             };
 
             match validated_action_request(&arguments)? {
-                ActionRequestForm::Single(request) => {
-                    host.request(request).await.map_err(ToolFailure::Failed)
+                ActionRequestForm::Single(question) => {
+                    let answer = host
+                        .request(question.to_request())
+                        .await
+                        .map_err(ToolFailure::Failed)?;
+
+                    // D13: the recorded answer is an INTERNAL envelope; project it to the TS tool
+                    // result before it reaches the model.
+                    single_action_result(&question, answer).map_err(ToolFailure::Failed)
                 }
                 ActionRequestForm::Batch(questions) => {
                     dispatch_action_batch(host.as_ref(), questions).await
@@ -1048,56 +1056,17 @@ fn missing_required(entry: &Entry, arguments: &Value) -> Option<String> {
     None
 }
 
-/// One validated question in the canonical body the host records. `requestId` is deliberately
-/// ABSENT (the host mints its own and replaces a submitted one); `allowCustom` is added when the
-/// request is built because free text is always allowed (`types/index.ts:872`).
-struct ValidatedQuestion {
-    question: String,
-    recommended: String,
-    options: Vec<HarnessActionOption>,
-}
-
-impl ValidatedQuestion {
-    /// The single-question body handed to [`ActionHost::request`]. It is exactly the legacy
-    /// form, which is what makes the batch a fan-out of N NORMAL requests: one pending entry and
-    /// one `/actions/{request_id}/answer` per question, with no wire change.
-    fn to_request(&self) -> Value {
-        json!({
-            "question": self.question,
-            "recommended": self.recommended,
-            "options": self.options,
-            "allowCustom": true,
-        })
-    }
-}
-
 /// Which of the two `actionRequest` forms the model used.
+///
+/// [`ActionQuestion`] is the SHARED canonical body (`crate::action_wire`): `requestId` is
+/// deliberately absent (the host mints its own), and its `to_request` adds the runtime's
+/// `allowCustom: true` envelope flag, which is what makes a batch a fan-out of N NORMAL requests.
 enum ActionRequestForm {
-    /// The legacy single form: its canonical body goes straight to the host, and its result is
-    /// the recorded `HarnessActionAnswer` unchanged.
-    Single(Value),
+    /// The legacy single form. Its canonical body goes to the host, and the answer is projected
+    /// into the TS `HarnessActionResult` shape (`{requestId, answeredBy, choice}`).
+    Single(ActionQuestion),
     /// The batch form: 1-10 validated questions in the model's own order.
-    Batch(Vec<ValidatedQuestion>),
-}
-
-/// Rejects every property a shape does not declare, with the TS parser's sentence
-/// (`core/action.ts assertExactKeys`). This is the runtime half of `additionalProperties:false`,
-/// which the generic [`missing_required`] gate cannot enforce.
-fn assert_exact_keys(
-    object: &serde_json::Map<String, Value>,
-    allowed: &[&str],
-    context: &str,
-) -> Result<(), ToolFailure> {
-    for key in object.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(ToolFailure::Rejected(format!(
-                "{context} has unknown property \"{key}\". Allowed properties: {}.",
-                allowed.join(", ")
-            )));
-        }
-    }
-
-    Ok(())
+    Batch(Vec<ActionQuestion>),
 }
 
 /// Builds the owner question(s) the host records (`core/action.ts`'s bounds, mirrored so a
@@ -1136,7 +1105,8 @@ fn validated_action_request(arguments: &Value) -> Result<ActionRequestForm, Tool
         object,
         &["question", "recommended", "options", "questions"],
         "actionRequest",
-    )?;
+    )
+    .map_err(ToolFailure::Rejected)?;
 
     let batch_present = object.contains_key("questions");
     let single_present = ["question", "recommended", "options"]
@@ -1190,183 +1160,21 @@ fn validated_action_request(arguments: &Value) -> Result<ActionRequestForm, Tool
         }
     }
 
-    Ok(ActionRequestForm::Single(
-        validated_question(&Value::Object(object.clone()), None)?.to_request(),
-    ))
+    Ok(ActionRequestForm::Single(validated_question(
+        &Value::Object(object.clone()),
+        None,
+    )?))
 }
 
-/// Validates ONE `{question, recommended, options}` object, shared by the legacy form
-/// (`index: None`) and each batch entry (`index: Some(i)`, used only to name the offending
-/// question in the error).
+/// Validates ONE `{question, recommended, options}` object through the SHARED action-wire gate
+/// (`crate::action_wire::validate_action_question`), so the model path and the host seam
+/// (`store::actions::parse_action_request`) cannot drift (D10).
 ///
-/// Every bound mirrors TS `core/action.ts` (`ACTION_REQUEST_LIMITS`): question trimmed 1-4,000
-/// UTF-16 code units, options 2-8, option id trimmed 1-32 matching `/^[A-Za-z0-9_-]+$/ and unique
-/// within the question, label trimmed 1-120, description optional/trimmed/at most 500, and
-/// `recommended` an offered id. Unknown keys are rejected at every level.
-fn validated_question(
-    value: &Value,
-    index: Option<usize>,
-) -> Result<ValidatedQuestion, ToolFailure> {
-    let (context, question_field, recommended_field, options_field) = match index {
-        None => (
-            "actionRequest".to_owned(),
-            "actionRequest question".to_owned(),
-            "actionRequest recommended".to_owned(),
-            "actionRequest options".to_owned(),
-        ),
-        Some(index) => (
-            format!("actionRequest questions[{index}]"),
-            format!("actionRequest questions[{index}].question"),
-            format!("actionRequest questions[{index}].recommended"),
-            format!("actionRequest questions[{index}].options"),
-        ),
-    };
-
-    let Some(object) = value.as_object() else {
-        return Err(ToolFailure::Rejected(format!(
-            "{context} must be an object."
-        )));
-    };
-
-    assert_exact_keys(object, &["question", "recommended", "options"], &context)?;
-
-    // `trim()` first, then the UTF-16 length test: the TS parser measures `.length` on the
-    // trimmed value, so the two gates agree on astral characters too.
-    let question = object
-        .get("question")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|question| {
-            !question.is_empty()
-                && question.encode_utf16().count() <= ACTION_QUESTION_MAX_CHARS
-        })
-        .ok_or_else(|| {
-            ToolFailure::Rejected(format!(
-                "{question_field} must be a non-blank string of at most {ACTION_QUESTION_MAX_CHARS} characters."
-            ))
-        })?
-        .to_owned();
-
-    let recommended = object
-        .get("recommended")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|recommended| !recommended.is_empty())
-        .ok_or_else(|| {
-            ToolFailure::Rejected(format!(
-                "{recommended_field} must name one of the supplied option ids."
-            ))
-        })?
-        .to_owned();
-
-    let Some(entries) = object.get("options").and_then(Value::as_array) else {
-        return Err(ToolFailure::Rejected(format!(
-            "{options_field} must be an array of {ACTION_OPTIONS_MIN}-{ACTION_OPTIONS_MAX} options."
-        )));
-    };
-
-    if entries.len() < ACTION_OPTIONS_MIN || entries.len() > ACTION_OPTIONS_MAX {
-        return Err(ToolFailure::Rejected(format!(
-            "{options_field} must hold between {ACTION_OPTIONS_MIN} and {ACTION_OPTIONS_MAX} entries; received {}.",
-            entries.len()
-        )));
-    }
-
-    let mut options: Vec<HarnessActionOption> = Vec::with_capacity(entries.len());
-    let mut ids: Vec<String> = Vec::with_capacity(entries.len());
-
-    for (position, entry) in entries.iter().enumerate() {
-        let option_field = format!("{options_field}[{position}]");
-
-        let Some(option) = entry.as_object() else {
-            return Err(ToolFailure::Rejected(format!(
-                "{option_field} must be an object."
-            )));
-        };
-
-        assert_exact_keys(option, &["id", "label", "description"], &option_field)?;
-
-        // The id grammar is the TS `/^[A-Za-z0-9_-]+$/` checked without a regex engine, plus the
-        // 1-32 bound. Trimming happens before the grammar and uniqueness tests.
-        let id = option
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|id| {
-                (1..=32).contains(&id.encode_utf16().count())
-                    && id.chars().all(|character| {
-                        character.is_ascii_alphanumeric() || character == '_' || character == '-'
-                    })
-            })
-            .ok_or_else(|| {
-                ToolFailure::Rejected(format!(
-                    "{option_field}.id must be a string of letters, digits, \"_\" or \"-\" (1-32 characters)."
-                ))
-            })?
-            .to_owned();
-
-        if ids.iter().any(|existing| existing == &id) {
-            return Err(ToolFailure::Rejected(format!(
-                "{option_field}.id duplicates option id \"{id}\"."
-            )));
-        }
-
-        let label = option
-            .get("label")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|label| !label.is_empty() && label.encode_utf16().count() <= 120)
-            .ok_or_else(|| {
-                ToolFailure::Rejected(format!(
-                    "{option_field}.label must be a non-empty string of at most 120 characters for \"{id}\"."
-                ))
-            })?
-            .to_owned();
-
-        // Description is optional, but when present it must be a string (null is refused like
-        // the TS parser refuses it), trimmed, and at most 500 characters. An all-whitespace
-        // description is omitted rather than stored empty.
-        let description = match option.get("description") {
-            None => None,
-            Some(raw) => {
-                let Some(raw) = raw.as_str() else {
-                    return Err(ToolFailure::Rejected(format!(
-                        "{option_field}.description must be a string of at most 500 characters."
-                    )));
-                };
-                let trimmed = raw.trim();
-                if trimmed.encode_utf16().count() > 500 {
-                    return Err(ToolFailure::Rejected(format!(
-                        "{option_field}.description must be a string of at most 500 characters."
-                    )));
-                }
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_owned())
-                }
-            }
-        };
-
-        ids.push(id.clone());
-        options.push(HarnessActionOption {
-            id,
-            label,
-            description,
-        });
-    }
-
-    if !ids.iter().any(|id| id == &recommended) {
-        return Err(ToolFailure::Rejected(format!(
-            "{recommended_field} \"{recommended}\" is not one of the supplied option ids."
-        )));
-    }
-
-    Ok(ValidatedQuestion {
-        question,
-        recommended,
-        options,
-    })
+/// `index: None` is the legacy single form (`actionRequest.…` field paths); `Some(i)` names the
+/// offending batch entry (`actionRequest.questions[i].…`). The shared function returns a plain
+/// sentence; this layer classifies it as the model-readable `ToolFailure::Rejected`.
+fn validated_question(value: &Value, index: Option<usize>) -> Result<ActionQuestion, ToolFailure> {
+    validate_action_question(value, index).map_err(ToolFailure::Rejected)
 }
 
 /// Fans a validated batch out to N ordinary single-question host requests and waits for the
@@ -1386,7 +1194,7 @@ fn validated_question(
 /// would read as a complete batch, which is the silent drop this avoids.
 async fn dispatch_action_batch(
     host: &dyn crate::ports::ActionHost,
-    questions: Vec<ValidatedQuestion>,
+    questions: Vec<ActionQuestion>,
 ) -> Result<Value, ToolFailure> {
     let total = questions.len();
 
@@ -1404,7 +1212,7 @@ async fn dispatch_action_batch(
 
     for (index, (question, settled)) in questions.iter().zip(settled).enumerate() {
         match settled {
-            Ok(answer) => match compact_batch_answer(question, answer) {
+            Ok(answer) => match compact_batch_answer(question, index, answer) {
                 Ok(compact) => answers.push(compact),
                 Err(message) => failures.push((index, message)),
             },
@@ -1433,42 +1241,107 @@ async fn dispatch_action_batch(
     Ok(json!({ "answers": answers }))
 }
 
-/// Maps one recorded [`HarnessActionAnswer`] to the compact batch entry:
-/// `{requestId, answeredBy, choice:{kind:"option",optionId,label} | {kind:"custom",text}}`.
-///
-/// Question text and option descriptions are deliberately omitted (the model already has them).
-/// The option LABEL is resolved from the ORIGINAL question, because the answer carries only the
-/// option id; an id the question never offered is a host/runtime contract break, reported as a
-/// failure rather than guessed at.
-fn compact_batch_answer(question: &ValidatedQuestion, answer: Value) -> Result<Value, String> {
-    let answer: HarnessActionAnswer = serde_json::from_value(answer).map_err(|error| {
+/// Decodes the host's recorded [`HarnessActionAnswer`] envelope. Every answer-shaped helper starts
+/// here, so a host that returns the wrong document is one failure sentence, not two spellings.
+fn decode_action_answer(answer: Value) -> Result<HarnessActionAnswer, String> {
+    serde_json::from_value(answer).map_err(|error| {
         format!("the host returned an answer that is not a HarnessActionAnswer: {error}")
-    })?;
+    })
+}
 
-    let answered_by = match answer.source {
+/// `source` -> the model-facing `answeredBy` vocabulary (`types/index.ts:2021`).
+fn answered_by_of(source: ActionAnswerSource) -> &'static str {
+    match source {
         ActionAnswerSource::Owner => "owner",
         ActionAnswerSource::Auto => "auto",
-    };
+    }
+}
 
-    let choice = match answer.choice {
+/// Projects one recorded choice into the shape the requesting MODEL reads.
+///
+/// The LABEL (and, for the single form, the DESCRIPTION) is resolved from the ORIGINAL question,
+/// because the recorded answer carries only the option id. An id the question never offered is a
+/// host/runtime contract break, reported as a failure rather than guessed at.
+///
+/// `include_description` is `true` for the legacy single form (`HarnessActionResult`,
+/// `types/index.ts:2021-2027`) and `false` for a batch entry, whose compact form deliberately drops
+/// descriptions: ten answers are one tool result and the model already has the wording.
+fn projected_choice(
+    question: &ActionQuestion,
+    choice: HarnessActionChoice,
+    include_description: bool,
+) -> Result<Value, String> {
+    match choice {
         HarnessActionChoice::Option { option_id } => {
-            let label = question
+            let option = question
                 .options
                 .iter()
                 .find(|option| option.id == option_id)
-                .map(|option| option.label.clone())
                 .ok_or_else(|| {
                     format!(
                         "the answer chose option \"{option_id}\", which this question never offered"
                     )
                 })?;
 
-            json!({ "kind": "option", "optionId": option_id, "label": label })
+            // Built as an ordered Map so the wire keeps `kind, optionId, label[, description]`
+            // (the TS object literal's order, and what the exact-string tests pin).
+            let mut projected = serde_json::Map::new();
+            projected.insert("kind".to_owned(), json!("option"));
+            projected.insert("optionId".to_owned(), json!(option_id));
+            projected.insert("label".to_owned(), json!(option.label));
+
+            if include_description && let Some(description) = option.description.as_deref() {
+                projected.insert("description".to_owned(), json!(description));
+            }
+
+            Ok(Value::Object(projected))
         }
-        HarnessActionChoice::Custom { text } => json!({ "kind": "custom", "text": text }),
-    };
+        HarnessActionChoice::Custom { text } => Ok(json!({ "kind": "custom", "text": text })),
+    }
+}
+
+/// The LEGACY single-form tool result, projected to TS's `HarnessActionResult`
+/// (`types/index.ts:2021-2027`): `{requestId, answeredBy, choice}`.
+///
+/// D13: the recorded `HarnessActionAnswer` (which carries `source`/`branchId`) remains the host
+/// promise payload and the persisted `action_answer` event - only the model-facing projection
+/// changes, so `source` becomes `answeredBy`, the option is widened with its label/description, and
+/// `branchId` is NOT exposed to the model (TS never puts it in the tool result).
+fn single_action_result(question: &ActionQuestion, answer: Value) -> Result<Value, String> {
+    let answer = decode_action_answer(answer)?;
+    let answered_by = answered_by_of(answer.source);
+    let choice = projected_choice(question, answer.choice, true)?;
 
     Ok(json!({
+        "requestId": answer.request_id,
+        "answeredBy": answered_by,
+        "choice": choice,
+    }))
+}
+
+/// The compact batch entry: `{index, requestId, answeredBy, choice}`.
+///
+/// Same identity/answer fields as [`single_action_result`] with the option description omitted
+/// (the model already sent it), plus the 1-based `index` of the question in the call's
+/// `questions[]` array (D6), so the model can pair an answer with its input even when it reads the
+/// array out of order.
+///
+/// KEY ORDER IS THE WIRE: TS's `actionBatchAnswerOf` (`harness.ts:13968-13990`) states the batch
+/// document is "exactly `{ answers: [ { index, requestId, answeredBy, choice } ] }`", with `index`
+/// FIRST, and this crate builds its model-facing documents in the reference's literal key order
+/// (see [`projected_choice`]'s ordered map). `index` is 1-based to match TS's directive numbering,
+/// so an answer maps to `questions[index - 1]`.
+fn compact_batch_answer(
+    question: &ActionQuestion,
+    index: usize,
+    answer: Value,
+) -> Result<Value, String> {
+    let answer = decode_action_answer(answer)?;
+    let answered_by = answered_by_of(answer.source);
+    let choice = projected_choice(question, answer.choice, false)?;
+
+    Ok(json!({
+        "index": index + 1,
         "requestId": answer.request_id,
         "answeredBy": answered_by,
         "choice": choice,

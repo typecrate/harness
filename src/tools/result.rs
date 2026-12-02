@@ -1100,7 +1100,7 @@ pub fn completed_outcome(value: Value, started: Instant) -> ToolExecOutcome {
 /// The ONE caller that asks for a different budget is the `actionRequest` BATCH form
 /// (`crate::tools::mod`'s dispatch): its compact `{answers:[...]}` document can carry ten
 /// free-text answers of up to 4,000 characters each, so it is delivered against
-/// [`crate::contract::ACTION_BATCH_RESULT_BUDGET_BYTES`] (64 KiB) while the legacy
+/// [`crate::contract::ACTION_BATCH_RESULT_BUDGET_BYTES`] (320 KiB) while the legacy
 /// single-question form and every other tool keep [`MODEL_TOOL_RESULT_BUDGET_BYTES`] (32 KiB).
 /// The cap is still spent through the same [`bound_tool_result`] decision point, so an
 /// oversized batch document is REFUSED whole (never sliced) exactly like any other JSON

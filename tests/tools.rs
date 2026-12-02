@@ -2371,7 +2371,7 @@ async fn task_passes_through_the_host_and_action_request_answers_with_the_choice
             "recommended": "b",
             "options": [
                 { "id": "a", "label": "Debug" },
-                { "id": "b", "label": "Release" }
+                { "id": "b", "label": "Release", "description": "ship the release" }
             ],
         }),
         &fixture.directory,
@@ -2381,8 +2381,26 @@ async fn task_passes_through_the_host_and_action_request_answers_with_the_choice
     let answer: Value = serde_json::from_str(&action.content).expect("the answer is JSON");
 
     assert!(action.ok);
-    assert_eq!(answer["choice"]["optionId"], json!("b"));
-    assert_eq!(answer["source"], json!("owner"));
+    // D13: the single form answers with TS's `HarnessActionResult` (`types/index.ts:2021-2027`),
+    // not the recorded `HarnessActionAnswer` (`source`/`branchId`): the option is widened with the
+    // label/description from the ORIGINAL question, and `answeredBy` replaces `source`.
+    assert_eq!(
+        answer,
+        json!({
+            // `AnsweringActionHost` records the question text as the request id; the projection
+            // forwards the RECORDED id verbatim, exactly as TS's `actionResultOf` returns
+            // `request.requestId`.
+            "requestId": "Which build should ship?",
+            "answeredBy": "owner",
+            "choice": {
+                "kind": "option",
+                "optionId": "b",
+                "label": "Release",
+                "description": "ship the release",
+            },
+        }),
+        "the single form is the model-facing projection, never the recorded envelope"
+    );
 
     let unknown_option = call_with_action(
         &runtime,
@@ -2448,6 +2466,67 @@ impl ActionHost for RecordingActionHost {
     }
 }
 
+/// Answers with a custom choice from an automatic owner fork. The recorded envelope carries
+/// `source`/`branchId`; the model-facing projection must carry `answeredBy` and neither of those.
+struct CustomAnsweringActionHost;
+
+impl ActionHost for CustomAnsweringActionHost {
+    fn request(
+        &self,
+        _request: Value,
+    ) -> futures_util::future::BoxFuture<'static, Result<Value, String>> {
+        Box::pin(async move {
+            Ok(json!({
+                "requestId": "req-custom",
+                "choice": { "kind": "custom", "text": "keep going" },
+                "source": "auto",
+                "branchId": "branch-9",
+            }))
+        })
+    }
+}
+
+/// D13: the single form's custom answer is projected to TS's `HarnessActionResult` shape with an
+/// EXACT string, so key order and the absence of `source`/`branchId` are both pinned.
+#[tokio::test]
+async fn a_single_custom_action_answer_is_projected_to_the_typescript_result_shape() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-single-projection");
+
+    let outcome = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({
+            "question": "Continue?",
+            "recommended": "yes",
+            "options": [
+                { "id": "yes", "label": "Yes" },
+                { "id": "no", "label": "No" }
+            ]
+        }),
+        &fixture.directory,
+        std::sync::Arc::new(CustomAnsweringActionHost),
+    )
+    .await;
+
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.error, None);
+    assert_eq!(
+        outcome.content,
+        json!({
+            "requestId": "req-custom",
+            "answeredBy": "auto",
+            "choice": { "kind": "custom", "text": "keep going" },
+        })
+        .to_string(),
+        "the recorded envelope's source/branchId must not reach the model"
+    );
+    assert!(
+        !outcome.content.contains("branchId") && !outcome.content.contains("source"),
+        "the model-facing result is the TS HarnessActionResult, not the recorded answer"
+    );
+}
+
 /// The reserved per-call `async` switch is CALL-LEVEL, not an action argument: TS strips it in
 /// its shared parameter resolver (`core/schema-validation.ts` `resolveToolParameters`), so the
 /// TS `actionRequest` accepts `{"async": true}` (see
@@ -2484,11 +2563,11 @@ async fn the_reserved_async_switch_is_accepted_and_stripped_before_action_valida
         single.content,
         json!({
             "requestId": "req-recording",
-            "choice": { "kind": "option", "optionId": "a" },
-            "source": "owner",
+            "answeredBy": "owner",
+            "choice": { "kind": "option", "optionId": "a", "label": "A" },
         })
         .to_string(),
-        "the single form still returns the recorded HarnessActionAnswer"
+        "the single form returns the projected TS result, not the recorded envelope"
     );
 
     let requests = host.requests();
@@ -2588,6 +2667,38 @@ async fn the_reserved_async_switch_is_accepted_and_stripped_before_action_valida
 
 /// The `actionRequest` row's two-form schema: the legacy `question/recommended/options` keys and
 /// the batch `questions` array, joined by `anyOf` and closed at both levels. Pins the contract
+/// C5: the catalogue description is TS `ACTION_REQUEST_METADATA.description` (`actionRequest.tool.ts`
+/// `:13-28`) BYTE FOR BYTE, including the D2/D4 facts the model must know: an automatic owner fork
+/// can answer a child/delegated run's question (`answeredBy: "auto"` in the result), and a pending
+/// question has no deadline and no clock. The wording deliberately avoids the substring "time":
+/// discovery scores name/description substring hits and the reference pins that a `{"tags":["time"]}`
+/// query must NOT surface actionRequest. The full-text equality is the pin, so a future edit to
+/// either side fails here instead of silently drifting.
+#[test]
+fn the_action_request_description_carries_the_auto_owner_and_no_deadline_facts() {
+    let entry = catalogue::find("actionRequest").expect("the actionRequest row is catalogued");
+    let description = entry.description;
+
+    assert_eq!(
+        description,
+        "Ask the owner bounded questions when the request is genuinely ambiguous and guessing would be unsafe or wasteful. For ONE question supply `question`, 2-8 distinct options (each an id plus a short label and optional description), and `recommended` set to the id of the option you suggest. For 1-10 INDEPENDENT questions in one go supply `questions: [...]`, each entry shaped exactly like the single form; every question becomes its own card and the run resumes only after EVERY question is answered. Never mix the two forms. The owner may still answer any question with free text, so never assume your recommendation was accepted; the tool result tells you exactly which answer was chosen. Never use this for a decision you can make safely yourself. A child or delegated run's question may be answered automatically by an owner fork (an LLM reading that owner's history); such an answer is real, and `answeredBy: \"auto\"` in the result means exactly that. A pending question has no deadline and no clock: it is settled only by an owner answer, `toolCancel`, an abort, the end of the run, or session teardown, and the run stays paused until then."
+    );
+
+    // The discovery guard, asserted on its own so the reason survives a future re-wording: neither
+    // the tag list nor this description may match a `time` substring query.
+    assert!(
+        !description.to_ascii_lowercase().contains("time"),
+        "the description must not contain the substring `time`: discovery would then surface \
+         actionRequest for a tags=[\"time\"] query"
+    );
+    assert!(
+        !entry
+            .tags
+            .iter()
+            .any(|tag| tag.to_ascii_lowercase().contains("time"))
+    );
+}
+
 /// T2 mirrors from the TS side: 2-8 options per question, 1-10 questions, exact-key objects, and
 /// the description that teaches "each card" / "resume after EVERY answer" / "do not mix".
 #[test]
@@ -2659,7 +2770,7 @@ fn the_action_request_schema_declares_the_single_and_batch_forms() {
     assert_eq!(
         questions["maxItems"].as_u64(),
         Some(typecrate_harness::contract::MAX_PENDING_ACTIONS as u64),
-        "the batch ceiling is the per-run parked-action cap, so a full batch always fits"
+        "the batch ceiling is the SESSION-wide parked-action cap, so a full batch always fits"
     );
     assert_eq!(
         questions["description"],
@@ -2827,6 +2938,32 @@ impl ActionHost for LongAnswerBatchHost {
     }
 }
 
+/// Answers every question with the SAME custom text. Batch budget tests use it to pin the exact
+/// bytes the result must carry: the text is chosen to be legal at the character cap while costing
+/// far more (or far less) than its UTF-16 length in the serialized JSON.
+struct FixedCustomBatchHost {
+    text: String,
+    calls: AtomicUsize,
+}
+
+impl ActionHost for FixedCustomBatchHost {
+    fn request(
+        &self,
+        _request: Value,
+    ) -> futures_util::future::BoxFuture<'static, Result<Value, String>> {
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+        let text = self.text.clone();
+
+        Box::pin(async move {
+            Ok(json!({
+                "requestId": format!("req-fixed-{index:02}"),
+                "choice": { "kind": "custom", "text": text },
+                "source": "owner",
+            }))
+        })
+    }
+}
+
 /// A batch host that FAILS one question and answers the rest, to prove the batch waits for every
 /// future and reports the failure by index instead of returning a partial success.
 struct OneFailingBatchHost {
@@ -2972,25 +3109,28 @@ async fn an_action_request_batch_fans_out_waits_for_every_answer_and_returns_com
         json!({
             "answers": [
                 {
+                    "index": 1,
                     "requestId": "req-batch-1",
                     "answeredBy": "owner",
-                    "choice": { "kind": "option", "optionId": "b", "label": "Release" }
+                    "choice": { "kind": "option", "optionId": "b", "label": "Release" },
                 },
                 {
+                    "index": 2,
                     "requestId": "req-batch-2",
                     "answeredBy": "auto",
-                    "choice": { "kind": "custom", "text": "ship beta" }
+                    "choice": { "kind": "custom", "text": "ship beta" },
                 }
             ]
         })
         .to_string(),
-        "the compact result is ordered by input and carries no question text or option descriptions"
+        "the compact result is ordered by input, leads with the 1-based index (TS's literal key \
+         order), and carries no descriptions"
     );
 }
 
 /// A full legal batch delivers ten 4,000-character custom answers. The compact document is over
-/// the ordinary 32 KiB per-result cap, so this pins the batch-only 64 KiB delivery budget: every
-/// answer must reach the model, none may be refused or cut.
+/// the ordinary 32 KiB per-result cap, so this pins the batch-only delivery budget (256 KiB since
+/// C3): every answer must reach the model, none may be refused or cut.
 #[tokio::test]
 async fn a_ten_question_batch_delivers_ten_full_length_custom_answers() {
     let runtime = registry();
@@ -3002,10 +3142,23 @@ async fn a_ten_question_batch_delivers_ten_full_length_custom_answers() {
         32 * 1024,
         "the ordinary single-result cap is not moved"
     );
-    assert_eq!(budget, 64 * 1024);
+    // C3: the batch budget must cover the WORST LEGAL batch in the currency the cap is gated in
+    // (`payload::model_payload_bytes`, the ESCAPED width of the document inside the model request),
+    // not the ASCII approximation the old 64 KiB figure assumed. One answer is at most 4,000
+    // UTF-16 code units; a control character is written as `\u00XX` in the batch JSON and that
+    // backslash is escaped AGAIN in the payload, so one legal code unit costs at most 7 payload
+    // bytes. Ten answers are at most 10 x (4,000 x 7 + 256) + 64. The `const` assertion beside the
+    // constant pins the same arithmetic at compile time.
+    assert_eq!(budget, 320 * 1024);
     assert!(
-        budget < typecrate_harness::contract::MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES,
-        "one full batch fits inside the unchanged 96 KiB per-turn aggregate"
+        budget >= 10 * (4_000 * 7 + 256) + 64,
+        "a legal 10-question batch must fit: ten 4,000-unit control-character answers are \
+         ~282 KB of payload, not the ~40 KB the old 64 KiB cap assumed"
+    );
+    assert!(
+        typecrate_harness::contract::MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES < budget,
+        "the 96 KiB per-turn aggregate is TS's ledger and has no production caller on this \
+         build's delivery path, so the batch budget is the cap that must cover a legal batch"
     );
 
     let questions = (0..10)
@@ -3045,10 +3198,10 @@ async fn a_ten_question_batch_delivers_ten_full_length_custom_answers() {
         "the fixture must exceed the ordinary 32 KiB cap ({} bytes)",
         outcome.content.len()
     );
+    let payload = typecrate_harness::payload::model_payload_bytes(&outcome.content);
     assert!(
-        outcome.content.len() <= budget,
-        "the batch stays inside its own 64 KiB budget ({} bytes)",
-        outcome.content.len()
+        payload <= budget,
+        "the batch stays inside its own 320 KiB payload budget ({payload} bytes)"
     );
 
     let document: Value = serde_json::from_str(&outcome.content).expect("the batch result is JSON");
@@ -3056,6 +3209,7 @@ async fn a_ten_question_batch_delivers_ten_full_length_custom_answers() {
 
     assert_eq!(answers.len(), 10);
     for (index, answer) in answers.iter().enumerate() {
+        assert_eq!(answer["index"], json!(index + 1), "1-based input position");
         assert_eq!(answer["requestId"], json!(format!("req-long-{index:02}")));
         assert_eq!(
             answer["answeredBy"],
@@ -3072,6 +3226,143 @@ async fn a_ten_question_batch_delivers_ten_full_length_custom_answers() {
             "answer {index} reaches the model in full, in input order"
         );
         assert_eq!(answer["choice"]["text"].as_str().map(str::len), Some(4_000));
+    }
+}
+
+/// C3: ten answers of 2,000 emoji each are LEGAL - 2,000 astral scalars are 4,000 UTF-16 code units
+/// per answer - but serialize to ~80 KB of UTF-8, above the old 64 KiB batch budget. The whole
+/// document must be delivered; a refusal would lose all ten answers at once (`bound_with_reason`
+/// refuses an oversized JSON document rather than slicing it).
+#[tokio::test]
+async fn a_ten_question_batch_delivers_emoji_answers_at_the_character_cap() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-batch-emoji");
+    let emoji = "\u{1F600}".repeat(2_000);
+
+    // The premise: the text is legal (4,000 UTF-16 code units) and multi-byte.
+    assert_eq!(emoji.encode_utf16().count(), 4_000);
+    assert_eq!(emoji.len(), 8_000, "four UTF-8 bytes per astral scalar");
+
+    let questions = (0..10)
+        .map(|index| {
+            json!({
+                "question": format!("Question {index}?"),
+                "recommended": "a",
+                "options": [
+                    { "id": "a", "label": "A" },
+                    { "id": "b", "label": "B" }
+                ]
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let outcome = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({ "questions": questions }),
+        &fixture.directory,
+        std::sync::Arc::new(FixedCustomBatchHost {
+            text: emoji.clone(),
+            calls: AtomicUsize::new(0),
+        }),
+    )
+    .await;
+
+    assert!(
+        outcome.ok,
+        "ten LEGAL multi-byte answers must be delivered, not refused whole: {outcome:?}"
+    );
+    assert_eq!(outcome.error, None);
+
+    // The regression boundary: this document is bigger than the old 64 KiB batch budget.
+    assert!(
+        outcome.content.len() > 64 * 1024,
+        "the fixture must exceed the old 64 KiB batch budget ({} bytes)",
+        outcome.content.len()
+    );
+    let payload = typecrate_harness::payload::model_payload_bytes(&outcome.content);
+    assert!(
+        payload <= typecrate_harness::contract::ACTION_BATCH_RESULT_BUDGET_BYTES,
+        "the payload stays inside the current batch budget ({payload} bytes)"
+    );
+
+    let document: Value = serde_json::from_str(&outcome.content).expect("the batch result is JSON");
+    let answers = document["answers"].as_array().expect("the answers array");
+    assert_eq!(answers.len(), 10);
+    for (index, answer) in answers.iter().enumerate() {
+        assert_eq!(answer["index"], json!(index + 1));
+        assert_eq!(answer["choice"]["kind"], json!("custom"));
+        assert_eq!(
+            answer["choice"]["text"],
+            json!(emoji),
+            "answer {index} arrives in full"
+        );
+    }
+}
+
+/// C3, the absolute worst case: control characters (U+0001) escape to SIX JSON bytes per UTF-16
+/// code unit, so a legal 10 x 4,000-unit batch is ~240 KB. It must still be delivered whole.
+#[tokio::test]
+async fn a_ten_question_batch_delivers_control_character_answers_at_the_character_cap() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-batch-control");
+    let control = "\u{0001}".repeat(4_000);
+
+    assert_eq!(control.encode_utf16().count(), 4_000);
+
+    let questions = (0..10)
+        .map(|index| {
+            json!({
+                "question": format!("Question {index}?"),
+                "recommended": "a",
+                "options": [
+                    { "id": "a", "label": "A" },
+                    { "id": "b", "label": "B" }
+                ]
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let outcome = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({ "questions": questions }),
+        &fixture.directory,
+        std::sync::Arc::new(FixedCustomBatchHost {
+            text: control.clone(),
+            calls: AtomicUsize::new(0),
+        }),
+    )
+    .await;
+
+    assert!(
+        outcome.ok,
+        "the widest legal escapes must fit the batch budget: {outcome:?}"
+    );
+    assert_eq!(outcome.error, None);
+    assert!(
+        outcome.content.len() > 10 * 4_000 * 5,
+        "the worst-case document must really spend the escape width ({} bytes)",
+        outcome.content.len()
+    );
+
+    // THE GATE IS THE PAYLOAD, NOT THE DOCUMENT: each `\u0001` is 6 document bytes and costs 7
+    // payload bytes (its backslash is escaped again when the document becomes a JSON string).
+    let payload = typecrate_harness::payload::model_payload_bytes(&outcome.content);
+    assert!(
+        payload > 10 * 4_000 * 6,
+        "the payload must exceed the document-only estimate ({payload} bytes)"
+    );
+    assert!(
+        payload <= typecrate_harness::contract::ACTION_BATCH_RESULT_BUDGET_BYTES,
+        "the worst case stays inside the batch budget ({payload} bytes)"
+    );
+
+    let document: Value = serde_json::from_str(&outcome.content).expect("the batch result is JSON");
+    let answers = document["answers"].as_array().expect("the answers array");
+    assert_eq!(answers.len(), 10);
+    for answer in answers {
+        assert_eq!(answer["choice"]["text"], json!(control));
     }
 }
 

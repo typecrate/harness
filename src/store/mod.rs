@@ -956,6 +956,15 @@ pub struct SessionState {
     /// Owner questions this session parked or answered, oldest first.
     pub pending_actions: Vec<PendingActionEntry>,
     pub answered_actions: u64,
+    /// How many SETTLED owner questions this session's history has DROPPED because it exceeded
+    /// [`actions::COMPLETED_TASK_LIMIT`](crate::store::actions::COMPLETED_TASK_LIMIT).
+    ///
+    /// This figure cannot be recovered from `pending_actions`: [`SessionState::prune_actions`] keeps
+    /// exactly the newest 64 settled entries, so the vector's settled count tops out AT the limit and
+    /// can never report "more than 64". The counter is what lets `ActionList::truncated` say the
+    /// history is incomplete (D14) instead of being dead code. In-memory only, like the settled
+    /// entries themselves: a restored session has no dropped history to report.
+    pub pruned_actions: u64,
 
     /// The created-tool ledger (`ActiveToolRegistry`'s `created` list, `src/harness.ts`), keyed by name
     /// because a name has at most one entry per session.
@@ -3489,6 +3498,9 @@ impl Store {
             steer_tx: HashMap::new(),
             pending_actions: Vec::new(),
             answered_actions: 0,
+            // A restored session carries no settled history in this build (its promises are gone),
+            // so it has nothing dropped to report either.
+            pruned_actions: 0,
             created_tools: restore_created_tools(&core),
             created_tool_count: restore_created_tool_count(&core),
             disabled_tools: restore_withheld_tools(&core),

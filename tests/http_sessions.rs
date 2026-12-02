@@ -6706,6 +6706,32 @@ async fn an_owner_question_parks_the_run_and_the_answer_settles_it() {
         assert_eq!(reply.message(), expected);
     }
 
+    // D9: a custom answer over 4,000 UTF-16 code units is a 400 with TS's sentence, and the
+    // question stays live (the run is still parked). The route used to accept any size under the
+    // ~1 MB body cap, which could later make the batch result document exceed the action-batch
+    // budget and be refused whole.
+    let oversized = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}/actions/{request_id}/answer"),
+        Some(json!({"choice": {"kind": "custom", "text": "x".repeat(4_001)}})),
+    )
+    .await;
+
+    assert_eq!(oversized.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        oversized.message(),
+        "actionRequest.choice.text is 4001 characters; the maximum is 4000."
+    );
+    assert_eq!(
+        get(&server, &format!("/v1/harness/sessions/{id}/actions"))
+            .await
+            .body["actions"]
+            .as_array()
+            .map(Vec::len),
+        Some(1),
+        "a rejected answer does not settle the waiting question"
+    );
+
     // The answer, which resolves the parked promise and lets the run finish.
     let answered_reply = post_json(
         &server,
@@ -6873,17 +6899,20 @@ async fn an_owner_question_parks_the_run_and_the_answer_settles_it() {
     );
     assert_eq!(listed_again.string_at("/actions/0/turn_id"), second_turn);
 
+    // Exactly 4,000 UTF-16 code units is ACCEPTED through the route: the cap is a boundary, not a
+    // "reject large text" heuristic.
+    let max_custom = "z".repeat(4_000);
     let custom = post_json(
         &server,
         &format!("/v1/harness/sessions/{id}/actions/{second_request}/answer"),
-        Some(json!({"choice": {"kind": "custom", "text": "ship it, then revert"}})),
+        Some(json!({"choice": {"kind": "custom", "text": max_custom.clone()}})),
     )
     .await;
 
     assert_eq!(
         custom.status,
         StatusCode::OK,
-        "a custom answer works: {}",
+        "a 4,000-character custom answer works: {}",
         custom.body
     );
     assert_eq!(custom.body["ok"], json!(true));
@@ -6918,8 +6947,8 @@ async fn an_owner_question_parks_the_run_and_the_answer_settles_it() {
     );
     assert_eq!(
         settled_events.body["items"][3]["event"]["answer"]["choice"],
-        json!({"kind": "custom", "text": "ship it, then revert"}),
-        "verbatim, because the answer IS the tool result the model reads"
+        json!({"kind": "custom", "text": max_custom}),
+        "verbatim, because the answer IS the recorded choice (4,000 characters is the boundary)"
     );
 
     server.stop().await;
@@ -7089,12 +7118,14 @@ async fn an_owner_question_batch_opens_one_card_per_question_and_resumes_after_e
                 {
                     "requestId": first_id,
                     "answeredBy": "owner",
-                    "choice": { "kind": "custom", "text": "ship it now" }
+                    "choice": { "kind": "custom", "text": "ship it now" },
+                    "index": 1,
                 },
                 {
                     "requestId": second_id,
                     "answeredBy": "owner",
-                    "choice": { "kind": "option", "optionId": "beta", "label": "Beta" }
+                    "choice": { "kind": "option", "optionId": "beta", "label": "Beta" },
+                    "index": 2,
                 }
             ]
         })

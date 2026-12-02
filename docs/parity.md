@@ -265,8 +265,8 @@ registers. The corrections, all pinned by tests:
 
 | Form | Arguments | Result |
 | --- | --- | --- |
-| single (legacy) | `{question, recommended, options}` | the recorded `HarnessActionAnswer` (`requestId`, `choice`, `source`) — unchanged |
-| batch | `{questions:[{question, recommended, options}, ...]}` | `{answers:[{requestId, answeredBy, choice}]}` in INPUT order |
+| single (legacy) | `{question, recommended, options}` | `{requestId, answeredBy, choice}` — the TS `HarnessActionResult`, with the option's `label`/`description` resolved from the question |
+| batch | `{questions:[{question, recommended, options}, ...]}` | `{answers:[{index, requestId, answeredBy, choice}]}` in INPUT order (`index` is 1-based and FIRST, matching TS's `actionBatchAnswerOf` key order; descriptions omitted) |
 
 * **Schema** (`src/tools/catalogue.rs`): one object with `properties` for all four keys, `anyOf`
   of the two required-key sets (`questions` branch first, then `[question,recommended,options]`),
@@ -292,24 +292,38 @@ registers. The corrections, all pinned by tests:
   is reported as a failed call naming `questions[i]` (the store owns the oneshots, so no answer is
   dropped by racing past it).
 * **Delivery** (`src/contract.rs`, `src/tools/result.rs`): the batch result is bounded at
-  `ACTION_BATCH_RESULT_BUDGET_BYTES` (64 KiB, via `completed_outcome_with_budget`), because ten
-  4,000-character custom answers can exceed the ordinary per-result cap. The single form and every
-  other tool stay at `MODEL_TOOL_RESULT_BUDGET_BYTES` (32 KiB); the per-turn aggregate (96 KiB) is
-  unchanged and still applies.
+  `ACTION_BATCH_RESULT_BUDGET_BYTES` (320 KiB of model payload since C3, via
+  `completed_outcome_with_budget`), because ten 4,000-character custom answers can exceed the
+  ordinary per-result cap in the escaped payload currency. The single form and every other tool
+  stay at `MODEL_TOOL_RESULT_BUDGET_BYTES` (32 KiB). The per-turn aggregate ledger
+  (`MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES`, 96 KiB) is unchanged, but note it has no production
+  caller in this build, so it does not re-refuse a full batch; if it is wired in, it must move with
+  this figure (a worst-case legal batch is ~282 KB of payload).
 * **Cap**: `MAX_PENDING_ACTIONS` / `MAX_PARKED_ACTIONS` are 10 (published as
-  `HARNESS_SERVICE_LIMITS.pending_actions`), so a full 10-question batch fits. Before this change
-  the store parser also refused questions over 2,000 characters and option lists over 6; both now
-  match the advertised 4,000 / 2-8 schema.
-* **Single-form result divergence**: none is introduced. The legacy form deliberately keeps
-  returning the recorded `HarnessActionAnswer` verbatim rather than normalizing it into the batch
-  envelope, so a caller that used the old spelling sees the old document; only a `questions` call
-  answers with `answers`. If a future TS wave normalizes the single form too, this table is where
-  the difference must be recorded.
+  `HARNESS_SERVICE_LIMITS.pending_actions`) and count every LIVE question in the SESSION, not one
+  run (`sessions.ts:3604`), so a full 10-question batch fits whether it comes from one run or from
+  several turns/runs. Before this change the store parser also refused questions over 2,000
+  characters and option lists over 6; both now match the advertised 4,000 / 2-8 schema.
+* **One parser, one answer bound**: the strict question validator lives in `src/action_wire.rs`
+  (`core/action.ts`'s `ACTION_REQUEST_LIMITS`), and the model tool path, the host seam
+  (`parse_action_request`) and the answer doors all use it. A custom answer is capped at 4,000
+  UTF-16 code units on BOTH `POST /actions/{id}/answer` and the in-process store door; an
+  over-limit answer is the TS 400 sentence `actionRequest.choice.text is N characters; the maximum
+  is 4000.` rather than an answer that later makes the batch document refuse whole. The budget is
+  counted in `payload::model_payload_bytes` (the escaped width inside the model request), where one
+  control-character code unit costs 7 bytes: ten legal 4,000-unit answers are ~282 KB, so the old
+  64 KiB figure refused legal multi-byte batches whole.
+* **Both forms answer with the model-facing projection**: the recorded `HarnessActionAnswer`
+  (`source`, optional `branchId`) remains the host-promise payload and the persisted
+  `action_answer` event, but the TOOL result is TS's `HarnessActionResult` for the single form and
+  the compact batch entry (with `index`) for a `questions` call. `branchId` never reaches the
+  model, matching TS.
 
 The contract is pinned by `tests/tools.rs` (schema, reserved-`async` acceptance/strip, fan-out
-registration/wait, compact result, 10×4,000 delivery, failure index, validation table),
-`tests/store.rs` (10-question cap and the 4,000/2-8 parser bounds) and `tests/http_sessions.rs`
-(two cards, reverse-order answers, resume after the last answer).
+registration/wait, both result projections, 10×4,000 delivery, failure index, validation table),
+`tests/store.rs` (session-wide cap, the strict parser table, the 4,000 answer bound, newest-64
+history pruning and the listener-reentrancy proof) and `tests/http_sessions.rs` (two cards,
+reverse-order answers, resume after the last answer, the 4,001-character 400).
 
 ## Deliberate deltas
 
