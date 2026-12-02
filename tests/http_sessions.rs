@@ -6925,6 +6925,187 @@ async fn an_owner_question_parks_the_run_and_the_answer_settles_it() {
     server.stop().await;
 }
 
+/// The BATCH `actionRequest`: one tool call opens one card per question, each is answered through
+/// its own `/actions/{request_id}/answer` route, and the run stays parked until the LAST answer
+/// (answering in reverse order proves the wait is per batch, not per first answer). The resumed
+/// model receives the compact `{answers:[...]}` array in INPUT order.
+#[tokio::test]
+async fn an_owner_question_batch_opens_one_card_per_question_and_resumes_after_every_answer() {
+    let root = Root::new("action-batch");
+    let server = TestServer::start(&root).await;
+
+    let batch = json!({
+        "questions": [
+            {
+                "question": "Should I ship the patch?",
+                "options": [
+                    {"id": "yes", "label": "Ship it"},
+                    {"id": "no", "label": "Hold"}
+                ],
+                "recommended": "yes"
+            },
+            {
+                "question": "Which channel?",
+                "options": [
+                    {"id": "stable", "label": "Stable"},
+                    {"id": "beta", "label": "Beta"}
+                ],
+                "recommended": "beta"
+            }
+        ]
+    });
+
+    let (base, _script) = provider(vec![
+        tool_turn(
+            "call-batch",
+            "actionRequest",
+            &batch.to_string(),
+            usage(9, 2),
+        ),
+        answered("both answered", usage(4, 2)),
+    ])
+    .await;
+
+    let (id, _) = create_session(&server, &base, Some("actions")).await;
+    let receipt = submit(&server, &id, "ask two", None).await;
+    let turn_id = receipt.string_at("/turn_id");
+
+    // ONE tool call, TWO cards: the actions list holds both questions, in input order, and each
+    // card carries its own request id and option set.
+    let listed = wait_for(
+        &server,
+        &format!("/v1/harness/sessions/{id}/actions"),
+        |body| body["actions"].as_array().map(Vec::len).unwrap_or(0) == 2,
+        "two waiting questions",
+    )
+    .await;
+
+    assert_eq!(
+        listed.string_at("/actions/0/request/question"),
+        "Should I ship the patch?"
+    );
+    assert_eq!(
+        listed.string_at("/actions/1/request/question"),
+        "Which channel?"
+    );
+    assert_eq!(
+        listed.body["actions"][0]["request"]["options"],
+        json!([{"id": "yes", "label": "Ship it"}, {"id": "no", "label": "Hold"}])
+    );
+    assert_eq!(
+        listed.body["actions"][1]["request"]["options"],
+        json!([{"id": "stable", "label": "Stable"}, {"id": "beta", "label": "Beta"}])
+    );
+    assert_eq!(listed.string_at("/actions/0/turn_id"), turn_id);
+    assert_eq!(listed.string_at("/actions/1/turn_id"), turn_id);
+    let first_id = listed.string_at("/actions/0/request/requestId");
+    let second_id = listed.string_at("/actions/1/request/requestId");
+    assert_ne!(
+        first_id, second_id,
+        "each question gets its own request id and answer route"
+    );
+
+    // Answer the SECOND question first. The run must stay parked on the first.
+    let second = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}/actions/{second_id}/answer"),
+        Some(json!({"choice": {"kind": "option", "option_id": "beta"}})),
+    )
+    .await;
+
+    assert_eq!(second.status, StatusCode::OK, "{}", second.body);
+    assert_eq!(second.body["ok"], json!(true));
+
+    let parked = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/turns/{turn_id}"),
+    )
+    .await;
+
+    assert_eq!(
+        parked.string_at("/turn/status"),
+        "running",
+        "one answer is not the whole batch: {}",
+        parked.body
+    );
+
+    // Answer the first with free text. Now the batch can settle and the run can resume.
+    let first = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}/actions/{first_id}/answer"),
+        Some(json!({"choice": {"kind": "custom", "text": "ship it now"}})),
+    )
+    .await;
+
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    wait_for_turn(&server, &id, &turn_id, "done").await;
+
+    let events = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/turns/{turn_id}/events"),
+    )
+    .await;
+
+    // Two answers are two recorded `action_answer` events, one per question/request.
+    let answer_events = events.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["event"]["type"] == json!("action_answer"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(answer_events.len(), 2);
+    assert_eq!(
+        answer_events[0]["event"]["requestId"],
+        json!(second_id),
+        "the first recorded answer is the first one the owner gave"
+    );
+    assert_eq!(answer_events[1]["event"]["requestId"], json!(first_id));
+
+    // The resumed model reads ONE compact result, ordered by INPUT question (not answer order),
+    // with the option label resolved and the custom text kept.
+    let tool_result = events.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["event"]["type"] == json!("tool_result")
+                && row["event"]["name"] == json!("actionRequest")
+        })
+        .expect("the batch's tool result");
+
+    assert_eq!(tool_result["event"]["isError"], json!(false));
+    let content: Value = serde_json::from_str(
+        tool_result["event"]["content"]
+            .as_str()
+            .expect("the batch result is a JSON string"),
+    )
+    .expect("the compact batch result parses");
+
+    assert_eq!(
+        content,
+        json!({
+            "answers": [
+                {
+                    "requestId": first_id,
+                    "answeredBy": "owner",
+                    "choice": { "kind": "custom", "text": "ship it now" }
+                },
+                {
+                    "requestId": second_id,
+                    "answeredBy": "owner",
+                    "choice": { "kind": "option", "optionId": "beta", "label": "Beta" }
+                }
+            ]
+        })
+    );
+
+    let empty = get(&server, &format!("/v1/harness/sessions/{id}/actions")).await;
+    assert_eq!(empty.body["actions"].as_array().map(Vec::len), Some(0));
+
+    server.stop().await;
+}
+
 // ---------------------------------------------------------------------------
 // 15 - the store's host view is LIVE, not a boot snapshot (T7a)
 // ---------------------------------------------------------------------------

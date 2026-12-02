@@ -29,16 +29,20 @@ use crate::store::{
 use futures_util::future::BoxFuture;
 
 /// Questions one run may have parked at once (`core/action.ts MAX_PENDING_ACTIONS`, re-exported
-/// through `contract::MAX_PENDING_ACTIONS`).
+/// through `contract::MAX_PENDING_ACTIONS`). 10 is also the `actionRequest` batch ceiling, so a
+/// full batch can register every question through this same per-run cap.
 pub const MAX_PARKED_ACTIONS: usize = crate::contract::MAX_PENDING_ACTIONS;
 
 /// An option list must have at least this many entries (`core/action.ts ACTION_REQUEST_LIMITS`), and
-/// at most six. The minimum is what makes "Recommended" mean something.
+/// at most eight. The minimum is what makes "Recommended" mean something; the maximum is the same
+/// `2-8` the advertised `actionRequest` schema declares, so the schema is real rather than prose.
 pub const ACTION_OPTIONS_MIN: usize = 2;
-pub const ACTION_OPTIONS_MAX: usize = 6;
+pub const ACTION_OPTIONS_MAX: usize = 8;
 
-/// The longest question the host accepts (`ACTION_REQUEST_LIMITS.questionMax`).
-pub const ACTION_QUESTION_MAX_CHARS: usize = 2_000;
+/// The longest question the host accepts (`ACTION_REQUEST_LIMITS.questionMax`). This matches the
+/// tool schema's `maxLength: 4000`; the old 2,000 here refused questions the advertised schema
+/// accepted.
+pub const ACTION_QUESTION_MAX_CHARS: usize = 4_000;
 
 /// Tasks one session may hold (`core/task.ts MAX_TASKS`).
 pub const MAX_TASKS: usize = 1_000;

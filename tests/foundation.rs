@@ -87,7 +87,7 @@ fn service_info_serializes_with_the_contract_shape() {
             "attachment_bytes": 4_194_304_u64,
             "total_attachment_bytes": 8_388_608_u64,
             "result_references": 16_u64,
-            "pending_actions": 4_u64,
+            "pending_actions": 10_u64,
             "steer_records": 64_u64,
             "created_tools": 32_u64,
             // `harness-api.ts:231` / `harness-server.swagger.yaml:296` both publish **32768**.

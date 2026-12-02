@@ -644,8 +644,17 @@ expires that conversation's unanswered action requests, and checkpoints before i
 * `pending_action_count` is the ENTRY count (`api-reads.ts:257` `pendingActions.size`), so an answered
   question keeps counting until it is pruned; the live list is `list_actions`'s `pending`.
 * The action host mints its own `requestId` and REPLACES a submitted one (`types/index.ts:865`); the
-  cap is four waiting questions per run, and the resolved promise payload is the recorded
-  `HarnessActionAnswer` verbatim.
+  cap is ten waiting questions per run (also the `actionRequest` batch ceiling, so a full 10-question
+  call can park every entry), and the resolved promise payload is the recorded
+  `HarnessActionAnswer` verbatim for the LEGACY single form. The batch form `{questions:[...]}` fans
+  out to N normal single-question requests and answers the model with the compact
+  `{answers:[requestId, answeredBy, choice]}` array instead; that result is delivered against the
+  action-batch budget (64 KiB) because ten 4,000-character custom answers exceed the ordinary 32 KiB
+  per-result cap. The batch is the only way to have more than one live owner question per run on
+  this build's sequentially executed turn loop. The reserved CALL-LEVEL `async` boolean is accepted
+  and stripped before the exact-key validator (TS accepts it on `actionRequest`), but this crate has
+  no background tool-call mode, so the switch is ignored and the call always runs inline; a
+  non-boolean is a readable type refusal, and every other undeclared key stays rejected.
 * `reset_session` refuses with its own sentence while a run or a backlog exists; the shared busy
   sentence is used by exactly two verbs (`agents.rs:174`, `threads.rs:376`), and a declarative PATCH
   lands during a run. `delete_thread` states the specific "still has live work" refusal first.

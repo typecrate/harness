@@ -493,7 +493,7 @@ async fn the_boot_document_advertises_the_contract() {
             "attachment_bytes": 4_194_304,
             "total_attachment_bytes": 8_388_608,
             "result_references": 16,
-            "pending_actions": 4,
+            "pending_actions": 10,
             "steer_records": 64,
             "created_tools": 32,
             // `harness-api.ts:231` / `harness-server.swagger.yaml:296`: the contract publishes

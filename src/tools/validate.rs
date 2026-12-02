@@ -96,7 +96,13 @@ fn tool_owns_async(schema: &Value) -> bool {
 
 /// Removes the reserved switch from a shallow copy, applying the reference's one type gate: a
 /// supplied `async` MUST be a boolean; `null`, a number and a string are readable refusals.
-fn strip_reserved_async(
+///
+/// `pub(super)` because `tools/mod.rs`'s two-form `actionRequest` validator calls it too: `async`
+/// is a CALL-LEVEL switch (`core/tool.ts`), not an action argument, so it must be stripped before
+/// that validator's exact-key check. The Rust runtime has no background tool-call mode, so the
+/// value is accepted and ignored there - the point is only that a TS-legal call is not rejected as
+/// an unknown argument.
+pub(super) fn strip_reserved_async(
     tool: &str,
     object: &Map<String, Value>,
 ) -> Result<Map<String, Value>, String> {

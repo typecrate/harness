@@ -259,6 +259,58 @@ registers. The corrections, all pinned by tests:
   notes now state that `serde_json` REJECTS an unpaired surrogate at parse time instead of claiming a
   U+FFFD substitution.
 
+## Closed: multi-question `actionRequest` (2026-12-02)
+
+`actionRequest` now accepts TWO mutually exclusive forms, mirrored from the reference contract:
+
+| Form | Arguments | Result |
+| --- | --- | --- |
+| single (legacy) | `{question, recommended, options}` | the recorded `HarnessActionAnswer` (`requestId`, `choice`, `source`) — unchanged |
+| batch | `{questions:[{question, recommended, options}, ...]}` | `{answers:[{requestId, answeredBy, choice}]}` in INPUT order |
+
+* **Schema** (`src/tools/catalogue.rs`): one object with `properties` for all four keys, `anyOf`
+  of the two required-key sets (`questions` branch first, then `[question,recommended,options]`),
+  and `additionalProperties:false` at the top and at every question/option level. The schema
+  literal and the tool description are byte-identical to T1's `ACTION_REQUEST_METADATA` in
+  `tools/runtime/actionRequest.tool.ts` (2026-12-02), including every property description and the
+  `anyOf` order. The batch array is 1-10 entries (the parked-action ceiling) and the description
+  states 1-10. Per question: question trimmed 1-4,000, options 2-8, option id 1-32 matching
+  `/^[A-Za-z0-9_-]+$/ and unique within its question, label 1-120, description ≤500,
+  `recommended` an offered id. Mixing the forms is a readable tool rejection.
+* **Reserved `async` switch** (`src/tools/mod.rs`, `src/tools/validate.rs`): `async` is a
+  CALL-LEVEL switch, not an action argument, so the shared `strip_reserved_async` gate removes it
+  before the exact-key check - the TS harness accepts `{"async": true}` on `actionRequest`
+  (`harness.tool-async-switch.test.ts:1400-1452`). A boolean is accepted and **ignored**: this
+  crate has no background tool-call mode (the turn loop awaits every call in order,
+  `src/turn.rs:423-431`, and `ToolExecCtx` carries no mode field), so the call always runs inline.
+  A non-boolean is the reference's readable type refusal; every other undeclared key is still a
+  rejection. This is an acceptance-parity fix, not a mode override.
+* **Fan-out** (`src/tools/mod.rs`): `join_all` mints N ordinary `ActionHost::request` calls, whose
+  store host registers one pending entry (one `requestId`, one card, one
+  `/actions/{request_id}/answer`) per question on the future's first poll. No route or wire
+  request/answer shape changed. The tool result is withheld until EVERY future settles; a failure
+  is reported as a failed call naming `questions[i]` (the store owns the oneshots, so no answer is
+  dropped by racing past it).
+* **Delivery** (`src/contract.rs`, `src/tools/result.rs`): the batch result is bounded at
+  `ACTION_BATCH_RESULT_BUDGET_BYTES` (64 KiB, via `completed_outcome_with_budget`), because ten
+  4,000-character custom answers can exceed the ordinary per-result cap. The single form and every
+  other tool stay at `MODEL_TOOL_RESULT_BUDGET_BYTES` (32 KiB); the per-turn aggregate (96 KiB) is
+  unchanged and still applies.
+* **Cap**: `MAX_PENDING_ACTIONS` / `MAX_PARKED_ACTIONS` are 10 (published as
+  `HARNESS_SERVICE_LIMITS.pending_actions`), so a full 10-question batch fits. Before this change
+  the store parser also refused questions over 2,000 characters and option lists over 6; both now
+  match the advertised 4,000 / 2-8 schema.
+* **Single-form result divergence**: none is introduced. The legacy form deliberately keeps
+  returning the recorded `HarnessActionAnswer` verbatim rather than normalizing it into the batch
+  envelope, so a caller that used the old spelling sees the old document; only a `questions` call
+  answers with `answers`. If a future TS wave normalizes the single form too, this table is where
+  the difference must be recorded.
+
+The contract is pinned by `tests/tools.rs` (schema, reserved-`async` acceptance/strip, fan-out
+registration/wait, compact result, 10×4,000 delivery, failure index, validation table),
+`tests/store.rs` (10-question cap and the 4,000/2-8 parser bounds) and `tests/http_sessions.rs`
+(two cards, reverse-order answers, resume after the last answer).
+
 ## Deliberate deltas
 
 Each of these is a place where the crate states something the reference states differently. They are

@@ -2408,6 +2408,898 @@ async fn task_passes_through_the_host_and_action_request_answers_with_the_choice
     assert_eq!(unknown_option.duration_ms, 0, "the host was never asked");
 }
 
+/// An action host that records each canonical request and answers it with the question's
+/// recommended option, so the arguments a call hands the host can be inspected directly.
+struct RecordingActionHost {
+    requests: std::sync::Mutex<Vec<Value>>,
+}
+
+impl RecordingActionHost {
+    fn new() -> Self {
+        Self {
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.requests.lock().expect("the request log").clone()
+    }
+}
+
+impl ActionHost for RecordingActionHost {
+    fn request(
+        &self,
+        request: Value,
+    ) -> futures_util::future::BoxFuture<'static, Result<Value, String>> {
+        let option_id = request
+            .get("recommended")
+            .and_then(Value::as_str)
+            .unwrap_or("a")
+            .to_owned();
+        self.requests.lock().expect("the request log").push(request);
+
+        Box::pin(async move {
+            Ok(json!({
+                "requestId": "req-recording",
+                "choice": { "kind": "option", "optionId": option_id },
+                "source": "owner",
+            }))
+        })
+    }
+}
+
+/// The reserved per-call `async` switch is CALL-LEVEL, not an action argument: TS strips it in
+/// its shared parameter resolver (`core/schema-validation.ts` `resolveToolParameters`), so the
+/// TS `actionRequest` accepts `{"async": true}` (see
+/// `harness.tool-async-switch.test.ts:1400-1452`). This crate has no background tool-call mode
+/// (the turn loop awaits each call in order, `src/turn.rs:423-431`), so the switch is accepted
+/// and IGNORED here - but it must not be rejected as an unknown action key. Every OTHER
+/// undeclared key stays a rejection.
+#[tokio::test]
+async fn the_reserved_async_switch_is_accepted_and_stripped_before_action_validation() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-async");
+    let host = std::sync::Arc::new(RecordingActionHost::new());
+
+    let single = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({
+            "question": "Which path?",
+            "recommended": "a",
+            "options": [
+                { "id": "a", "label": "A" },
+                { "id": "b", "label": "B" }
+            ],
+            "async": true,
+        }),
+        &fixture.directory,
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn ActionHost>,
+    )
+    .await;
+
+    assert!(single.ok, "{single:?}");
+    assert_eq!(single.error, None);
+    assert_eq!(
+        single.content,
+        json!({
+            "requestId": "req-recording",
+            "choice": { "kind": "option", "optionId": "a" },
+            "source": "owner",
+        })
+        .to_string(),
+        "the single form still returns the recorded HarnessActionAnswer"
+    );
+
+    let requests = host.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0],
+        json!({
+            "question": "Which path?",
+            "recommended": "a",
+            "options": [
+                { "id": "a", "label": "A" },
+                { "id": "b", "label": "B" }
+            ],
+            "allowCustom": true,
+        }),
+        "the reserved switch is call-level and never reaches the host as an action argument"
+    );
+
+    // The switch rides the top level of a BATCH call too; each per-question request is clean.
+    let batch = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({
+            "questions": [
+                {
+                    "question": "One?",
+                    "recommended": "a",
+                    "options": [
+                        { "id": "a", "label": "A" },
+                        { "id": "b", "label": "B" }
+                    ]
+                },
+                {
+                    "question": "Two?",
+                    "recommended": "b",
+                    "options": [
+                        { "id": "a", "label": "A" },
+                        { "id": "b", "label": "B" }
+                    ]
+                }
+            ],
+            "async": true,
+        }),
+        &fixture.directory,
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn ActionHost>,
+    )
+    .await;
+
+    assert!(batch.ok, "{batch:?}");
+    let requests = host.requests();
+    assert_eq!(requests.len(), 3, "one single + two batch questions");
+    assert!(
+        !requests[1]
+            .as_object()
+            .expect("an object")
+            .contains_key("async")
+            && !requests[2]
+                .as_object()
+                .expect("an object")
+                .contains_key("async"),
+        "the switch never becomes part of a batch question request"
+    );
+
+    // A non-boolean switch is the reference's readable type refusal, before any host request.
+    let refused = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({
+            "question": "Which path?",
+            "recommended": "a",
+            "options": [
+                { "id": "a", "label": "A" },
+                { "id": "b", "label": "B" }
+            ],
+            "async": "yes",
+        }),
+        &fixture.directory,
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn ActionHost>,
+    )
+    .await;
+
+    assert!(!refused.ok);
+    assert_eq!(refused.duration_ms, 0, "the host was never asked");
+    assert_eq!(
+        refused.error.as_deref(),
+        Some(
+            "Tool \"actionRequest\" received arguments that do not match its schema: property \
+             \"async\" must be a boolean (true for async, false for sync); received \"yes\"."
+        )
+    );
+    assert_eq!(
+        host.requests().len(),
+        3,
+        "the refusal never reached the host"
+    );
+}
+
+/// The `actionRequest` row's two-form schema: the legacy `question/recommended/options` keys and
+/// the batch `questions` array, joined by `anyOf` and closed at both levels. Pins the contract
+/// T2 mirrors from the TS side: 2-8 options per question, 1-10 questions, exact-key objects, and
+/// the description that teaches "each card" / "resume after EVERY answer" / "do not mix".
+#[test]
+fn the_action_request_schema_declares_the_single_and_batch_forms() {
+    let entry = catalogue::find("actionRequest").expect("the actionRequest row is catalogued");
+    let schema: Value = serde_json::from_str(entry.parameters_json).expect("the schema parses");
+
+    assert_eq!(schema["type"], json!("object"));
+    assert_eq!(schema["additionalProperties"], json!(false));
+    assert_eq!(
+        schema["anyOf"],
+        json!([
+            { "required": ["questions"] },
+            { "required": ["question", "recommended", "options"] }
+        ]),
+        "the top level is the either/or of the two required-key sets, in T1's literal order"
+    );
+
+    // T1's literal declares the four properties in this order; `serde_json` preserves it.
+    assert_eq!(
+        schema["properties"]
+            .as_object()
+            .expect("the properties object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["question", "recommended", "options", "questions"]
+    );
+
+    // The single form's bounds and descriptions are T1's literal.
+    assert_eq!(schema["properties"]["question"]["maxLength"], json!(4000));
+    assert_eq!(
+        schema["properties"]["question"]["description"],
+        json!(
+            "The one question to ask. Be specific about the decision and why it matters. Maximum 4000 characters."
+        )
+    );
+    assert_eq!(
+        schema["properties"]["recommended"]["description"],
+        json!(
+            "Id of the option you recommend. MUST exactly match one of the supplied option ids; an unknown id is rejected (there is no automatic fallback)."
+        )
+    );
+    assert_eq!(schema["properties"]["options"]["minItems"], json!(2));
+    assert_eq!(schema["properties"]["options"]["maxItems"], json!(8));
+    assert_eq!(
+        schema["properties"]["options"]["description"],
+        json!(
+            "Alternative answers, 2-8 entries with unique ids. The owner can still reply with free text."
+        )
+    );
+    assert_eq!(
+        schema["properties"]["options"]["items"]["additionalProperties"],
+        json!(false)
+    );
+    assert_eq!(
+        schema["properties"]["options"]["items"]["properties"]["id"]["description"],
+        json!(
+            "Stable id, 1-32 characters of letters, digits, \"_\" or \"-\". Unique within this request."
+        )
+    );
+
+    // The batch form: 1-10 entries (the cap is the parked-action cap), each an exact-key
+    // question object with the same per-question bounds.
+    let questions = &schema["properties"]["questions"];
+    assert_eq!(questions["type"], json!("array"));
+    assert_eq!(questions["minItems"], json!(1));
+    assert_eq!(questions["maxItems"], json!(10));
+    assert_eq!(
+        questions["maxItems"].as_u64(),
+        Some(typecrate_harness::contract::MAX_PENDING_ACTIONS as u64),
+        "the batch ceiling is the per-run parked-action cap, so a full batch always fits"
+    );
+    assert_eq!(
+        questions["description"],
+        json!(
+            "Batch form: 1-10 independent questions asked in ONE call. Each entry has the same {question, recommended, options} shape as the single form. Every entry becomes its own card and the run resumes only after EVERY entry is answered. Do not send question/recommended/options alongside this key."
+        )
+    );
+    assert_eq!(questions["items"]["additionalProperties"], json!(false));
+    assert_eq!(
+        questions["items"]["required"],
+        json!(["question", "recommended", "options"])
+    );
+    assert_eq!(
+        questions["items"]["properties"]["question"]["description"],
+        json!(
+            "One question of the batch. Be specific about the decision and why it matters. Maximum 4000 characters."
+        )
+    );
+    assert_eq!(
+        questions["items"]["properties"]["recommended"]["description"],
+        json!(
+            "Id of the option you recommend for THIS question. MUST exactly match one of this entry's option ids; an unknown id is rejected."
+        )
+    );
+    assert_eq!(
+        questions["items"]["properties"]["options"]["description"],
+        json!(
+            "Alternative answers for THIS question, 2-8 entries with unique ids inside the entry. The owner can still reply with free text."
+        )
+    );
+    assert_eq!(
+        questions["items"]["properties"]["question"]["maxLength"],
+        json!(4000)
+    );
+    assert_eq!(
+        questions["items"]["properties"]["options"]["minItems"],
+        json!(2)
+    );
+    assert_eq!(
+        questions["items"]["properties"]["options"]["maxItems"],
+        json!(8)
+    );
+
+    // The description is what the model reads: it must state the 1-10 range, the grouping, the
+    // all-answers resume rule, and the no-mixing rule.
+    assert!(
+        entry
+            .description
+            .contains("For 1-10 INDEPENDENT questions in one go supply `questions: [...]`"),
+        "{}",
+        entry.description
+    );
+    assert!(
+        entry
+            .description
+            .contains("every question becomes its own card and the run resumes only after EVERY question is answered"),
+        "{}",
+        entry.description
+    );
+    assert!(
+        entry.description.contains("Never mix the two forms"),
+        "{}",
+        entry.description
+    );
+    assert!(
+        !entry.description.contains("2-10")
+            && !questions["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("2-10"),
+        "the standardized range is 1-10 everywhere"
+    );
+    assert!(
+        !entry
+            .description
+            .contains("Ask at most one focused question")
+    );
+}
+
+/// One parked answer: the request the host was given plus the oneshot the test answers with.
+type ParkedAnswer = (Value, tokio::sync::oneshot::Sender<Value>);
+
+/// A batch host that registers every request and WAITS for the test to answer it. This is the
+/// only way to observe the fan-out's two ordering promises: all N register before any answer,
+/// and the tool call settles only after the LAST one.
+struct ParkingBatchHost {
+    parked: std::sync::Arc<std::sync::Mutex<Vec<Option<ParkedAnswer>>>>,
+}
+
+impl ParkingBatchHost {
+    fn new() -> Self {
+        Self {
+            parked: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.parked
+            .lock()
+            .expect("the parking lot")
+            .iter()
+            .flatten()
+            .map(|(request, _)| request.clone())
+            .collect()
+    }
+
+    fn answer(&self, index: usize, answer: Value) {
+        let (_, sender) = self
+            .parked
+            .lock()
+            .expect("the parking lot")
+            .get_mut(index)
+            .and_then(Option::take)
+            .expect("that question is still parked");
+        sender.send(answer).expect("the batch is still waiting");
+    }
+}
+
+impl ActionHost for ParkingBatchHost {
+    fn request(
+        &self,
+        request: Value,
+    ) -> futures_util::future::BoxFuture<'static, Result<Value, String>> {
+        let parked = std::sync::Arc::clone(&self.parked);
+
+        Box::pin(async move {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            parked
+                .lock()
+                .expect("the parking lot")
+                .push(Some((request, sender)));
+
+            receiver
+                .await
+                .map_err(|_| "the test dropped this answer".to_owned())
+        })
+    }
+}
+
+/// A batch host that answers every request with a custom text of exactly 4,000 characters, so
+/// ten answers model the largest legal batch. The per-answer prefix makes delivery order
+/// observable.
+struct LongAnswerBatchHost {
+    calls: AtomicUsize,
+}
+
+impl ActionHost for LongAnswerBatchHost {
+    fn request(
+        &self,
+        _request: Value,
+    ) -> futures_util::future::BoxFuture<'static, Result<Value, String>> {
+        let index = self.calls.fetch_add(1, Ordering::SeqCst);
+
+        Box::pin(async move {
+            Ok(json!({
+                "requestId": format!("req-long-{index:02}"),
+                "choice": {
+                    "kind": "custom",
+                    // "a0:" is 3 characters, so 3 + 3,997 = 4,000.
+                    "text": format!("a{index}:{}", "x".repeat(3_997)),
+                },
+                "source": if index.is_multiple_of(2) { "owner" } else { "auto" },
+            }))
+        })
+    }
+}
+
+/// A batch host that FAILS one question and answers the rest, to prove the batch waits for every
+/// future and reports the failure by index instead of returning a partial success.
+struct OneFailingBatchHost {
+    calls: AtomicUsize,
+}
+
+impl ActionHost for OneFailingBatchHost {
+    fn request(
+        &self,
+        request: Value,
+    ) -> futures_util::future::BoxFuture<'static, Result<Value, String>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let question = request
+            .get("question")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+
+        Box::pin(async move {
+            if question.contains("two") {
+                return Err("the owner went offline".to_owned());
+            }
+
+            Ok(json!({
+                "requestId": format!("req-{question}"),
+                "choice": { "kind": "option", "optionId": "a" },
+                "source": "owner",
+            }))
+        })
+    }
+}
+
+/// A batch mints N NORMAL single-question requests: every one registers (its own pending entry,
+/// its own answer), none settles the call until ALL are answered, and the result is the compact
+/// `{answers:[...]}` array in INPUT order with option labels resolved from the original question.
+#[tokio::test]
+async fn an_action_request_batch_fans_out_waits_for_every_answer_and_returns_compact_answers() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-batch-wait");
+    let host = std::sync::Arc::new(ParkingBatchHost::new());
+
+    let batch = json!({
+        "questions": [
+            {
+                "question": "  Which build should ship?  ",
+                "recommended": " b ",
+                "options": [
+                    { "id": "a", "label": " Debug " },
+                    { "id": "b", "label": " Release ", "description": " ship the release " }
+                ]
+            },
+            {
+                "question": "Which channel?",
+                "recommended": "beta",
+                "options": [
+                    { "id": "stable", "label": "Stable" },
+                    { "id": "beta", "label": "Beta" }
+                ]
+            }
+        ]
+    });
+
+    let mut call = Box::pin(call_with_action(
+        &runtime,
+        "actionRequest",
+        batch,
+        &fixture.directory,
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn ActionHost>,
+    ));
+
+    // The first poll drives join_all through every host future's FIRST poll, which is where
+    // StoreActionHost registers a pending question. Both are therefore live before any answer.
+    assert!(
+        futures_util::poll!(call.as_mut()).is_pending(),
+        "the batch waits for its answers"
+    );
+
+    let parked = host.requests();
+    assert_eq!(
+        parked.len(),
+        2,
+        "both questions registered before any answer"
+    );
+    assert_eq!(
+        parked[0],
+        json!({
+            "question": "Which build should ship?",
+            "recommended": "b",
+            "options": [
+                { "id": "a", "label": "Debug" },
+                { "id": "b", "label": "Release", "description": "ship the release" }
+            ],
+            "allowCustom": true,
+        }),
+        "each entry is the canonical legacy request, trimmed, with allowCustom"
+    );
+    assert_eq!(
+        parked[1]["question"],
+        json!("Which channel?"),
+        "input order is preserved"
+    );
+
+    // Answering only the FIRST question must not settle the call.
+    host.answer(
+        0,
+        json!({
+            "requestId": "req-batch-1",
+            "choice": { "kind": "option", "optionId": "b" },
+            "source": "owner",
+        }),
+    );
+
+    assert!(
+        futures_util::poll!(call.as_mut()).is_pending(),
+        "the call resumes only after EVERY question is answered"
+    );
+
+    // The second answer is a free-text answer from an automatic owner fork; branchId is part of the
+    // recorded envelope but is deliberately absent from the compact batch entry.
+    host.answer(
+        1,
+        json!({
+            "requestId": "req-batch-2",
+            "choice": { "kind": "custom", "text": "ship beta" },
+            "source": "auto",
+            "branchId": "branch-7",
+        }),
+    );
+
+    let outcome = match futures_util::poll!(call.as_mut()) {
+        std::task::Poll::Ready(outcome) => outcome,
+        std::task::Poll::Pending => {
+            panic!("both questions were answered, so the batch must settle")
+        }
+    };
+
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.panels, None);
+    assert_eq!(outcome.media, None);
+    assert_eq!(
+        outcome.content,
+        json!({
+            "answers": [
+                {
+                    "requestId": "req-batch-1",
+                    "answeredBy": "owner",
+                    "choice": { "kind": "option", "optionId": "b", "label": "Release" }
+                },
+                {
+                    "requestId": "req-batch-2",
+                    "answeredBy": "auto",
+                    "choice": { "kind": "custom", "text": "ship beta" }
+                }
+            ]
+        })
+        .to_string(),
+        "the compact result is ordered by input and carries no question text or option descriptions"
+    );
+}
+
+/// A full legal batch delivers ten 4,000-character custom answers. The compact document is over
+/// the ordinary 32 KiB per-result cap, so this pins the batch-only 64 KiB delivery budget: every
+/// answer must reach the model, none may be refused or cut.
+#[tokio::test]
+async fn a_ten_question_batch_delivers_ten_full_length_custom_answers() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-batch-delivery");
+    let budget = typecrate_harness::contract::ACTION_BATCH_RESULT_BUDGET_BYTES;
+
+    assert_eq!(
+        typecrate_harness::contract::MODEL_TOOL_RESULT_BUDGET_BYTES,
+        32 * 1024,
+        "the ordinary single-result cap is not moved"
+    );
+    assert_eq!(budget, 64 * 1024);
+    assert!(
+        budget < typecrate_harness::contract::MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES,
+        "one full batch fits inside the unchanged 96 KiB per-turn aggregate"
+    );
+
+    let questions = (0..10)
+        .map(|index| {
+            json!({
+                "question": format!("Question {index}?"),
+                "recommended": "a",
+                "options": [
+                    { "id": "a", "label": "A" },
+                    { "id": "b", "label": "B" }
+                ]
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let outcome = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({ "questions": questions }),
+        &fixture.directory,
+        std::sync::Arc::new(LongAnswerBatchHost {
+            calls: AtomicUsize::new(0),
+        }),
+    )
+    .await;
+
+    assert!(
+        outcome.ok,
+        "the batch result is delivered, not refused: {outcome:?}"
+    );
+    assert_eq!(outcome.error, None);
+
+    // The premise: the compact document really is bigger than the ordinary result cap, so only the
+    // batch budget can deliver it whole.
+    assert!(
+        outcome.content.len() > typecrate_harness::contract::MODEL_TOOL_RESULT_BUDGET_BYTES,
+        "the fixture must exceed the ordinary 32 KiB cap ({} bytes)",
+        outcome.content.len()
+    );
+    assert!(
+        outcome.content.len() <= budget,
+        "the batch stays inside its own 64 KiB budget ({} bytes)",
+        outcome.content.len()
+    );
+
+    let document: Value = serde_json::from_str(&outcome.content).expect("the batch result is JSON");
+    let answers = document["answers"].as_array().expect("the answers array");
+
+    assert_eq!(answers.len(), 10);
+    for (index, answer) in answers.iter().enumerate() {
+        assert_eq!(answer["requestId"], json!(format!("req-long-{index:02}")));
+        assert_eq!(
+            answer["answeredBy"],
+            json!(if index.is_multiple_of(2) {
+                "owner"
+            } else {
+                "auto"
+            })
+        );
+        assert_eq!(answer["choice"]["kind"], json!("custom"));
+        assert_eq!(
+            answer["choice"]["text"],
+            json!(format!("a{index}:{}", "x".repeat(3_997))),
+            "answer {index} reaches the model in full, in input order"
+        );
+        assert_eq!(answer["choice"]["text"].as_str().map(str::len), Some(4_000));
+    }
+}
+
+/// One failed question makes the whole batch a FAILED call naming its index; the other futures
+/// are still awaited (all three host calls happen) and no partial `answers` array is returned as
+/// if the batch were complete.
+#[tokio::test]
+async fn a_failed_batch_question_names_its_index_and_never_reports_partial_success() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-batch-failure");
+    let host = std::sync::Arc::new(OneFailingBatchHost {
+        calls: AtomicUsize::new(0),
+    });
+
+    let question = |label: &str| {
+        json!({
+            "question": format!("Question {label}?"),
+            "recommended": "a",
+            "options": [
+                { "id": "a", "label": "A" },
+                { "id": "b", "label": "B" }
+            ]
+        })
+    };
+
+    let outcome = call_with_action(
+        &runtime,
+        "actionRequest",
+        json!({ "questions": [question("one"), question("two"), question("three")] }),
+        &fixture.directory,
+        std::sync::Arc::clone(&host) as std::sync::Arc<dyn ActionHost>,
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        host.calls.load(Ordering::SeqCst),
+        3,
+        "every question was still asked"
+    );
+    let expected = "Tool \"actionRequest\" failed: actionRequest could not resolve every question \
+                    (1/3 failed: questions[1]). questions[1]: the owner went offline";
+    assert_eq!(outcome.error.as_deref(), Some(expected));
+    assert_eq!(outcome.content, expected);
+}
+
+/// Validation parity for both forms: exact keys at every level, the 1-10 batch range, and the
+/// per-question bounds/business rules. Every case is REJECTED before a host is asked, so the
+/// duration is 0.
+#[tokio::test]
+async fn action_request_batch_validation_mirrors_the_advertised_schema() {
+    let runtime = registry();
+    let fixture = Fixture::new("action-batch-validation");
+
+    let question = |id: &str| {
+        json!({
+            "question": format!("Question {id}?"),
+            "recommended": "a",
+            "options": [
+                { "id": "a", "label": "A" },
+                { "id": "b", "label": "B" }
+            ]
+        })
+    };
+    let batch_of = |count: usize| {
+        let entries = (0..count)
+            .map(|index| question(&index.to_string()))
+            .collect::<Vec<_>>();
+        json!({ "questions": entries })
+    };
+
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({}),
+            "actionRequest received arguments that do not match its schema: missing required property \"question\".",
+        ),
+        (
+            json!({
+                "question": "Single?",
+                "recommended": "a",
+                "options": [{ "id": "a", "label": "A" }, { "id": "b", "label": "B" }],
+                "questions": [question("x")],
+            }),
+            "actionRequest parameters must declare exactly one form: question/recommended/options for ONE question, or questions for a batch of 1-10 independent questions; the two forms cannot be mixed.",
+        ),
+        (
+            json!({ "questions": {} }),
+            "actionRequest questions must be an array of question objects.",
+        ),
+        (
+            json!({ "questions": [] }),
+            "actionRequest questions must hold between 1 and 10 entries; received 0.",
+        ),
+        (
+            batch_of(11),
+            "actionRequest questions must hold between 1 and 10 entries; received 11.",
+        ),
+        (
+            json!({ "questions": [question("x")], "extra": 1 }),
+            "actionRequest has unknown property \"extra\". Allowed properties: question, recommended, options, questions.",
+        ),
+        (
+            json!({ "questions": [{
+                "question": "Question?",
+                "recommended": "a",
+                "options": [{ "id": "a", "label": "A" }, { "id": "b", "label": "B" }],
+                "extra": 1,
+            }] }),
+            "actionRequest questions[0] has unknown property \"extra\". Allowed properties: question, recommended, options.",
+        ),
+        (
+            json!({ "questions": [7] }),
+            "actionRequest questions[0] must be an object.",
+        ),
+        (
+            json!({ "questions": [{
+                "question": "Question?",
+                "recommended": "a",
+                "options": [{ "id": "a", "label": "A" }, { "id": "a", "label": "Again" }],
+            }] }),
+            "actionRequest questions[0].options[1].id duplicates option id \"a\".",
+        ),
+        (
+            json!({ "questions": [{
+                "question": "Question?",
+                "recommended": "a",
+                "options": [{ "id": "a", "label": "A" }, { "id": "bad id", "label": "Bad" }],
+            }] }),
+            "actionRequest questions[0].options[1].id must be a string of letters, digits, \"_\" or \"-\" (1-32 characters).",
+        ),
+        (
+            json!({ "questions": [{
+                "question": "Question?",
+                "recommended": "a",
+                "options": [
+                    { "id": "a", "label": "L".repeat(121) },
+                    { "id": "b", "label": "B" }
+                ],
+            }] }),
+            "actionRequest questions[0].options[0].label must be a non-empty string of at most 120 characters for \"a\".",
+        ),
+        (
+            json!({ "questions": [{
+                "question": "Question?",
+                "recommended": "a",
+                "options": [
+                    { "id": "a", "label": "A", "description": "D".repeat(501) },
+                    { "id": "b", "label": "B" }
+                ],
+            }] }),
+            "actionRequest questions[0].options[0].description must be a string of at most 500 characters.",
+        ),
+        (
+            json!({ "questions": [{
+                "question": "Question?",
+                "recommended": "x",
+                "options": [{ "id": "a", "label": "A" }, { "id": "b", "label": "B" }],
+            }] }),
+            "actionRequest questions[0].recommended \"x\" is not one of the supplied option ids.",
+        ),
+        (
+            json!({ "questions": [{
+                "question": "   ",
+                "recommended": "a",
+                "options": [{ "id": "a", "label": "A" }, { "id": "b", "label": "B" }],
+            }] }),
+            "actionRequest questions[0].question must be a non-blank string of at most 4000 characters.",
+        ),
+        (
+            json!({
+                "question": "Single?",
+                "recommended": "a",
+                "options": [{ "id": "a", "label": "A" }, { "id": "b", "label": "B" }],
+                "allowCustom": true,
+            }),
+            "actionRequest has unknown property \"allowCustom\". Allowed properties: question, recommended, options, questions.",
+        ),
+        (
+            json!({
+                "question": "q".repeat(4_001),
+                "recommended": "a",
+                "options": [{ "id": "a", "label": "A" }, { "id": "b", "label": "B" }],
+            }),
+            "actionRequest question must be a non-blank string of at most 4000 characters.",
+        ),
+        (
+            json!({
+                "question": "Single?",
+                "recommended": "a",
+                "options": [
+                    { "id": "a", "label": "A" }, { "id": "b", "label": "B" },
+                    { "id": "c", "label": "C" }, { "id": "d", "label": "D" },
+                    { "id": "e", "label": "E" }, { "id": "f", "label": "F" },
+                    { "id": "g", "label": "G" }, { "id": "h", "label": "H" },
+                    { "id": "i", "label": "I" }
+                ],
+            }),
+            "actionRequest options must hold between 2 and 8 entries; received 9.",
+        ),
+        (
+            json!({
+                "question": "Single?",
+                "options": [{ "id": "a", "label": "A" }, { "id": "b", "label": "B" }],
+            }),
+            "actionRequest received arguments that do not match its schema: missing required property \"recommended\".",
+        ),
+    ];
+
+    for (arguments, expected) in cases {
+        let described = arguments.to_string();
+        let outcome = call_with_action(
+            &runtime,
+            "actionRequest",
+            arguments,
+            &fixture.directory,
+            std::sync::Arc::new(AnsweringActionHost),
+        )
+        .await;
+
+        assert!(!outcome.ok, "`{described}` must be rejected");
+        assert_eq!(outcome.error.as_deref(), Some(expected), "`{described}`");
+        assert_eq!(
+            outcome.duration_ms, 0,
+            "`{described}` never reached the host"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_catalogued_only_tool_fails_well_formed_and_never_panics() {
     let runtime = registry();

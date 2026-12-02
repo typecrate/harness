@@ -3283,7 +3283,7 @@ async fn an_action_request_waits_answers_and_expires_with_its_run() {
     // The cap is enforced before anything is recorded, so an over-limit question never appears in the
     // list its owner would read (`core/action.ts:181-186`).
     let mut waiting_tasks = Vec::new();
-    for ordinal in 0..4 {
+    for ordinal in 0..10 {
         let host = Arc::clone(&host);
         waiting_tasks.push(tokio::spawn(async move {
             host.request(json!({
@@ -3295,20 +3295,20 @@ async fn an_action_request_waits_answers_and_expires_with_its_run() {
         }));
     }
     fixture
-        .wait_until("four questions to be parked", || {
-            (fixture.waiting_actions(&id).len() == 4).then_some(())
+        .wait_until("ten questions to be parked", || {
+            (fixture.waiting_actions(&id).len() == 10).then_some(())
         })
         .await;
-    assert_eq!(fixture.waiting_actions(&id).len(), 4);
+    assert_eq!(fixture.waiting_actions(&id).len(), 10);
     assert_eq!(
         host.request(json!({
-            "question": "The fifth?",
+            "question": "The eleventh?",
             "recommended": "yes",
             "options": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}],
         }))
         .await
-        .expect_err("a fifth question is refused"),
-        "This run already has 4 action requests waiting; answer one before asking again."
+        .expect_err("an eleventh question is refused"),
+        "This run already has 10 action requests waiting; answer one before asking again."
     );
 
     // And a question cannot outlive its run: the expiry rejects the promise with the sentence the
@@ -3326,7 +3326,7 @@ async fn an_action_request_waits_answers_and_expires_with_its_run() {
         state.expire_actions(store::session::ACTION_RUN_ENDED_MESSAGE, None)
     };
     assert_eq!(expired, parked);
-    assert_eq!(expired.len(), 4);
+    assert_eq!(expired.len(), 10);
     assert!(fixture.waiting_actions(&id).is_empty());
 
     for task in waiting_tasks {
@@ -3377,9 +3377,13 @@ async fn a_malformed_action_request_is_a_tool_failure_the_model_can_read() {
             json!({"question": "Too many?", "recommended": "a", "options": [
                 {"id": "a", "label": "A"}, {"id": "b", "label": "B"}, {"id": "c", "label": "C"},
                 {"id": "d", "label": "D"}, {"id": "e", "label": "E"}, {"id": "f", "label": "F"},
-                {"id": "g", "label": "G"},
+                {"id": "g", "label": "G"}, {"id": "h", "label": "H"}, {"id": "i", "label": "I"},
             ]}),
-            "An action request can carry at most 6 options.",
+            "An action request can carry at most 8 options.",
+        ),
+        (
+            json!({"question": "q".repeat(4_001), "recommended": "a", "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]}),
+            "An action question cannot exceed 4000 characters.",
         ),
         (
             json!({"question": "Blank id?", "recommended": "a", "options": [{"id": " ", "label": "A"}, {"id": "b", "label": "B"}]}),

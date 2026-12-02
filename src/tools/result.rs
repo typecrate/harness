@@ -1092,11 +1092,27 @@ pub fn media_value(media: &[HarnessAttachment]) -> Value {
 /// (`harness.ts:10462-10478`). The measured span is kept too - the call DID run.
 #[must_use]
 pub fn completed_outcome(value: Value, started: Instant) -> ToolExecOutcome {
+    completed_outcome_with_budget(value, started, MODEL_TOOL_RESULT_BUDGET_BYTES)
+}
+
+/// [`completed_outcome`] with an explicit per-result budget.
+///
+/// The ONE caller that asks for a different budget is the `actionRequest` BATCH form
+/// (`crate::tools::mod`'s dispatch): its compact `{answers:[...]}` document can carry ten
+/// free-text answers of up to 4,000 characters each, so it is delivered against
+/// [`crate::contract::ACTION_BATCH_RESULT_BUDGET_BYTES`] (64 KiB) while the legacy
+/// single-question form and every other tool keep [`MODEL_TOOL_RESULT_BUDGET_BYTES`] (32 KiB).
+/// The cap is still spent through the same [`bound_tool_result`] decision point, so an
+/// oversized batch document is REFUSED whole (never sliced) exactly like any other JSON
+/// result; the larger number only moves the ceiling.
+#[must_use]
+pub fn completed_outcome_with_budget(
+    value: Value,
+    started: Instant,
+    budget_bytes: usize,
+) -> ToolExecOutcome {
     let extracted = unwrap_tool_result(value);
-    let bounded = bound_tool_result(
-        &serialize_value(&extracted.content),
-        MODEL_TOOL_RESULT_BUDGET_BYTES,
-    );
+    let bounded = bound_tool_result(&serialize_value(&extracted.content), budget_bytes);
     let media = extracted.media.unwrap_or_default();
     let panels = extracted.panels;
 

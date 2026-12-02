@@ -81,7 +81,13 @@ pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
 /// `#LABEL` references one turn may carry (`result_references`).
 pub const MAX_RESULT_REFERENCES: usize = 16;
 /// Owner questions waiting at once (`pending_actions`).
-pub const MAX_PENDING_ACTIONS: usize = 4;
+///
+/// 10 is the batch ceiling: one `actionRequest` call may carry up to ten questions
+/// (`actionRequest.questions`, `src/tools/mod.rs`), and every one of them parks a normal
+/// single-question request in this same per-run list. The two figures must stay equal or a
+/// full batch would refuse its own tail. The value is published as
+/// [`service_limits`]'s `pending_actions` too (the TS boot document must move with it).
+pub const MAX_PENDING_ACTIONS: usize = 10;
 /// Steer audit entries per turn (`steer_records`).
 pub const MAX_STEER_RECORDS: usize = 64;
 /// Tools one session may create (`created_tools`).
@@ -150,6 +156,22 @@ pub const MAX_CREATED_TOOLS: usize = 32;
 ///    The live unbudgeted producer is `command`'s 128 KiB stdout transcript, and anything else a
 ///    caller hands the runtime without sizing it.
 pub const MODEL_TOOL_RESULT_BUDGET_BYTES: usize = 32 * 1024;
+
+/// The per-result delivery budget for the `actionRequest` **batch** form: **65,536** bytes.
+///
+/// A batch of ten questions can return ten free-text answers of up to 4,000 characters each
+/// (`ACTION_REQUEST_LIMITS.customTextMax`, mirrored in `src/tools/mod.rs`), so the compact
+/// `{answers:[...]}` document can legitimately reach roughly 40 KB before JSON escaping. The
+/// ordinary 32 KiB cap would refuse that whole document (a JSON value is refused, never sliced -
+/// see `crate::tools::result`'s `bound_with_reason`), which would drop answers the owner already
+/// gave. This larger budget is used ONLY for the batch-form result
+/// (`tools::result::completed_outcome_with_budget`); the legacy single-question form stays at
+/// [`MODEL_TOOL_RESULT_BUDGET_BYTES`], and the GLOBAL per-result constant is not moved.
+///
+/// The per-turn aggregate ([`MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES`], 96 KiB) is unchanged and
+/// still applies on top: one full 10-question batch fits, and a turn that asks for more than one
+/// large batch spills later results through the aggregate ledger exactly as any other turn does.
+pub const ACTION_BATCH_RESULT_BUDGET_BYTES: usize = 64 * 1024;
 
 /// The `tool_result_bytes` figure THIS crate's boot document publishes: **32768**, identical to
 /// the TS boot document (`harness-api.ts` `HARNESS_SERVICE_LIMITS`,
