@@ -636,6 +636,26 @@ fn build_runtime(
 }
 
 impl HarnessRuntime {
+    /// Builds ONE session's shipped-policy host: the bus a run loop dispatches through, the report
+    /// the Plugins pane reads, and the store-backed `PluginRuntime` the handlers act through.
+    ///
+    /// This is the production construction point `PluginHost::run` was missing (issue 0017). The
+    /// lane pump now installs it lazily through [`crate::store::Store::session_plugin_bus`] and
+    /// dispatches `turn.before` / `turn.after` / `run.*` / `thread.idle` through the returned bus, so
+    /// a real submitted turn reaches the summarize policy (summarize -> instruction commit -> lane
+    /// raise). A caller may still construct it eagerly when it wires a session's pump; both routes
+    /// install the same policies over the same settings handle.
+    ///
+    /// # Errors
+    ///
+    /// The plugin host's resolution/setup refusal, as the runtime's 500 shape.
+    pub fn install_session_plugins(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::store::plugin_runtime::SessionPluginHost, ApiError> {
+        crate::store::plugin_runtime::install_session_plugins(Arc::clone(&self.store), session_id)
+    }
+
     /// The effective provider trio, read under the settings lock.
     #[must_use]
     pub fn effective_settings(&self) -> HarnessRuntimeSettings {

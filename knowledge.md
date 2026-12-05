@@ -57,18 +57,20 @@ stage can re-check it instead of re-deriving it.
     additive `state.json` `pluginSettings` member (no version bump), the boot document's `plugins`
     link, the `local/basalt` provider default, and the three cheap contract corrections (the published
     `tool_result_bytes`, the `paused` thread status, the `session` instruction source). NO plugin hook
-    executes - see "T10" below for what is ported and what is not.
+    executed AT THAT STAGE; the production wiring landed 2026-12-05 (see "T10" below and Deviation 16).
 13. Still to port (re-verified against the source 2026-11-27 - the current state is
     "## Audit re-verification - README and knowledge.md - 2026-11-27" below, and it supersedes what was
     written here while this list was current). The module host that turns a session-created tool's
     installed source into a callable registration, and the runtime-compiler tools the catalogue lists
     but this build cannot execute (see "T4"). A worker backend for the two `*_EXECUTION=worker` knobs is
     the other unported half: today the knobs validate and REPORT, and the runtime refuses to start on
-    them (see "T9"). The plugin host is NO LONGER unported - `src/plugin/` carries the bus, the dispatch
-    loop and the context seam - but no hook runs in production either: nothing in `src/` calls
-    `PluginHost::run`, the only runtime is `NullRuntime`, and neither shipped core id has a `Plugin`
-    module (`README.md` Deviations item 16 restates the current shape). A fourth gap this list did not
-    carry: the session record engine (`api/records.rs` answers 500).
+    them (see "T9"). The plugin host is NO LONGER unported, and since 2026-12-05 it is WIRED into the
+    production run path (issue 0017): `src/plugin/` carries the bus/host/seam, `src/store/plugin_runtime.rs`
+    is the store-backed `PluginRuntime`, the pump dispatches the lifecycle hooks, and
+    `context-compaction`'s summarize lane slice plus `async-ping` are Rust `Plugin` impls. What remains
+    unported there is the rest of the compaction machine and `context-trimmer` (`README.md` Deviations
+    item 16 restates the current shape). A fourth gap this list did not carry: the session record engine
+    (`api/records.rs` answers 500).
 
 ## Decisions
 
@@ -2130,15 +2132,15 @@ auto-scanned in TypeScript, so the only thing an operator can change is a settin
   reordering is a wire change, not a refactor. It is `static` rather than `LazyLock` because `Value` is
   not const-constructible and the descriptor defaults are `DeclaredDefault`; the price is one enum, the
   gain is that no request can ever see a different catalogue than the next.
-* **No hook executes here.** *(Status 2026-11-27: the host HAS landed since this sentence was written -
-  `src/plugin/**` carries the bus, `plugin::host::PluginHost::run`, and the context seam - and the
-  sentence's conclusion still holds for a different reason: no `src/` code calls `run`, `NullRuntime` is
-  the only `PluginRuntime`, and `context-compaction` / `context-trimmer` have no `Plugin` module.
-  `README.md` Deviations item 16 is the current wording.)* There is no plugin host in this crate, so
-  `hooks` is server-visible
-  metadata and the two built-ins do not ping or compact. `README.md` Deviations item 16 states it, and
-  the port deliberately does NOT grow an execution engine to make the row "true": the contract the UI
-  consumes is metadata + values + validation + durability.
+* **Hooks ARE wired now (corrected 2026-12-05; issue 0017 closed).** *(Status 2026-11-27 said the host
+  had landed but no `src/` code called `run`; that wiring is now present.)* The store's pump
+  (`src/store/turns.rs` `pump_loop` -> `dispatch_turn_before`) drives `PluginHost::run` for
+  `turn.before` / `turn.after` / `run.finished` / `run.failed` / `thread.idle`,
+  `src/store/plugin_runtime.rs` supplies the real `PluginRuntime`, and `context-compaction`'s
+  summarize lane slice (`src/plugin/context_compaction.rs`) plus `async-ping` are Rust `Plugin` impls.
+  What remains true from the original decision: `context-trimmer` is metadata only, the rest of the
+  compaction machine is not ported (`README.md` Deviations item 16), and the contract the UI consumes
+  is still metadata + values + validation + durability; the added half is production dispatch.
 * **The plugin store lives inside `StoreInner`.** `state.json` has exactly one writer
   (`Store::database_of` → `persistence::write_harness_database`), so owning the overrides inside the
   guarded store is what makes a settings patch durable in the SAME atomic commit as the sessions
@@ -2228,11 +2230,12 @@ auto-scanned in TypeScript, so the only thing an operator can change is a settin
    `context-compaction` actually run, and would then need the live provider that
    `sessions.ts buildHarness` hands every harness. Nothing in the HTTP contract changes when that
    lands, which is the point of porting the surface first.
-   **Status 2026-11-27: half landed.** The bus and the host ARE ported (`src/plugin/**`,
-   `plugin::host::PluginHost::run`), and `async-ping` has a Rust `Plugin` module. What is still open is
-   the INTEGRATION and the runtime: no `src/` code calls `PluginHost::run` (only `tests/plugin_host.rs`
-   drives it), `NullRuntime` is the only `PluginRuntime`, and `context-compaction` / `context-trimmer`
-   still have no `Plugin` module - so no hook fires during a turn. `README.md` Deviations item 16.
+   **Status 2026-12-05: INTEGRATED (issue 0017 closed).** The bus, host and seam are ported, the
+   store's pump drives `PluginHost::run` for the five lifecycle hooks, `src/store/plugin_runtime.rs`
+   is the real `PluginRuntime`, and `async_ping` + `context_compaction`'s summarize lane slice are
+   Rust `Plugin` impls. What remains open is the REST of the compaction machine and a
+   `context-trimmer` module; the trigger is the RUN boundary, not every model round. `README.md`
+   Deviations item 16.
 2. Widening `MODEL_TOOL_RESULT_BUDGET_BYTES` to the contract's 256 KiB belongs to the tool stage: it
    changes what a model is shown, and `tests/tools.rs`'s budget envelope moves with it.
    **Closed 2026-11-27, and not in the direction this row expected.** The cap is `32 * 1024` and the
@@ -2272,12 +2275,13 @@ stage's ownership, so the failure is reported rather than fixed.
 
 ## Contract resync - the published display lane (`ContextBlock.lane`) - 2026-11-11
 
-Issue 0017 (`packages/underload/harness/docs/issues/minor-rust-port-context-lane-drift.md`) recorded
-the display lane as the ONE published field this port had not caught up with. Its 2026-11-11 update
-claimed steps 2-4 of the proposal had landed and only the contract field was left; the field had not
-landed and neither had the event half of step 3. This section is the spec-sync record criterion 1 asks
-for: what the field is, where each TypeScript rule now lives in Rust, and the facts a later stage must
-not re-derive.
+Issue 0017 (former path `packages/underload/harness/docs/issues/minor-rust-port-context-lane-drift.md`,
+file deleted when the issue closed 2026-12-05) recorded the display lane as the ONE published field
+this port had not caught up with. Its 2026-11-11 update claimed steps 2-4 of the proposal had landed
+and only the contract field was left; the field had not landed and neither had the event half of step
+3. The lane-raise half closed on 2026-12-05 (see "What landed after the sections above", item 1). This
+section remains the spec-sync record for the field itself: what it is, where each TypeScript rule now
+lives in Rust, and the facts a later stage must not re-derive.
 
 ### What landed
 
@@ -2379,10 +2383,13 @@ snapshot reader's accept/refuse pair with the written-`0` normalization.
 
 ### Follow-ups this pass deliberately left open
 
-1. **Proposal step 5, blocked not skipped.** The summarize pass is the only producer of a lane bump
-   (`src/plugins/context-compaction.plugin.ts:1059-1113`), and no plugin hook executes in this build
-   (T10, "NO plugin hook executes"), so nothing in the port can RAISE a lane: it can carry, stamp,
-   persist, fold and publish one.
+1. **Proposal step 5 — CLOSED 2026-12-05 (issue 0017).** The summarize pass is the only producer of a
+   lane bump (`src/plugins/context-compaction.plugin.ts:1059-1113`). The port now RAISES, persists,
+   keeps and reverts a lane: the production pump drives `turn.before`, the store-backed runtime writes
+   the durable `contextLane`, and `src/plugin/context_compaction.rs` implements the summarize lane
+   slice. The limits recorded there still hold: the trigger is the RUN boundary, not every model
+   round, and the rest of the compaction machine (per-model trigger, overflow, exclude prune, range
+   finalize, continuation nudge) is not ported.
 2. **Prose bar segments.** Until a streamed prose window mints its own segment, a lane-1 turn's Rust bar
    holds only the tool and non-event segments, and parity against a TypeScript display covers that
    subset. The recorded lanes of the prose segments are pinned in `tests/context_lane.rs` so the port
@@ -2499,17 +2506,17 @@ for this documentation pass, so they are recorded here rather than edited):
 
 ### What landed after the sections above, and what they now overstate
 
-1. **The plugin host exists - and no hook runs in production.** `src/plugin/` carries the bus
-   (`mod.rs`), the dispatch loop (`host.rs`, `PluginHost::run` at `:32`), the tool/provider seam
-   (`context.rs`), settings, hooks, events and diagnostics. Three facts bound what that means, and all
-   three hold as of 2026-11-27: nothing in `src/` calls `PluginHost::run` (its only call site is
-   `tests/plugin_host.rs`), the only `PluginRuntime` implementation is `NullRuntime`
-   (`src/plugin/host.rs:389-391`), and the only `Plugin` implementation is `async_ping` (`async-ping`
-   is the one catalogue row with a Rust policy module; `context-compaction` and `context-trimmer` have
-   none). So the T10
-   sentence "There is no plugin host in this crate" is superseded by a narrower truth: the host is
-   ported and unit-pinned, and it is not wired into the session path. `README.md` Deviations item 16
-   carries the current wording.
+1. **The plugin host exists and IS wired into production — corrected 2026-12-05 (issue 0017).**
+   `src/plugin/` carries the bus (`mod.rs`), the host (`host.rs`, `PluginHost::run`), the
+   tool/provider seam (`context.rs`), settings, hooks, events and diagnostics. This item said
+   "no hook runs in production" through 2026-11-27; the wiring has since landed: the store pump
+   (`src/store/turns.rs` `pump_loop` / `dispatch_turn_before`) drives `PluginHost::run` for
+   `turn.before` / `turn.after` / `run.finished` / `run.failed` / `thread.idle`, the real
+   `PluginRuntime` is `src/store/plugin_runtime.rs` (`StorePluginRuntime`), and two shipped policies
+   exist (`async_ping` and `context_compaction`'s summarize lane slice). `NullRuntime` survives only
+   as the no-op fallback, not as the production implementation. What is still absent is the rest of
+   the compaction machine and a `context-trimmer` module; `README.md` Deviations item 16 carries the
+   current wording.
 2. **A session agent's `role` became a `rank`.** `contract::AgentRank` is the vocabulary (its
    `rank_index_of` / `rank_below` helpers at `src/contract.rs:461`/`:516`), `SessionAgentBinding` carries
    `rank: AgentRank` (`:2564`), the two writable bodies carry `rank: Option<AgentRank>`

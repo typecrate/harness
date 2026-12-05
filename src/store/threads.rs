@@ -22,7 +22,7 @@ use crate::contract::{self, HarnessMessage, ThreadLifecycle, ThreadOrigin};
 use crate::error::{ApiError, HarnessResult};
 use crate::ids;
 use crate::paging;
-use crate::persistence::HarnessThreadRecord;
+use crate::persistence::{HarnessThreadRecord, LaneStamp};
 use crate::ports::Query;
 use crate::store::{
     self, SessionState, SessionStore, read, session::paging_query, session_busy_error,
@@ -299,6 +299,335 @@ impl SessionState {
 }
 
 impl SessionStore {
+    // ------------------------------------------------------------------
+    // The DISPLAY LANE (`setThreadContextLane`, `harness.ts:10951-10979`)
+    // ------------------------------------------------------------------
+    //
+    // This pair is the writer the compaction plugin's `PluginRuntime` adapter calls and the reader
+    // the store's recorder already consults (`SessionState::context_lane_of`,
+    // `sessions.ts:2745`). Keeping both on the STORE (rather than on the plugin) is what makes the
+    // lane one authority: a live event's stamp and a restored document's fold read the same field.
+    //
+    // Unknown conversations REFUSE (`threadStateOf` throws in TS), which is why these return
+    // `Result`: the compaction plugin turns a refusal into a diagnostic and keeps the compaction
+    // running, exactly as `bumpLane`'s try/catch does.
+
+    /// One conversation's CURRENT display lane (`getContextLane`), `None` for lane 0.
+    ///
+    /// `Some(0)` is never returned: [`LaneStamp`] normalizes a stored 0 to absence, which is the
+    /// rule that keeps a never-compacted session byte-identical to the pre-lane document.
+    ///
+    /// # Errors
+    ///
+    /// [`unknown_thread`] for a conversation this session does not hold - the same `HarnessError`
+    /// shape every other thread member raises.
+    pub fn thread_context_lane(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+    ) -> Result<Option<u64>, ApiError> {
+        let inner = self.lock();
+        let state = inner
+            .session(session_id)
+            .ok_or_else(|| store::session_not_found(session_id))?;
+
+        if state.thread(thread_id).is_none() {
+            return Err(unknown_thread(thread_id));
+        }
+
+        Ok(state.context_lane_of(Some(thread_id)))
+    }
+
+    /// Whether one session still holds a conversation (`api.threads.getContextLane`'s lookup
+    /// half, hoisted so a plugin can drop an undo marker for a purged conversation without
+    /// inventing a write).
+    #[must_use]
+    pub fn has_thread(&self, session_id: &str, thread_id: &str) -> bool {
+        self.lock()
+            .session(session_id)
+            .is_some_and(|state| state.thread(thread_id).is_some())
+    }
+
+    /// Moves one conversation's display lane (`setThreadContextLane`).
+    ///
+    /// The write is a REAL durable commit: the lane lives on `HarnessThreadRecord.context_lane`,
+    /// which `SessionState::write_core_into` serializes into `core.threads[].contextLane`, so the
+    /// next event the recorder stamps and the fold a restart rebuilds see one number. A lane of 0
+    /// clears the key rather than writing it (`LaneStamp`), matching TS's
+    /// `delete target.record.contextLane`.
+    ///
+    /// NOTHING IS PUBLISHED. The lane is internal-only (issue 0017 "Out of scope": no lane REST
+    /// route and no lane on a conversation row), so TS's `notifyStateChange('thread')` is a
+    /// PERSISTENCE signal, not a wire event; this crate's persistence is the commit below. The
+    /// session counter still moves because every commit reports one revision.
+    ///
+    /// # Errors
+    ///
+    /// [`unknown_thread`] before anything mutates, and the persistence writer's refusal (with the
+    /// prior state restored under the same guard) when the document cannot be written.
+    pub fn set_thread_context_lane(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        lane: u64,
+    ) -> Result<(), ApiError> {
+        let mut inner = self.lock();
+        let state = inner
+            .session_mut(session_id)
+            .ok_or_else(|| store::session_not_found(session_id))?;
+
+        if state.thread(thread_id).is_none() {
+            return Err(unknown_thread(thread_id));
+        }
+
+        // The undo point a failed document write rolls back to; `durable_record` is what every
+        // other thread mutation snapshots before it mutates (`store/threads.rs`'s delete/cancel).
+        let before = state.durable_record();
+
+        if let Some(thread) = state.thread_mut(thread_id) {
+            thread.context_lane = LaneStamp::of(Some(lane));
+        }
+
+        let mut outcome = store::CommitOutcome::touch(session_id);
+
+        self.commit(&inner, session_id, &mut outcome)
+            .map(|_revision| ())
+            .inspect_err(|_error| {
+                self.rollback_state(&mut inner, session_id, &before);
+            })
+    }
+
+    // ------------------------------------------------------------------
+    // The run-loop plugin seam (`turn.before`'s write half)
+    // ------------------------------------------------------------------
+    //
+    // The four operations below are the store's answers to `plugin::TurnControls`: the transcript
+    // rewrite compaction commits, the owner-checked park/unpark pair, and the run-terminal lift. TS
+    // keeps the park owner on the thread state (`harness.ts:8444 parkOwner`) and the transcript on
+    // the agent's live messages array; this crate keeps the owner beside the sessions in
+    // `StoreInner` (in-memory only, like `steer_tx`) and the transcript on the thread record, which
+    // is the same place the recorder and the fold already read.
+    //
+    // None of these publishes a lane or a transcript ROW on the wire: issue 0017 keeps the lane
+    // internal, and `replace_history` is a persistence notification in TS (`agent_message`), not a
+    // public thread event. They do bump the hub counters a client watches for staleness.
+
+    /// Replaces one conversation's committed transcript (`turn.before`'s `replaceHistory`).
+    ///
+    /// Unlike the host's transcript editor there is NO live-work guard: the caller IS the run,
+    /// sitting at its own boundary, and refusing the write would make context compaction impossible
+    /// (`harness.ts:10626-10640` states the same exception). The write is a real durable commit and
+    /// the previous record is restored when the document cannot be written.
+    ///
+    /// # Errors
+    ///
+    /// [`unknown_thread`] before anything mutates, and the persistence writer's refusal.
+    pub fn replace_thread_transcript(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        messages: &[HarnessMessage],
+    ) -> Result<(), ApiError> {
+        let mut inner = self.lock();
+        let state = inner
+            .session_mut(session_id)
+            .ok_or_else(|| store::session_not_found(session_id))?;
+
+        if state.thread(thread_id).is_none() {
+            return Err(unknown_thread(thread_id));
+        }
+
+        let before = state.durable_record();
+        state.set_transcript(thread_id, messages.to_vec());
+
+        // The transcript is its own counter (`api-events.ts:302-306`: the writer owns the bump), and
+        // the session counter still moves because every commit reports one revision.
+        let key = store::thread_key(session_id, thread_id);
+        let mut outcome = store::CommitOutcome::touch(session_id);
+        outcome
+            .bumps
+            .push(("transcript".to_owned(), Some(key.clone())));
+        outcome.bumps.push(("thread".to_owned(), Some(key)));
+
+        self.commit(&inner, session_id, &mut outcome)
+            .map(|_revision| ())
+            .inspect_err(|_error| {
+                self.rollback_state(&mut inner, session_id, &before);
+            })
+    }
+
+    /// Parks a conversation under `owner` (`pauseThreadState`, `harness.ts:10278-10298`).
+    ///
+    /// It is a roster status, not a suspension: the run inside the hook keeps going, and a second
+    /// park is an idempotent no-op that does NOT transfer ownership. A park taken here survives
+    /// until the same owner resumes it or the run loop lifts it at the run-terminal boundary.
+    ///
+    /// # Errors
+    ///
+    /// [`unknown_thread`] before anything mutates, and the persistence writer's refusal.
+    pub fn pause_thread(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        owner: &str,
+    ) -> Result<(), ApiError> {
+        let mut inner = self.lock();
+        let state = inner
+            .session_mut(session_id)
+            .ok_or_else(|| store::session_not_found(session_id))?;
+
+        let Some(thread) = state.thread(thread_id) else {
+            return Err(unknown_thread(thread_id));
+        };
+
+        if thread.status == "paused" {
+            // A second park is a no-op and never steals the existing owner.
+            return Ok(());
+        }
+
+        let before = state.durable_record();
+        state.set_thread_status(thread_id, ThreadLifecycle::Paused);
+
+        let row = read::thread_row_of(state, thread_id);
+
+        // The `state` borrow ends at its last use above; the owner table is a sibling field of the
+        // same guarded store, so it is touched only after that read. An EMPTY owner stays absent:
+        // that is TS's ownerless park (`parkOwner === undefined`), which any caller may lift.
+        if !owner.is_empty() {
+            inner.park_owners.insert(
+                (session_id.to_owned(), thread_id.to_owned()),
+                owner.to_owned(),
+            );
+        }
+
+        let mut outcome = store::CommitOutcome::touch(session_id);
+
+        outcome = outcome.with_event(read_thread_emit(
+            "thread.upsert",
+            session_id,
+            thread_id,
+            &json!({ "thread": row }),
+        ));
+
+        self.commit(&inner, session_id, &mut outcome)
+            .map(|_revision| ())
+            .inspect_err(|_error| {
+                self.rollback_state(&mut inner, session_id, &before);
+            })
+    }
+
+    /// Lifts a park (`resumeThreadState`, `harness.ts:10300-10320`).
+    ///
+    /// `owner` is `Some` only for a plugin lifting its own park; a host/run-loop lift passes `None`
+    /// and reaches whatever park is there, which is the escape hatch the host send path also uses.
+    /// The target status is `running` while this conversation still has a live run attached and
+    /// `idle` otherwise, exactly the pair TS chooses.
+    ///
+    /// Returns `false` for a conversation that is not parked, or a park owned by a different plugin.
+    ///
+    /// # Errors
+    ///
+    /// [`unknown_thread`] for a conversation this session does not hold, and the persistence
+    /// writer's refusal.
+    pub fn resume_thread(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        owner: Option<&str>,
+    ) -> Result<bool, ApiError> {
+        let mut inner = self.lock();
+        let key = (session_id.to_owned(), thread_id.to_owned());
+
+        // The holder is read from the sibling field BEFORE the session borrow starts: the owner
+        // check must answer without touching the session twice, and the table and the sessions are
+        // disjoint members of the same guarded store.
+        let holder = inner.park_owners.get(&key).cloned();
+
+        let state = inner
+            .session_mut(session_id)
+            .ok_or_else(|| store::session_not_found(session_id))?;
+
+        let parked = state
+            .thread(thread_id)
+            .is_some_and(|thread| thread.status == "paused");
+
+        if !parked {
+            return Ok(false);
+        }
+
+        if let (Some(holder), Some(caller)) = (holder.as_deref(), owner)
+            && holder != caller
+        {
+            return Ok(false);
+        }
+
+        let running = state
+            .lanes
+            .get(thread_id)
+            .is_some_and(|lane| lane.active_turn.is_some())
+            || state.active.iter().any(|run| run.thread_id == thread_id);
+
+        let before = state.durable_record();
+        state.set_thread_status(
+            thread_id,
+            if running {
+                ThreadLifecycle::Running
+            } else {
+                ThreadLifecycle::Idle
+            },
+        );
+
+        let row = read::thread_row_of(state, thread_id);
+
+        // `state` is no longer borrowed; clear the owner on the sibling field.
+        inner.park_owners.remove(&key);
+        let mut outcome = store::CommitOutcome::touch(session_id);
+
+        outcome = outcome.with_event(read_thread_emit(
+            "thread.upsert",
+            session_id,
+            thread_id,
+            &json!({ "thread": row }),
+        ));
+
+        self.commit(&inner, session_id, &mut outcome)
+            .map(|_revision| true)
+            .inspect_err(|_error| {
+                self.rollback_state(&mut inner, session_id, &before);
+            })
+    }
+
+    /// Lifts a PLUGIN park left on a conversation at the END of one run.
+    ///
+    /// This is the run loop's half of the rule the compaction plugin's `turn.after` performs inside
+    /// TS (`unpark(threadId)`, `context-compaction.plugin.ts:2831`): a summarize pass parks for the
+    /// boundary and must not leave the conversation parked once the answer arrived or the run died.
+    /// The lift is ownerless on purpose - the run loop is the host, and TS's `unpark` calls the
+    /// ownerless `api.threads.resume` too.
+    ///
+    /// A park with NO recorded owner is deliberately left alone: it is either a host/decision park
+    /// (TS lets it outlive the run until a host send resumes it) or a park restored from a document.
+    /// A conversation that is not parked, or holds only an ownerless park, is a no-op.
+    pub fn resume_plugin_park(&self, session_id: &str, thread_id: &str) {
+        let owned = self
+            .lock()
+            .park_owners
+            .contains_key(&(session_id.to_owned(), thread_id.to_owned()));
+
+        if owned {
+            let _ = self.resume_thread(session_id, thread_id, None);
+        }
+    }
+
+    /// One conversation's row, as a detached copy - what `thread.idle` delivers.
+    #[must_use]
+    pub fn thread_record(&self, session_id: &str, thread_id: &str) -> Option<HarnessThreadRecord> {
+        self.lock()
+            .session(session_id)
+            .and_then(|state| state.thread(thread_id))
+            .cloned()
+    }
+
     /// `POST /sessions/{id}/threads` (`api.ts:2482-2520`): bind a new conversation.
     pub async fn create_thread(&self, id: &str, body: &Value) -> HarnessResult<(Value, u64)> {
         let agent = body

@@ -17,14 +17,18 @@
 //!      ^
 //!   host.rs         the host - resolve/replace-in-place, scoped api, the enablement gate
 //!      ^
-//!   *.rs (plugins)  the shipped policies - async-ping, context-trimmer, context-compaction
+//!   *.rs (plugins)  the shipped policies this build has PORTED - async-ping and
+//!                   context-compaction. `context-trimmer` is still unported; its
+//!                   catalogue row exists, but a module that did nothing would overstate
+//!                   the build, so it is deliberately absent until it is ported.
 //! ```
 //!
 //! `diagnostics.rs` and `settings.rs` sit beside that stack: they are the two planes the host wires
 //! INTO a plugin (an attributed reporter, a scoped settings view) and the two the seam writes
 //! THROUGH (a store sink, a settings provider). Nothing here names `SessionStore` - the durable
 //! landing spot of a diagnostic and of a settings write is a trait this layer owns, so the
-//! dependency direction never inverts (see each file's header).
+//! dependency direction never inverts (see each file's header). The store-backed implementation is
+//! the other side of that seam: `src/store/plugin_runtime.rs`.
 //!
 //! THE THREE THINGS A CALLER MUST NOT CONFUSE
 //! ------------------------------------------
@@ -46,12 +50,15 @@
 //! [`hooks::Registration::enabled`] and the pins in `tests/plugin_host.rs`.
 
 pub mod context;
-// The three shipped policies are written against this layer, not inside it; each one is a
-// `Plugin` impl over the seam. async-ping is first because it is the reference example for the
-// reserved `enabled` switch outside the framework (its timers are its own, not the bus's).
+// The shipped policies are written against this layer, not inside it; each one is a `Plugin` impl
+// over the seam. async-ping is first because it is the reference example for the reserved `enabled`
+// switch outside the framework (its timers are its own, not the bus's). context-compaction is the
+// lane slice issue 0017 needed: its `turn.before` commits the instruction and raises the display
+// lane through the store-backed runtime.
 pub mod async_ping;
-// The context policies are declared here once their modules compile (`context_trimmer`,
-// `context_compaction`); see the port plan in this module's header.
+pub mod context_compaction;
+// `context-trimmer` is NOT declared: no module exists, and the catalogue row is metadata only.
+// The port plan in this module's header says what is left.
 pub mod diagnostics;
 pub mod event;
 pub mod hooks;
@@ -62,6 +69,9 @@ pub use context::{
     ContextEntry, ControlError, EditPatch, EntryTarget, FallbackControls, NullRuntime,
     PluginControls, PluginRuntime, SendFuture, TurnControls, declared_keys, fallback_controls,
     resolved_value, written_data,
+};
+pub use context_compaction::{
+    CONTEXT_LIMIT_DEFAULT, ContextCompactionPlugin, MODE_EXCLUDE, MODE_SUMMARIZE,
 };
 pub use diagnostics::{
     DiagnosticEvent, DiagnosticKind, DiagnosticReporter, DiagnosticSink, RecordingDiagnosticSink,

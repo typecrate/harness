@@ -86,6 +86,7 @@ use crate::store::tools::CreatedTool;
 pub mod actions;
 pub mod agents;
 pub mod commands;
+pub mod plugin_runtime;
 pub mod read;
 pub mod session;
 pub mod threads;
@@ -750,10 +751,43 @@ pub struct StoreInner {
     /// sessions around it. A second store with a second writer would let a session mutation and a
     /// settings patch overwrite each other's document.
     ///
+    /// WHY IT IS AN `Arc<Mutex<..>>` (issue 0017): the plugin host's `MapSettingsProvider` reads
+    /// stored overrides through its own handle, and the operator's `PATCH /plugins/{id}` writes
+    /// through the store. Handing the host a CLONE would give it a second, frozen copy, so a
+    /// settings flip would never reach an already-installed policy. The `Arc` is the single source
+    /// both sides share; lock order is store -> plugin-settings everywhere (see
+    /// [`StoreInner::plugin_settings`]), and the provider only ever takes the inner lock.
+    ///
     /// The catalogued metadata is NOT stored here - it is the `static` table in
     /// [`crate::plugins`], the Rust shape of the generated built-in manifest this build has no scan
     /// to produce.
-    pub plugins: crate::plugins::PluginSettingsStore,
+    pub plugins: Arc<Mutex<crate::plugins::PluginSettingsStore>>,
+
+    /// session id -> the ONE hook bus that session's runs dispatch through (issue 0017).
+    ///
+    /// In-memory only, like `journals` and `diagnostics`: a hook registration is live behaviour, not
+    /// a durable fact, so it is rebuilt lazily by [`Store::session_plugin_bus`] after a restart. The
+    /// bus outlives individual runs because the policies' in-flight markers (`context-compaction`'s
+    /// `laneBefore` / `phases`) must survive between a `turn.before` and the `thread.idle` that
+    /// finalizes the same pass.
+    ///
+    /// LIFETIME: the handlers hold the store-backed `PluginRuntime` / diagnostic sink, which hold
+    /// the store, so this cache is a strong reference cycle by design while a session is live (the
+    /// same process-lifetime model the per-root runtime cache uses). Deleting the session drops the
+    /// bus in [`StoreInner::remove`], which is the one path that can break the cycle before process
+    /// exit.
+    pub plugin_hosts: BTreeMap<String, Arc<crate::plugin::hooks::HookBus>>,
+
+    /// `(session id, conversation id)` -> the plugin that owns that conversation's park
+    /// (`harness.ts:8444 parkOwner`).
+    ///
+    /// Keyed by the PAIR because a conversation id (`thread-<n>`) is minted per session and two
+    /// sessions can both hold `thread-1` (`StorePluginRuntime` scopes every other answer the same
+    /// way). In-memory only. A park is live behaviour: a restart restores the thread's `paused`
+    /// status but no owner, which is the ownerless (lift-any) form the host send path already
+    /// handles. Storing it beside the sessions instead of on `HarnessThreadRecord` also keeps it out
+    /// of the published snapshot, exactly like TS's `parkOwner`.
+    pub park_owners: BTreeMap<(String, String), String>,
 }
 
 impl StoreInner {
@@ -802,6 +836,18 @@ impl StoreInner {
         self.find_mut(session_id)
     }
 
+    /// The plugin-settings store under the one lock every reader and writer shares.
+    ///
+    /// LOCK ORDER: callers hold the store guard when they call this (a commit serializes the
+    /// document, a route validates a patch), so the order is store -> plugin settings. Nothing
+    /// takes the two in the other order: the host's `MapSettingsProvider` holds only this inner
+    /// lock and never reaches back for the store guard.
+    pub fn plugin_settings(&self) -> MutexGuard<'_, crate::plugins::PluginSettingsStore> {
+        self.plugins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Adds a session, keeping list order = arrival order.
     pub fn insert(&mut self, state: SessionState) {
         let session_id = state.record.id.clone();
@@ -814,6 +860,12 @@ impl StoreInner {
     pub fn remove(&mut self, session_id: &str) -> Option<SessionState> {
         let removed = self.sessions.remove(session_id)?;
         self.session_order.retain(|existing| existing != session_id);
+        // The hook bus belongs to the session it was installed for: a deleted session must not
+        // leave its registrations (and the store `Arc` their runtime holds) alive until process
+        // exit. The next session with this id cannot exist (ids are UUIDs), so dropping is final.
+        self.plugin_hosts.remove(session_id);
+        self.park_owners
+            .retain(|(owner_session, _), _| owner_session != session_id);
         Some(removed)
     }
 
@@ -870,8 +922,13 @@ impl StoreInner {
             host_config: ServerConfig::default(),
             // A fresh store has no override for any plugin, and a revision of 0 - "never changed",
             // exactly like every other collection before its first write. The real deployment's
-            // saved values arrive through `Store::restore_all`.
-            plugins: crate::plugins::PluginSettingsStore::default(),
+            // saved values arrive through `Store::restore_all`. Shared with the plugin host's
+            // provider through `Store::plugin_settings_handle`.
+            plugins: Arc::new(Mutex::new(crate::plugins::PluginSettingsStore::default())),
+            // No session has dispatched a turn yet; `session_plugin_bus` installs on first use.
+            plugin_hosts: BTreeMap::new(),
+            // No conversation is parked before the first run.
+            park_owners: BTreeMap::new(),
         }
     }
 }
@@ -1151,34 +1208,118 @@ impl Store {
     /// client's staleness test holds across both transports.
     #[must_use]
     pub fn plugin_revision(&self) -> u64 {
-        self.lock().plugins.revision()
+        self.lock().plugin_settings().revision()
     }
 
     /// Every built-in this build ships, in catalogue order, with the values in force right now
     /// (`api.ts pluginRowOf` over the manifest's stable order).
     #[must_use]
     pub fn plugin_rows(&self) -> Vec<crate::contract::PluginSummary> {
-        self.lock().plugins.rows()
+        self.lock().plugin_settings().rows()
     }
 
     /// One plugin row, `None` when this build does not ship it.
     #[must_use]
     pub fn plugin_row(&self, plugin: &str) -> Option<crate::contract::PluginSummary> {
-        self.lock().plugins.row_of(plugin)
+        self.lock().plugin_settings().row_of(plugin)
     }
 
     /// The EFFECTIVE value map of one plugin, resolved through the same rules a row reports
     /// (`plugins.ts values`). An unknown plugin answers an empty map.
     #[must_use]
     pub fn plugin_values(&self, plugin: &str) -> Map<String, Value> {
-        self.lock().plugins.values(plugin)
+        self.lock().plugin_settings().values(plugin)
     }
 
     /// The durable projection of the operator's overrides - the `pluginSettings` member this store
     /// writes into `state.json` (`plugins.ts snapshot`).
     #[must_use]
     pub fn plugin_snapshot(&self) -> crate::persistence::HarnessPluginSettingsRecord {
-        self.lock().plugins.snapshot()
+        self.lock().plugin_settings().snapshot()
+    }
+
+    /// The SAME plugin-settings store the routes read and write, as the handle the plugin host's
+    /// `MapSettingsProvider` takes.
+    ///
+    /// Issue 0017: the host must see an operator's `PATCH /plugins/{id}` on its next dispatch, so it
+    /// cannot be handed a snapshot. The returned `Arc` clones the inner lock handle, which is why a
+    /// value stored through the store and one read by a policy are one value. The caller may hold
+    /// this handle without holding the store guard; the provider takes only the inner lock.
+    #[must_use]
+    pub fn plugin_settings_handle(&self) -> Arc<Mutex<crate::plugins::PluginSettingsStore>> {
+        Arc::clone(&self.lock().plugins)
+    }
+
+    /// The ONE hook bus one session's runs dispatch through, installed on first use (issue 0017).
+    ///
+    /// WHY LAZY. The runtime may open sessions from a document before any route or pump exists, and
+    /// a plugin host is live behaviour rather than a durable fact: building it at `Store::open` would
+    /// create one host per restored session (up to the eviction cap) before the first turn asks for
+    /// one. The first pump that claims a turn for a session calls this, installs the shipped policies
+    /// through [`crate::store::plugin_runtime::install_session_plugins`], and caches the bus.
+    ///
+    /// The cache read and the install are split so the store lock is NOT held across
+    /// `PluginHost::run` (which itself asks for the plugin-settings handle and would deadlock under
+    /// the same non-reentrant lock). A concurrent first dispatch can therefore lose the install race;
+    /// the loser uses the winner's bus (stored first) and drops its own registrations with it, so two
+    /// lanes of one session always dispatch through one set of handlers and one set of in-flight
+    /// markers.
+    ///
+    /// An installation refusal is RECORDED as a store diagnostic and answered as `None`: a turn must
+    /// still run when a policy cannot be installed, and the operator has to be able to read why the
+    /// Plugins pane reports nothing.
+    #[must_use]
+    pub fn session_plugin_bus(
+        &self,
+        session_id: &str,
+    ) -> Option<Arc<crate::plugin::hooks::HookBus>> {
+        if let Some(bus) = self.lock().plugin_hosts.get(session_id).cloned() {
+            return Some(bus);
+        }
+
+        let installed = match crate::store::plugin_runtime::install_session_plugins(
+            Arc::new(self.clone()),
+            session_id,
+        ) {
+            Ok(host) => host,
+            Err(error) => {
+                self.lock().diagnostics.push(format!(
+                    "the shipped plugin policies for session \"{session_id}\" could not be \
+                     installed: {}",
+                    error.message
+                ));
+
+                return None;
+            }
+        };
+
+        let mut inner = self.lock();
+
+        Some(
+            inner
+                .plugin_hosts
+                .entry(session_id.to_owned())
+                .or_insert(installed.bus)
+                .clone(),
+        )
+    }
+
+    /// The conversation's committed transcript, as a detached copy (`api.threads.messages`).
+    ///
+    /// Added for the production `turn.before` round: after a hook calls `replace_history`, the pump
+    /// has to hand the executor the transcript the hook just committed rather than the pre-hook
+    /// snapshot `build_input` read. `None` for an unknown session or conversation, which the pump
+    /// reads as "no committed transcript to prefer".
+    #[must_use]
+    pub fn thread_messages(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+    ) -> Option<Vec<crate::contract::HarnessMessage>> {
+        self.lock()
+            .session(session_id)
+            .and_then(|state| state.thread(thread_id))
+            .map(|thread| thread.messages.clone())
     }
 
     /// Validate and apply one plugin's settings patch, in the shape `sessions.ts
@@ -1206,9 +1347,9 @@ impl Store {
         plugin: &str,
         patch: &Map<String, Value>,
     ) -> Result<(), ApiError> {
-        let mut inner = self.lock();
+        let inner = self.lock();
 
-        inner.plugins.update(plugin, patch)
+        inner.plugin_settings().update(plugin, patch)
     }
 
     // ------------------------------------------------------------------
@@ -1680,7 +1821,7 @@ impl Store {
             // snapshot stays ABSENT so a deployment that never opened the Plugins pane keeps its
             // exact previous document (`sessions.ts:2758-2766`).
             plugin_settings: {
-                let snapshot = inner.plugins.snapshot();
+                let snapshot = inner.plugin_settings().snapshot();
 
                 (!snapshot.is_empty()).then_some(snapshot)
             },
@@ -1812,7 +1953,9 @@ impl Store {
         // operator last saved BEFORE its first session is built (`sessions.ts:1510-1516` hands the
         // loaded `database.pluginSettings` to `createPluginSettingsStore`). No revision bump - a
         // boot is not a write.
-        inner.plugins.restore(database.plugin_settings.as_ref());
+        inner
+            .plugin_settings()
+            .restore(database.plugin_settings.as_ref());
 
         for record in database.sessions {
             let session_id = record.id.clone();

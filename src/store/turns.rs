@@ -46,12 +46,18 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::contract::{
-    self, HarnessEvent, HarnessToolCall, HarnessToolOutcome, SubmitTaskRequest, TaskReceipt,
+    self, HarnessEvent, HarnessMessage, HarnessToolCall, HarnessToolOutcome, SubmitTaskRequest,
+    TaskReceipt,
 };
+use crate::core_pruning::estimate_context_tokens;
 use crate::error::ApiError;
 use crate::events::now_millis;
 use crate::ids;
 use crate::journal::HarnessJournal;
+use crate::plugin::event::{
+    LifecycleEvent, Payload, RunLifecycle, TurnAfterPayload, TurnBeforePayload, TurnDecision,
+};
+use crate::store::plugin_runtime::StoreTurnControls;
 use std::panic::AssertUnwindSafe;
 
 use crate::persistence::SessionTurn;
@@ -91,6 +97,9 @@ pub(crate) struct RunKey {
     pub turn_id: String,
     pub lane_key: String,
     pub thread_id: Option<String>,
+    /// The agent this run executes as. Read at claim time and carried beside the identity fields so
+    /// the `turn.*` / `run.*` hook payloads name the same agent the instructions and events do.
+    pub agent: String,
     pub token: CancellationToken,
 }
 
@@ -700,9 +709,19 @@ impl SessionStore {
 
     /// Drains ONE lane, strictly FIFO, while sibling lanes keep running (`sessions.ts:6648-6699`
     /// `pumpLane`).
+    ///
+    /// THE PLUGIN BOUNDARIES ARE HERE, and this is issue 0017's production reachability. A claimed
+    /// run dispatches `turn.before` BEFORE the executor is handed its input (the TS placement,
+    /// `requestTurn` -> `emitTurnBefore`), so a summarize compaction can park, commit its
+    /// instruction, and raise the display lane without any test driving the bus by hand. After the
+    /// executor returns, the same pump emits `turn.after` for each new assistant message, the
+    /// terminal `run.finished` / `run.failed`, lifts any plugin park, settles the turn, and finally
+    /// emits `thread.idle` when the conversation really came to rest. Those four events are exactly
+    /// the hooks `ContextCompactionPlugin` registers, which is what makes the keep/revert half of
+    /// its lane machine reachable in production too.
     async fn pump_loop(store: SessionStore, session_id: String, lane_key: String) {
         loop {
-            let Some(plan) = store.claim_next_turn(&session_id, &lane_key) else {
+            let Some(mut plan) = store.claim_next_turn(&session_id, &lane_key) else {
                 break;
             };
 
@@ -713,31 +732,99 @@ impl SessionStore {
                 turn_id: run_turn,
                 lane_key: run_lane,
                 thread_id: run_thread,
+                agent: run_agent,
                 token,
             } = plan.key;
             let executor = Arc::clone(&store.executor);
-            let input = plan.input;
 
-            // The run executes with NO guard held, and a panic becomes a failed turn rather than a
-            // wedged lane (`sessions.ts:6620-6632`, same last-resort guard).
-            let outcome = AssertUnwindSafe(async move { executor.run(input).await })
-                .catch_unwind()
+            // THE PRODUCTION `turn.before` ROUND. It may rewrite `plan.input.transcript` (a
+            // `replaceHistory` commit, a returned transcript, or `setTranscript`), and it may
+            // return a run-level decision. The store lock is not held here: every control write
+            // takes it for one short commit.
+            let decision = store
+                .dispatch_turn_before(
+                    &run_session,
+                    &run_turn,
+                    run_thread.as_deref(),
+                    &run_agent,
+                    &mut plan.input,
+                )
                 .await;
 
-            let settled = match outcome {
-                Ok(outcome) => outcome,
-                Err(_) => contract::TurnOutcome {
+            let prompt = plan.input.prompt.clone();
+            // The length the executor's returned transcript starts from: everything after this
+            // prefix was produced by THIS run, which is what `turn.after` must report.
+            let request_len = plan.input.transcript.len();
+
+            // A plugin `stop` decision ends the run before a provider byte is sent (`applyTurnDecision`
+            // in `requestTurn`). Every other decision leaves the request path unchanged: `pause` was
+            // applied to the thread inside the round, `replace` already rides the transcript channel.
+            let outcome = match decision {
+                Some(TurnDecision::Stop { reason }) => contract::TurnOutcome {
                     usage: None,
-                    error: Some(EXECUTOR_PANIC_MESSAGE.to_string()),
-                    cancelled: token.is_cancelled(),
+                    error: Some(reason.unwrap_or_else(|| {
+                        "A plugin stopped the run at the turn boundary.".to_owned()
+                    })),
+                    cancelled: true,
                     messages: Vec::new(),
                     stop_reason: None,
-                    // A panic unwinds the executor with it, so nothing can be recovered: the drained
-                    // guidance of a run that died inside the executor is reported as none rather than
-                    // guessed at.
                     unused_steering: Vec::new(),
                 },
+                _ => {
+                    // The run executes with NO guard held, and a panic becomes a failed turn rather
+                    // than a wedged lane (`sessions.ts:6620-6632`, same last-resort guard).
+                    let input = plan.input;
+
+                    AssertUnwindSafe(async move { executor.run(input).await })
+                        .catch_unwind()
+                        .await
+                        .unwrap_or_else(|_| contract::TurnOutcome {
+                            usage: None,
+                            error: Some(EXECUTOR_PANIC_MESSAGE.to_string()),
+                            cancelled: token.is_cancelled(),
+                            messages: Vec::new(),
+                            stop_reason: None,
+                            // A panic unwinds the executor with it, so nothing can be recovered: the
+                            // drained guidance of a run that died inside the executor is reported as
+                            // none rather than guessed at.
+                            unused_steering: Vec::new(),
+                        })
+                }
             };
+
+            // `turn.after` BEFORE the terminal events: `ContextCompactionPlugin` flips its
+            // `compacting` phase to `finishing` on the tool-free answer here, which is what makes
+            // the terminal nets leave the lane raised.
+            store
+                .dispatch_turn_after(
+                    &run_session,
+                    run_thread.as_deref(),
+                    &run_agent,
+                    &prompt,
+                    request_len,
+                    &outcome,
+                )
+                .await;
+
+            // Only one of the pair is emitted (`run.finished` for a run that answered,
+            // `run.failed` for every other exit), so a handler never sees both.
+            store
+                .dispatch_run_terminal(
+                    &run_session,
+                    run_thread.as_deref(),
+                    &run_agent,
+                    &prompt,
+                    &outcome,
+                )
+                .await;
+
+            // The run loop owns the unpark of a plugin park (`context-compaction`'s `turn.after`
+            // does this in TS, but the run-scoped surface is not on that payload here). Lifting it
+            // BEFORE settlement is what lets the thread transition running -> idle, which is the
+            // only transition `thread.idle` reports.
+            if let Some(thread_id) = run_thread.as_deref() {
+                store.resume_plugin_park(&run_session, thread_id);
+            }
 
             let keep_draining = store.settle_turn(
                 &run_session,
@@ -745,8 +832,16 @@ impl SessionStore {
                 &run_lane,
                 run_thread.as_deref(),
                 &token,
-                settled,
+                outcome,
             );
+
+            // The conversation really came to rest: `thread.idle` is the compaction plugin's keep
+            // point for a `finishing` pass (`keepLaneBump`, `thread.idle` at
+            // `context-compaction.plugin.ts:2928`). A paused or stopped record refuses it, exactly as
+            // the TS emit does.
+            store
+                .dispatch_thread_idle(&run_session, run_thread.as_deref())
+                .await;
 
             if !keep_draining {
                 break;
@@ -754,6 +849,233 @@ impl SessionStore {
         }
 
         store.end_pump(&session_id, &lane_key);
+    }
+
+    /// Emits one production `turn.before` round for a claimed run and applies what it decided.
+    ///
+    /// The round uses the session's cached [`crate::plugin::hooks::HookBus`] and a
+    /// [`StoreTurnControls`] over the real store, so the handlers act exactly as they do in TS:
+    /// `entries` reads the committed transcript, `pause` parks the roster, `replace_history`
+    /// commits the instruction, and the runtime write moves the display lane. The caller's
+    /// `input.transcript` is replaced with the request transcript the round settled on, which is
+    /// what makes a committed compaction instruction reach the executor.
+    ///
+    /// A `Pause` decision parks the conversation (ownerless, the decision channel's park) but the
+    /// turn still goes out, matching `applyTurnDecision`.
+    async fn dispatch_turn_before(
+        &self,
+        session_id: &str,
+        _turn_id: &str,
+        thread_id: Option<&str>,
+        agent: &str,
+        input: &mut TurnInput,
+    ) -> Option<TurnDecision> {
+        let bus = self.session_plugin_bus(session_id)?;
+
+        if !bus.has(LifecycleEvent::TurnBefore) {
+            return None;
+        }
+
+        // The prompt is not in the committed transcript yet (the executor appends it), so the
+        // entry-time projection and estimate are built from transcript + prompt, exactly what TS's
+        // `requestTurn` measures.
+        let prompt = HarnessMessage::User {
+            content: input.prompt.clone(),
+            attachments: input.attachments.clone(),
+            included: None,
+            message_id: None,
+        };
+        let entry_estimate = {
+            let mut messages = input.transcript.clone();
+
+            messages.push(prompt.clone());
+
+            estimate_context_tokens(&messages, std::slice::from_ref(&input.system_instruction))
+        };
+
+        let controls = Arc::new(StoreTurnControls::new(
+            Arc::new(self.clone()),
+            session_id,
+            thread_id.unwrap_or_default(),
+            input.system_instruction.clone(),
+            prompt,
+            input.transcript.clone(),
+        ));
+        let turn_controls: Arc<dyn crate::plugin::context::TurnControls> = controls.clone();
+        let payload = Payload::TurnBefore(TurnBeforePayload {
+            thread_id: thread_id.unwrap_or_default().to_owned(),
+            agent: agent.to_owned(),
+            // One boundary per claimed run: this build's executor owns its own model loop, so the
+            // first request is the boundary a compaction pass can act on.
+            iteration: 1,
+            // TS spells a durable conversation's scheduler key `thread:<id>` and a threadless run's
+            // as the agent name (`types:4339-4346`).
+            actor_key: thread_id
+                .map(|id| format!("thread:{id}"))
+                .unwrap_or_else(|| agent.to_owned()),
+            branch_id: None,
+            estimated_tokens: entry_estimate,
+        });
+
+        let contribution = bus
+            .emit_with(LifecycleEvent::TurnBefore, payload, turn_controls)
+            .await;
+
+        // PRECEDENCE (`requestOf`): a returned transcript wins over `setTranscript`, and a
+        // `replaceHistory` commit is the canonical projection when neither named a request.
+        let request = contribution
+            .transcript
+            .clone()
+            .or_else(|| controls.request_override())
+            .or_else(|| {
+                controls.canonical_written().then(|| {
+                    thread_id
+                        .and_then(|thread_id| self.thread_messages(session_id, thread_id))
+                        .unwrap_or_default()
+                })
+            });
+
+        if let Some(request) = request {
+            input.transcript = request;
+        }
+
+        // The decision channel's `pause` parks the conversation through the same store status the
+        // explicit payload control writes; the turn itself still goes out.
+        if let Some(TurnDecision::Pause { .. }) = contribution.decision
+            && let Some(thread_id) = thread_id
+        {
+            let _ = self.pause_thread(session_id, thread_id, "");
+        }
+
+        contribution.decision
+    }
+
+    /// Emits `turn.after` once per assistant message THIS run produced, in transcript order.
+    ///
+    /// TS emits it for every committed assistant message, including one that ends in tool calls;
+    /// the compaction plugin itself filters on `isAnswerMessage`, so the pump stays policy-free.
+    async fn dispatch_turn_after(
+        &self,
+        session_id: &str,
+        thread_id: Option<&str>,
+        agent: &str,
+        prompt: &str,
+        request_len: usize,
+        outcome: &contract::TurnOutcome,
+    ) {
+        let Some(bus) = self.session_plugin_bus(session_id) else {
+            return;
+        };
+
+        if !bus.has(LifecycleEvent::TurnAfter) {
+            return;
+        }
+
+        let start = request_len.min(outcome.messages.len());
+        let run = RunLifecycle {
+            thread_id: thread_id.map(str::to_owned),
+            agent: agent.to_owned(),
+            depth: 1,
+            input: prompt.to_owned(),
+        };
+
+        for message in outcome.messages[start..].iter() {
+            if !matches!(message, HarnessMessage::Assistant { .. }) {
+                continue;
+            }
+
+            bus.emit(
+                LifecycleEvent::TurnAfter,
+                Payload::TurnAfter(TurnAfterPayload {
+                    run: run.clone(),
+                    message: message.clone(),
+                }),
+            )
+            .await;
+        }
+    }
+
+    /// Emits exactly one terminal run event: `run.finished` for a run that answered, otherwise
+    /// `run.failed` (including a cancellation).
+    async fn dispatch_run_terminal(
+        &self,
+        session_id: &str,
+        thread_id: Option<&str>,
+        agent: &str,
+        prompt: &str,
+        outcome: &contract::TurnOutcome,
+    ) {
+        let Some(bus) = self.session_plugin_bus(session_id) else {
+            return;
+        };
+
+        let run = RunLifecycle {
+            thread_id: thread_id.map(str::to_owned),
+            agent: agent.to_owned(),
+            depth: 1,
+            input: prompt.to_owned(),
+        };
+
+        if outcome.error.is_none() && !outcome.cancelled {
+            let answer = outcome
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    HarnessMessage::Assistant { tool_calls, .. } if tool_calls.is_empty() => {
+                        Some(message.clone())
+                    }
+                    _ => None,
+                });
+
+            if let Some(message) = answer
+                && bus.has(LifecycleEvent::RunFinished)
+            {
+                bus.emit(
+                    LifecycleEvent::RunFinished,
+                    Payload::RunFinished { run, message },
+                )
+                .await;
+            }
+
+            return;
+        }
+
+        if bus.has(LifecycleEvent::RunFailed) {
+            let error = outcome.error.clone().unwrap_or_else(|| {
+                "The run was cancelled before it produced an answer.".to_owned()
+            });
+
+            bus.emit(LifecycleEvent::RunFailed, Payload::RunFailed { run, error })
+                .await;
+        }
+    }
+
+    /// Emits `thread.idle` only for a REAL transition to idle (`sessions.ts`'s finally arm): a
+    /// paused or stopped row already reported its own transition and must not report idle too.
+    async fn dispatch_thread_idle(&self, session_id: &str, thread_id: Option<&str>) {
+        let Some(thread_id) = thread_id else {
+            return;
+        };
+        let Some(record) = self.thread_record(session_id, thread_id) else {
+            return;
+        };
+
+        if record.status != "idle" {
+            return;
+        }
+
+        let Some(bus) = self.session_plugin_bus(session_id) else {
+            return;
+        };
+
+        if bus.has(LifecycleEvent::ThreadIdle) {
+            bus.emit(
+                LifecycleEvent::ThreadIdle,
+                Payload::Thread(Box::new(record)),
+            )
+            .await;
+        }
     }
 
     /// Claims the next queued turn of one lane and prepares its run
@@ -1067,6 +1389,7 @@ impl SessionStore {
                 turn_id,
                 lane_key: lane_key.to_string(),
                 thread_id,
+                agent,
                 token,
             },
             input,

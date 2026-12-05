@@ -112,7 +112,7 @@ impl SessionStore {
         // empty snapshot stays ABSENT rather than becoming `{}`: that is the shape the writer emits for
         // "this session has changed nothing", and it keeps a fresh record byte-identical to one from
         // before the feature (`sessions.ts:4140-4146`).
-        let plugin_seed = inner.plugins.snapshot();
+        let plugin_seed = inner.plugin_settings().snapshot();
 
         let record = crate::persistence::HarnessSessionRecord {
             id: session_id.clone(),

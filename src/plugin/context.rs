@@ -22,11 +22,20 @@
 // data struct would freeze answers the contract promises to recompute, so the host implements
 // these traits and the plugin layer only ever calls through them.
 //
-// THIS IS THE CONTRACT THE RUN-LOOP INTEGRATOR IMPLEMENTS. Nothing in this crate implements it
-// yet: the writer half (canonical inclusion flags, the owned park, the context-lane read) lands
-// with the run-loop wave that owns `src/store/*` and `src/api/turns.rs`. The method NAMES and
-// SHAPES are chosen to match the surface that store layer already exposes, so the implementation
-// is an adapter, not a redesign.
+// THIS IS THE CONTRACT THE RUN-ROUND PUMP IMPLEMENTS. Both halves the issue-0017 lane slice needed
+// are implemented over the store:
+//   * `StorePluginRuntime` (`src/store/plugin_runtime.rs`) answers the shared handle -
+//     `context_lane` reads `SessionState::context_lane_of`, `set_context_lane` /
+//     `try_set_context_lane` write the durable `contextLane` through the store's commit;
+//   * `StoreTurnControls` (`src/store/plugin_runtime.rs`) answers the round surface the pump hands
+//     `HookBus::emit_with` - `entries` / `current_messages` / `current_estimated_tokens`, the
+//     `replace_history` commit (`replace_thread_transcript`), and the owner-checked `pause` /
+//     `resume` pair (`pause_thread` / `resume_thread`). `set_included`, the reasoning flag and
+//     `edit` still refuse by name: they belong to the unported trimmer/editor flows, not to the
+//     lane slice.
+// `api.threads.send` remains the run-loop wave's (`src/store/plugin_runtime.rs` answers its honest
+// refusal). The method NAMES and SHAPES are chosen to match the surface the store layer already
+// exposes, so the implementation is an adapter, not a redesign.
 //
 // THE THREE-LIFE SPLIT OF ONE TS OBJECT
 // -------------------------------------
@@ -337,7 +346,24 @@ pub trait PluginRuntime: Send + Sync {
     fn context_lane(&self, thread_id: &str) -> Option<u64>;
 
     /// Moves a conversation's context lane.
+    ///
+    /// The infallible member exists for a runtime with nowhere to report a refusal; a policy that
+    /// needs to tell an operator the bar will not show the boundary uses
+    /// [`Self::try_set_context_lane`], which the store-backed runtime implements with the real
+    /// write error (`getContextLane`/`setContextLane` throw in TS; `bumpLane` catches both).
     fn set_context_lane(&self, thread_id: &str, lane: u64);
+
+    /// The fallible twin of [`Self::set_context_lane`] (`setContextLane`'s throw).
+    ///
+    /// The default preserves every existing implementor: a runtime that only has the infallible
+    /// member delegates to it and reports success, which is exactly the previous behaviour. The
+    /// store-backed adapter overrides this so `context-compaction`'s bump can take only a
+    /// diagnostic and keep the compaction running (issue 0017's refused-lane-write case).
+    fn try_set_context_lane(&self, thread_id: &str, lane: u64) -> Result<(), ControlError> {
+        self.set_context_lane(thread_id, lane);
+
+        Ok(())
+    }
 
     /// Whether a conversation exists and is still addressable (a deleted thread answers `false`, so
     /// a cooldown entry for it is dropped rather than replayed).

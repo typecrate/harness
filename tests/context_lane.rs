@@ -1,4 +1,6 @@
-//! The DISPLAY LANE end to end (`docs/issues/minor-rust-port-context-lane-drift.md`, issue 0017).
+//! The DISPLAY LANE end to end (issue 0017, closed 2026-12-05; its former file
+//! `docs/issues/minor-rust-port-context-lane-drift.md` was deleted — this test is the surviving
+//! lane evidence).
 //!
 //! WHAT THIS FILE PINS
 //! -------------------
