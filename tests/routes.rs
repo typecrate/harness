@@ -1,21 +1,23 @@
 //! The route table, pinned against the TypeScript contract (T9).
 //!
-//! `crate::api::ROUTES` is the whole HTTP surface of this build: **52 generated templates and 74
-//! operations** — every template and every operation
-//! `packages/underload/harness/src/server/api.ts` declares. The gap that used to sit here (the session
-//! plugin trio, `GET {root}/sessions/{session_id}/plugins` and the `GET`/`PATCH` pair on
-//! `.../plugins/{plugin_id}`) is CLOSED as of C3: the missing state behind it, the per-session settings
-//! store, is `Store::session_plugin_rows` and friends (`src/store/mod.rs`), so the table now mounts all
-//! of the contract and the held-back lists at the bottom of this file are EMPTY.
+//! `crate::api::ROUTES` is the HTTP surface of this build: **52 generated templates and 74
+//! operations**. The session plugin trio that used to be held back closed as of C3 (the per-session
+//! settings store is `Store::session_plugin_rows` and friends in `src/store/mod.rs`).
+//!
+//! W1 (2026-12-06) added ONE operation to the TypeScript contract that this build does NOT mount:
+//! `POST /v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate`. It forks a live agent and
+//! streams a provider generation over SSE — this crate owns no provider/agent runtime, so the route is
+//! a deliberate, EXPLICIT gap rather than a handler nobody wrote. `ROUTES` therefore stays at 52/74
+//! while the contract source of record is 53/75, and the last test below pins exactly that one
+//! held-back `(template, POST)` row. Every other template and operation is still mounted.
 //!
 //! Every number and every path below is copied from the TypeScript source of record
 //! (`packages/underload/harness/src/engine/shared/harness-api.ts:54`, the `HARNESS_PATH_TEMPLATES`
-//! table, and the `routes` object of `server/api.ts` at `:6131-6198`), NOT observed from this Rust
-//! build, and the list is deliberately duplicated here: a table that silently loses a route, gains one,
-//! or REORDERS one changes which handler answers an ambiguous path (`api.ts` `matchRoute` returns the
-//! FIRST fit in template-table order), and nothing else in the suite notices. The last test re-reads
-//! both TypeScript files and pins that this build mounts every one of the 52 templates and 74
-//! operations, so the equality is a checked fact rather than a comment.
+//! table, and the `routes` object of `server/api.ts`), NOT observed from this Rust build, and the list
+//! is deliberately duplicated here: a table that silently loses a route, gains one, or REORDERS one
+//! changes which handler answers an ambiguous path (`api.ts` `matchRoute` returns the FIRST fit in
+//! template-table order), and nothing else in the suite notices. The last test re-reads both
+//! TypeScript files and pins the exact gap, so it is a checked fact rather than a comment.
 //!
 //! This file is also the answer to the verification finding "no test references `ROUTES`": the boot
 //! document's link map, the 405 sentences and the playground listing all read this table, and until
@@ -650,26 +652,27 @@ fn contract_operations() -> Vec<(String, String)> {
     rows
 }
 
-/// 7. The contract, re-read: this build mounts EXACTLY the contract's templates under the ids the
-///    contract gives them, and holds back NOTHING. The session plugin trio was the last gap, and it
-///    closed when the per-session settings store landed (`src/store/mod.rs` `session_plugin_rows` and
-///    friends); the two empty lists below are what "closed" means, and a contract route that arrives
-///    without this pin moving — or a gap that reopens — fails here.
+/// 7. The contract, re-read: this build mounts every contract template under the contract's id, and
+///    holds back EXACTLY the one W1 regenerate operation. The session plugin trio closed when the
+///    per-session settings store landed (`src/store/mod.rs` `session_plugin_rows` and friends). W1's
+///    `POST .../threads/{thread_id}/regenerate` is the one deliberate gap: it needs a live agent fork
+///    and a provider stream, neither of which this crate owns. Both lists below name it explicitly, so
+///    a NEW contract route (or a gap that reopens) still fails here.
 #[test]
-fn this_build_mounts_every_contract_operation_with_nothing_held_back() {
+fn this_build_mounts_every_contract_operation_except_the_regenerate_route() {
     let templates = contract_templates();
     let operations = contract_operations();
 
-    // The contract's own totals, measured from the source of record (52 templates, 74 operations).
+    // The contract's own totals, measured from the source of record: W1 moved 52/74 to 53/75.
     assert_eq!(
         templates.len(),
-        52,
-        "HARNESS_PATH_TEMPLATES declares 52 templates"
+        53,
+        "HARNESS_PATH_TEMPLATES declares 53 templates"
     );
     assert_eq!(
         operations.len(),
-        74,
-        "the routes table declares 74 operations"
+        75,
+        "the routes table declares 75 operations"
     );
 
     let mut by_verb: BTreeMap<&str, usize> = BTreeMap::new();
@@ -684,7 +687,8 @@ fn this_build_mounts_every_contract_operation_with_nothing_held_back() {
             ("DELETE", 6_usize),
             ("GET", 42),
             ("PATCH", 11),
-            ("POST", 14),
+            // 15, not 14: W1's regenerate POST over the thread's transcript.
+            ("POST", 15),
             ("PUT", 1),
         ]),
         "the contract's per-verb split is the sum a client sees across every 405 sentence"
@@ -716,13 +720,14 @@ fn this_build_mounts_every_contract_operation_with_nothing_held_back() {
 
     assert_eq!(
         missing_templates,
-        Vec::<&str>::new(),
-        "this build mounts every template the contract declares; the session plugin pair was the last \
-         gap and it closed with the per-session settings store (`src/store/mod.rs`)"
+        vec!["sessionsBySessionIdThreadsByThreadIdRegenerate"],
+        "W1's regenerate route is the ONE deliberate gap: it needs a live agent fork and a provider \
+         stream, which this crate does not own. Every other template the contract declares is mounted."
     );
 
-    // The held-back operations, in contract order: NONE. Two GETs and one PATCH used to sit here (the
-    // session plugin trio), and the delta between the contract's 74 and this build's 71 was those three.
+    // The held-back operations, in contract order: exactly the W1 regenerate POST. Two GETs and one
+    // PATCH used to sit here (the session plugin trio) and closed with the per-session settings store;
+    // the delta between the contract's 75 and this build's 74 is this one streaming operation.
     let mounted_rows: BTreeSet<(&str, &str)> = ROUTES
         .iter()
         .flat_map(|route| {
@@ -741,7 +746,7 @@ fn this_build_mounts_every_contract_operation_with_nothing_held_back() {
 
     assert_eq!(
         missing_operations,
-        Vec::<(&str, &str)>::new(),
-        "the mounted 74 must be the contract's 74, with nothing held back"
+        vec![("sessionsBySessionIdThreadsByThreadIdRegenerate", "POST")],
+        "the mounted 74 plus W1's one held-back regenerate POST must equal the contract's 75"
     );
 }
