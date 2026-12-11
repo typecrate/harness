@@ -6145,7 +6145,7 @@ async fn paging_is_strict_and_the_route_refusals_keep_their_own_sentences() {
         "Query parameter \"order\" must be one of: asc, desc."
     );
 
-    for limit in ["0", "101", "abc", "1.5"] {
+    for limit in ["0", "9007199254740992", "abc", "1.5"] {
         let reply = get(
             &server,
             &format!("/v1/harness/sessions/{id}/turns?limit={limit}"),
@@ -6159,7 +6159,7 @@ async fn paging_is_strict_and_the_route_refusals_keep_their_own_sentences() {
         );
         assert_eq!(
             reply.message(),
-            "Query parameter \"limit\" must be an integer between 1 and 100."
+            "Query parameter \"limit\" must be an integer between 1 and 9007199254740991."
         );
     }
 

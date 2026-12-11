@@ -55,31 +55,32 @@ pub const HARNESS_EPOCH_HEADER: &str = "X-Harness-Epoch";
 /// Response header carrying the revision a read landed at (`harness-api.ts:48`).
 pub const HARNESS_REVISION_HEADER: &str = "X-Harness-Revision";
 
+/// The JavaScript-safe maximum integer, `Number.MAX_SAFE_INTEGER` (2^53 - 1).
+///
+/// This build admits request bodies, task text, attachment bytes, pending tasks and page sizes
+/// WITHOUT a numeric cap (trusted-LAN unauthenticated deployment; every transport-level cap was
+/// removed on 2026-12-11). A contract that expects a NUMBER still has to publish something, and
+/// the honest value is the largest integer every JavaScript client can represent exactly - not
+/// `null`, not an omitted key, and never a serde non-finite value (JSON has no `Infinity`).
+///
+/// It is the published sentinel for `body_bytes`, `submit_body_bytes`, `input_chars`,
+/// `pending_tasks`, `attachments_per_turn`, `attachment_bytes`, `total_attachment_bytes`,
+/// `result_references` and `page_limit_max`, and the advertised WS values for
+/// `subscriptions_per_connection`, `max_client_frame_bytes` and `client_messages_per_second`.
+pub const UNBOUNDED_LIMIT: u64 = 9_007_199_254_740_991;
+
 /// Paging bounds for every paginated route (`harness-api.ts:51` `HARNESS_PAGE_LIMIT`).
 pub const PAGE_LIMIT_MIN: u64 = 1;
 /// Contract default page size, used when `limit` is absent.
 pub const PAGE_LIMIT_DEFAULT: u64 = 25;
-/// Largest page any route serves; a bigger `limit` is a 400.
-pub const PAGE_LIMIT_MAX: u64 = 100;
+/// Largest page any route serves. There is no smaller ceiling: the admission cap this build used
+/// to enforce (100) was removed on 2026-12-11, so the only upper bound left is the greatest value
+/// a JS client can request exactly ([`UNBOUNDED_LIMIT`]).
+pub const PAGE_LIMIT_MAX: u64 = UNBOUNDED_LIMIT;
 
-/// Ordinary request-body cap (`body_bytes`, `harness-api.ts:198`).
-pub const MAX_BODY_BYTES: usize = 1_000_000;
-/// Submit-body cap, generous because attachments carry base64 (`submit_body_bytes`).
-pub const MAX_SUBMIT_BODY_BYTES: usize = 16 * 1024 * 1024;
-/// Trimmed task text cap (`input_chars`).
-pub const MAX_INPUT_CHARS: usize = 200_000;
-/// Pending task budget per session (`pending_tasks`).
-pub const MAX_PENDING_TASKS: usize = 100;
-/// Persistent conversations per session (`thread_records`).
+/// Persistent conversations per session (`thread_records`). This is a ROSTER/STORAGE bound,
+/// deliberately unchanged by the unrestricted-admission wave.
 pub const MAX_THREAD_RECORDS: usize = 256;
-/// Attachments per submitted turn (`attachments_per_turn`).
-pub const MAX_ATTACHMENTS_PER_TURN: usize = 4;
-/// Decoded bytes for ONE attachment (`attachment_bytes`).
-pub const MAX_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
-/// Decoded bytes for one whole attachment list (`total_attachment_bytes`).
-pub const MAX_TOTAL_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
-/// `#LABEL` references one turn may carry (`result_references`).
-pub const MAX_RESULT_REFERENCES: usize = 16;
 /// Owner questions waiting at once, PER SESSION (`pending_actions`).
 ///
 /// 10 is the batch ceiling: one `actionRequest` call may carry up to ten questions
@@ -247,18 +248,26 @@ pub const BASELINE_PAGE_LIMIT: u64 = 25;
 /// The limits block of the boot document, built from the constants above so a route can
 /// never advertise a number different from the one it enforces (`HARNESS_SERVICE_LIMITS`,
 /// `harness-api.ts:197-213`).
+///
+/// The nine admission figures the unrestricted-admission wave removed (`body_bytes`,
+/// `submit_body_bytes`, `input_chars`, `pending_tasks`, `attachments_per_turn`,
+/// `attachment_bytes`, `total_attachment_bytes`, `result_references`, `page_limit_max`) publish
+/// [`UNBOUNDED_LIMIT`] instead of the retired caps, so a contract-validating client still sees a
+/// numeric limit and no old capped number survives on the wire. The bounds this build still
+/// ENFORCES (`thread_records`, `pending_actions`, `steer_records`, `created_tools`,
+/// `tool_result_bytes`) publish their enforced values unchanged.
 #[must_use]
 pub fn service_limits() -> ServiceLimits {
     ServiceLimits {
-        body_bytes: MAX_BODY_BYTES as u64,
-        submit_body_bytes: MAX_SUBMIT_BODY_BYTES as u64,
-        input_chars: MAX_INPUT_CHARS as u64,
-        pending_tasks: MAX_PENDING_TASKS as u64,
+        body_bytes: UNBOUNDED_LIMIT,
+        submit_body_bytes: UNBOUNDED_LIMIT,
+        input_chars: UNBOUNDED_LIMIT,
+        pending_tasks: UNBOUNDED_LIMIT,
         thread_records: MAX_THREAD_RECORDS as u64,
-        attachments_per_turn: MAX_ATTACHMENTS_PER_TURN as u64,
-        attachment_bytes: MAX_ATTACHMENT_BYTES as u64,
-        total_attachment_bytes: MAX_TOTAL_ATTACHMENT_BYTES as u64,
-        result_references: MAX_RESULT_REFERENCES as u64,
+        attachments_per_turn: UNBOUNDED_LIMIT,
+        attachment_bytes: UNBOUNDED_LIMIT,
+        total_attachment_bytes: UNBOUNDED_LIMIT,
+        result_references: UNBOUNDED_LIMIT,
         pending_actions: MAX_PENDING_ACTIONS as u64,
         steer_records: MAX_STEER_RECORDS as u64,
         created_tools: MAX_CREATED_TOOLS as u64,
@@ -1786,6 +1795,11 @@ pub struct ServiceCapabilities {
 
 /// The numeric envelope every route is bounded by (`harness-api.ts:316`). These are
 /// contract numbers: a route refuses a value above them with 400/413/415/429.
+///
+/// A figure equal to [`UNBOUNDED_LIMIT`] is the published form of "this build admits no numeric
+/// cap" (the unrestricted-admission wave): it is a real, exactly-representable JS integer, so a
+/// validating client keeps seeing a number while the server never refuses on size. Figures below
+/// the sentinel are still enforced and are the values to rely on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ServiceLimits {
@@ -3952,17 +3966,23 @@ pub struct WsStreamLimits {
 }
 
 /// The limits in force - the contract's own numbers, not tuning advice.
+///
+/// Three entries publish [`UNBOUNDED_LIMIT`] after the unrestricted-admission wave: this server
+/// does not cap subscriptions per connection, inbound client-frame bytes, or client messages per
+/// second. The remaining numbers still describe enforced behaviour (heartbeat liveness, replay
+/// windows, the send queue and its backpressure verdict, the ack budget and the outbound frame
+/// ceiling), so a client can keep relying on every one of them.
 #[must_use]
 pub fn ws_stream_limits() -> WsStreamLimits {
     WsStreamLimits {
-        subscriptions_per_connection: 64,
+        subscriptions_per_connection: UNBOUNDED_LIMIT,
         ops_per_update_frame: 32,
         delta_chars_per_append_op: 2_000,
         events_per_update_frame: 16,
         ids_per_invalidation_frame: 64,
-        max_client_frame_bytes: 16_384,
+        max_client_frame_bytes: UNBOUNDED_LIMIT,
         max_server_frame_bytes: 65_536,
-        client_messages_per_second: 32,
+        client_messages_per_second: UNBOUNDED_LIMIT,
         heartbeat_interval_ms: 15_000,
         heartbeat_timeout_intervals: 3,
         heartbeat_timeout_close_code: 4_408,

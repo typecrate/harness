@@ -17,7 +17,7 @@
 use serde_json::{Value, json};
 
 use crate::contract::{
-    self, CreateSessionRequest, MAX_INPUT_CHARS, SubmitTaskRequest, TaskReceipt, TaskReceiptLinks,
+    self, CreateSessionRequest, SubmitTaskRequest, TaskReceipt, TaskReceiptLinks,
 };
 use crate::error::ApiError;
 use crate::events::now_millis;
@@ -28,10 +28,6 @@ use crate::store::{
     self, CommitOutcome, SessionState, SessionStore, read::QUEUE_PREVIEW_CHARS,
     read::prompt_preview, read::queue_rows_of, tool_cwd,
 };
-
-/// The per-turn pending-task budget (`sessions.ts:294-297` `MAX_PENDING_TASKS`), spanning every
-/// lane so spreading work over threads cannot bypass the backlog bound.
-pub const MAX_PENDING_TASKS: usize = crate::contract::MAX_PENDING_TASKS;
 
 /// The session title bound (`sessions.ts:1775`: `trimmed.slice(0, 200)`).
 pub const MAX_SESSION_TITLE_CHARS: usize = 200;
@@ -1257,12 +1253,9 @@ pub(crate) fn validate_input(raw: &str, attachment_count: usize) -> Result<Strin
         return Err(ApiError::bad_request(EMPTY_TASK_MESSAGE));
     }
 
-    // `validateInput` bounds with `.length`, i.e. UTF-16 code units (`sessions.ts:1278-1290`).
-    if input.encode_utf16().count() > MAX_INPUT_CHARS {
-        return Err(ApiError::payload_too_large(format!(
-            "A task cannot exceed {MAX_INPUT_CHARS} characters."
-        )));
-    }
+    // NO length ceiling: `MAX_INPUT_CHARS` (200,000) and its 413 were removed by the
+    // unrestricted-admission wave. The trimmed text is the whole validity rule here; the published
+    // `input_chars` limit is the JS-safe sentinel.
 
     Ok(input)
 }

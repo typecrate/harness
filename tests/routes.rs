@@ -4,12 +4,20 @@
 //! operations**. The session plugin trio that used to be held back closed as of C3 (the per-session
 //! settings store is `Store::session_plugin_rows` and friends in `src/store/mod.rs`).
 //!
-//! W1 (2026-12-06) added ONE operation to the TypeScript contract that this build does NOT mount:
-//! `POST /v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate`. It forks a live agent and
-//! streams a provider generation over SSE — this crate owns no provider/agent runtime, so the route is
-//! a deliberate, EXPLICIT gap rather than a handler nobody wrote. `ROUTES` therefore stays at 52/74
-//! while the contract source of record is 53/75, and the last test below pins exactly that one
-//! held-back `(template, POST)` row. Every other template and operation is still mounted.
+//! TWO operations the TypeScript contract declares are deliberately NOT mounted by this build, so
+//! `ROUTES` stays at 52/74 while the contract source of record is 54/76. Both are Host EXTENSIONS -
+//! routes that need a provider/agent runtime this crate does not own - and the last test below pins
+//! exactly those two held-back `(template, POST)` rows, in contract order:
+//!
+//! * `POST /v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate` (W1, 2026-12-06): forks
+//!   a live agent and streams a provider generation over SSE.
+//! * `POST /v1/harness/sessions/{session_id}/sample` (R4) - `sessionsBySessionIdSample`: runs a
+//!   write-free completion against an existing conversation's history, with no engine here to run it.
+//!   It is a TypeScript host extension (JSON in, JSON out, no revision) and is NOT part of the
+//!   currently mounted Rust contract; no Rust sample engine is introduced alongside this pin.
+//!
+//! Every other template and operation is still mounted, and the gap assertion is a checked fact:
+//! dropping either row from the expected list fails the same test a new contract route would.
 //!
 //! Every number and every path below is copied from the TypeScript source of record
 //! (`packages/underload/harness/src/engine/shared/harness-api.ts:54`, the `HARNESS_PATH_TEMPLATES`
@@ -653,26 +661,29 @@ fn contract_operations() -> Vec<(String, String)> {
 }
 
 /// 7. The contract, re-read: this build mounts every contract template under the contract's id, and
-///    holds back EXACTLY the one W1 regenerate operation. The session plugin trio closed when the
-///    per-session settings store landed (`src/store/mod.rs` `session_plugin_rows` and friends). W1's
-///    `POST .../threads/{thread_id}/regenerate` is the one deliberate gap: it needs a live agent fork
-///    and a provider stream, neither of which this crate owns. Both lists below name it explicitly, so
-///    a NEW contract route (or a gap that reopens) still fails here.
+///    holds back EXACTLY the two Host-extension operations (W1 regenerate and R4 sample). The session
+///    plugin trio closed when the per-session settings store landed (`src/store/mod.rs`
+///    `session_plugin_rows` and friends). Regenerate needs a live agent fork and a provider stream;
+///    sample needs a provider completion over the conversation's history. Neither runtime exists in
+///    this crate, so both stay explicit gaps - a TypeScript host extension surface rather than part
+///    of the currently mounted Rust contract. Both lists below name them exactly, so a NEW contract
+///    route (or a gap that reopens) still fails here.
 #[test]
-fn this_build_mounts_every_contract_operation_except_the_regenerate_route() {
+fn this_build_mounts_every_contract_operation_except_the_held_back_extension_routes() {
     let templates = contract_templates();
     let operations = contract_operations();
 
-    // The contract's own totals, measured from the source of record: W1 moved 52/74 to 53/75.
+    // The contract's own totals, measured from the source of record: W1 moved 52/74 to 53/75, and
+    // R4's sample route moved it again to 54/76.
     assert_eq!(
         templates.len(),
-        53,
-        "HARNESS_PATH_TEMPLATES declares 53 templates"
+        54,
+        "HARNESS_PATH_TEMPLATES declares 54 templates"
     );
     assert_eq!(
         operations.len(),
-        75,
-        "the routes table declares 75 operations"
+        76,
+        "the routes table declares 76 operations"
     );
 
     let mut by_verb: BTreeMap<&str, usize> = BTreeMap::new();
@@ -687,8 +698,8 @@ fn this_build_mounts_every_contract_operation_except_the_regenerate_route() {
             ("DELETE", 6_usize),
             ("GET", 42),
             ("PATCH", 11),
-            // 15, not 14: W1's regenerate POST over the thread's transcript.
-            ("POST", 15),
+            // 16, not 14: W1's regenerate POST plus R4's write-free sample POST.
+            ("POST", 16),
             ("PUT", 1),
         ]),
         "the contract's per-verb split is the sum a client sees across every 405 sentence"
@@ -710,7 +721,7 @@ fn this_build_mounts_every_contract_operation_except_the_regenerate_route() {
         );
     }
 
-    // The held-back templates, in contract order.
+    // The held-back templates, in contract order (`harness-api.ts:99-100`): regenerate, then sample.
     let mounted_ids: BTreeSet<&str> = ROUTES.iter().map(|route| route.id).collect();
     let missing_templates: Vec<&str> = templates
         .iter()
@@ -720,14 +731,19 @@ fn this_build_mounts_every_contract_operation_except_the_regenerate_route() {
 
     assert_eq!(
         missing_templates,
-        vec!["sessionsBySessionIdThreadsByThreadIdRegenerate"],
-        "W1's regenerate route is the ONE deliberate gap: it needs a live agent fork and a provider \
-         stream, which this crate does not own. Every other template the contract declares is mounted."
+        vec![
+            "sessionsBySessionIdThreadsByThreadIdRegenerate",
+            "sessionsBySessionIdSample",
+        ],
+        "the two TypeScript Host-extension routes are the ONLY deliberate gaps: regenerate needs a \
+         live agent fork and a provider stream, sample needs a provider completion, and this crate \
+         owns neither runtime. Every other template the contract declares is mounted."
     );
 
-    // The held-back operations, in contract order: exactly the W1 regenerate POST. Two GETs and one
+    // The held-back operations, in contract order: exactly the two extension POSTs. Two GETs and one
     // PATCH used to sit here (the session plugin trio) and closed with the per-session settings store;
-    // the delta between the contract's 75 and this build's 74 is this one streaming operation.
+    // the delta between the contract's 76 and this build's 74 is these two streaming/extension
+    // operations.
     let mounted_rows: BTreeSet<(&str, &str)> = ROUTES
         .iter()
         .flat_map(|route| {
@@ -746,7 +762,10 @@ fn this_build_mounts_every_contract_operation_except_the_regenerate_route() {
 
     assert_eq!(
         missing_operations,
-        vec![("sessionsBySessionIdThreadsByThreadIdRegenerate", "POST")],
-        "the mounted 74 plus W1's one held-back regenerate POST must equal the contract's 75"
+        vec![
+            ("sessionsBySessionIdThreadsByThreadIdRegenerate", "POST"),
+            ("sessionsBySessionIdSample", "POST"),
+        ],
+        "the mounted 74 plus the two held-back extension POSTs must equal the contract's 76"
     );
 }

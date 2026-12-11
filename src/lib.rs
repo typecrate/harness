@@ -23,7 +23,7 @@
 //! |               | (one config, `auto`, `publicBaseUrl`) is this crate's, not the reference's   |
 //! | `manifest`    | rendered from `src/api/mod.rs`'s route table for the parity probes; the      |
 //! |               | reference has no machine-readable surface endpoint                           |
-//! | `origin`      | `src/shared/origin.ts`, `src/server/service.ts`, `src/server/stream/mount.ts` |
+//! | `origin`      | `src/shared/origin.ts`'s URL reader only; the REST/WS gate policy was removed 2026-12-11 |
 //! | `ids`         | `src/core/thread.ts` (`THREAD_HOST_PREFIX`), `src/shared/agent-results.ts` (label codes) |
 //! | `persistence` | `src/server/persistence.ts` (the on-disk schema, the atomic commit, the interrupted-run repair) |
 //! | `plugins`     | `src/server/plugins.ts` (the settings store and every validation sentence), `src/plugin/manifest.ts` (the GENERATED catalogue this crate's `static BUILTIN_PLUGINS` replaces), and the `metadata` export of each `src/plugins/*.plugin.ts` |
@@ -59,8 +59,8 @@
 //! |                | (subscriptions, sequences, replay windows) -> `stream/broker`, |
 //! |                | `connection.ts` (the per-socket conversation) ->               |
 //! |                | `stream/connection`, and `transport.ts`/`mount.ts` (the        |
-//! |                | handshake gates and the origin gate) -> `stream/mod`. The RFC  |
-//! |                | 6455 codec TS hand-rolls is axum's `ws` + tokio-tungstenite    |
+//! |                | handshake gates; the origin gate was removed) -> `stream/mod`. |
+//! |                | the RFC 6455 codec TS hand-rolls is axum's `ws` + tokio-    |
 //! |                | here, so there is no `stream/transport.rs`.                    |
 //!
 //! STILL TO PORT: the session-created tool's module host - an installed module is durable, but this

@@ -50,6 +50,11 @@ use crate::contract::{self, WsStreamLimits};
 // ---------------------------------------------------------------------------
 
 /// The close codes this conversation may use.
+///
+/// `POLICY` (1008), `MESSAGE_TOO_BIG` (1009), `TOO_MANY_SUBSCRIPTIONS` (4401) and `RATE_LIMITED`
+/// (4429) are retained as DECLARED VOCABULARY only: the admission limits they used to signal were
+/// removed by the unrestricted-admission wave (2026-12-11), so this build never sends them. The
+/// codes below them are live.
 pub mod close_codes {
     /// A clean goodbye, sent by `bye` or by a client closing.
     pub const NORMAL: u16 = 1000;
@@ -61,19 +66,19 @@ pub mod close_codes {
     pub const UNSUPPORTED_DATA: u16 = 1003;
     /// Three consecutive frames failed the client union.
     pub const INVALID_PAYLOAD: u16 = 1007;
-    /// The Origin gate refused this upgrade peer.
+    /// The retired origin gate's code; no longer emitted.
     pub const POLICY: u16 = 1008;
-    /// A client frame above the advertised `max_client_frame_bytes`.
+    /// The retired inbound frame-size ceiling; no longer emitted (frames are unbounded).
     pub const MESSAGE_TOO_BIG: u16 = 1009;
     /// The server epoch changed; every retained cursor is dead.
     pub const RESTART: u16 = 1012;
     /// Send queue stalled beyond the advertised `sustained_stall_ms`.
     pub const TRY_AGAIN_LATER: u16 = 1013;
-    /// The advertised `subscriptions_per_connection` budget is full.
+    /// The retired subscription-count budget; no longer emitted.
     pub const TOO_MANY_SUBSCRIPTIONS: u16 = 4401;
     /// No `pong` for the advertised `heartbeat_timeout_intervals`.
     pub const HEARTBEAT_TIMEOUT: u16 = 4408;
-    /// The advertised `client_messages_per_second` budget is exceeded.
+    /// The retired per-second message budget; no longer emitted.
     pub const RATE_LIMITED: u16 = 4429;
 }
 
@@ -99,16 +104,27 @@ pub struct WsTunableBound {
 /// `HARNESS_WS_TUNABLE_BOUNDS` (`protocol.ts:297-304`), copied from the `WsStreamLimits` property
 /// schemas. A `fixed_by_contract` value is NOT in this table and is therefore never overridable, so
 /// a host cannot retune the replay window or the heartbeat cadence.
+///
+/// The retired admission numbers (`subscriptions_per_connection`, `client_messages_per_second`)
+/// keep their tunable rows so a deployment can still LOWER a budget below the sentinel, but their
+/// declared maximum is [`contract::UNBOUNDED_LIMIT`] rather than the old 256/100 ceilings: a
+/// clamp that stopped at 256 would advertise a cap this build no longer enforces.
 #[must_use]
 pub fn ws_tunable_bounds() -> BTreeMap<&'static str, WsTunableBound> {
     BTreeMap::from([
         (
             "subscriptions_per_connection",
-            WsTunableBound { min: 1, max: 256 },
+            WsTunableBound {
+                min: 1,
+                max: contract::UNBOUNDED_LIMIT,
+            },
         ),
         (
             "client_messages_per_second",
-            WsTunableBound { min: 1, max: 100 },
+            WsTunableBound {
+                min: 1,
+                max: contract::UNBOUNDED_LIMIT,
+            },
         ),
         ("send_queue_frames", WsTunableBound { min: 1, max: 4096 }),
         (
@@ -696,25 +712,13 @@ fn invalid_payload(message: impl Into<String>) -> ParseOutcome {
 
 /// Validate one inbound text frame (`parseClientFrame`, `protocol.ts:383-509`).
 ///
-/// The byte size is measured on the UTF-8 encoding, which is what the wire counts; `raw.len()` IS
-/// that count in Rust.
+/// THERE IS NO SIZE GATE. The old step 1a (`raw.len() > max_client_frame_bytes` -> `frame_too_large`
+/// with close 1009) was removed by the unrestricted-admission wave; a frame of any byte length that
+/// the WebSocket transport delivers is parsed here. `max_client_frame_bytes` is published as the
+/// JS-safe sentinel so the `welcome` frame stays honest.
 #[must_use]
 pub fn parse_client_frame(raw: &str) -> ParseOutcome {
-    let limits = default_ws_limits();
-
-    // Step 1a: size, measured on bytes rather than characters.
-    if raw.len() as u64 > limits.max_client_frame_bytes {
-        return ParseOutcome::Failure(StreamFailure::with_close(
-            "frame_too_large",
-            format!(
-                "A client frame cannot exceed {} bytes.",
-                limits.max_client_frame_bytes
-            ),
-            close_codes::MESSAGE_TOO_BIG,
-        ));
-    }
-
-    // Step 1b: must be a JSON text OBJECT. Note TS's two arms (unparsable text, and a parsed value
+    // Step 1: must be a JSON text OBJECT. TS's two arms (unparsable text, and a parsed value
     // that is not an object) share one sentence and one close code.
     let parsed: Value = match serde_json::from_str(raw) {
         Ok(value) => value,
@@ -1330,32 +1334,35 @@ mod tests {
         ]);
         let limits = resolve_stream_limits(&overrides);
 
-        assert_eq!(limits.subscriptions_per_connection, 256);
+        // 5,000 is INSIDE the declared range: the old 256 ceiling was retired with the
+        // subscription budget itself, so the tunable now accepts the requested value.
+        assert_eq!(limits.subscriptions_per_connection, 5_000);
         assert_eq!(limits.ack_timeout_ms, 1_000);
         // The two fixed numbers in the same map are ignored outright.
         assert_eq!(limits.replay_frames, defaults.replay_frames);
         assert_eq!(limits.heartbeat_interval_ms, defaults.heartbeat_interval_ms);
         assert_eq!(limits.heartbeat_timeout_close_code, 4_408);
         // Every number the map did not name is still the contract's.
-        assert_eq!(limits.client_messages_per_second, 32);
+        assert_eq!(limits.client_messages_per_second, contract::UNBOUNDED_LIMIT);
         assert_eq!(limits.send_queue_frames, 256);
         assert_eq!(limits.max_server_frame_bytes, 65_536);
     }
 
-    /// A frame over `max_client_frame_bytes` is `frame_too_large` with close 1009, before any schema
-    /// question is asked (precedence step 1).
+    /// A frame LARGER than the retired 16 KiB ceiling parses normally: admission is unbounded, and
+    /// only the schema decides what the frame means.
     #[test]
-    fn an_oversize_frame_is_frame_too_large() {
-        let raw = format!("{{\"type\":\"ping\",\"at\":{}}}", "1".repeat(17_000));
+    fn a_large_frame_is_parsed_without_a_size_refusal() {
+        let raw = format!("{{\"type\":\"bye\",\"reason\":\"{}\"}}", "x".repeat(17_000));
+
+        assert!(raw.len() > 16_384, "the probe is over the retired ceiling");
+
         let outcome = parse_client_frame(&raw);
 
         assert_eq!(
             outcome,
-            ParseOutcome::Failure(StreamFailure::with_close(
-                "frame_too_large",
-                "A client frame cannot exceed 16384 bytes.",
-                close_codes::MESSAGE_TOO_BIG,
-            ))
+            ParseOutcome::Frame(ClientFrame::Bye {
+                reason: Some("x".repeat(17_000))
+            })
         );
     }
 
@@ -1676,7 +1683,7 @@ mod tests {
 
         let rate_limited = error_frame(&StreamFailure::with_close(
             "rate_limited",
-            "A client may send at most 32 messages per second.",
+            "The retired rate budget is not in force.",
             close_codes::RATE_LIMITED,
         ));
 

@@ -55,9 +55,7 @@ use crate::contract::WsStreamLimits;
 use crate::events::{EventHub, HubEvent, ResourceRef, now_millis};
 use crate::ports::StreamExists;
 
-use super::protocol::{
-    self, StreamFailure, StreamPace, StreamScopeIds, SubscribeRequest, close_codes,
-};
+use super::protocol::{self, StreamFailure, StreamPace, StreamScopeIds, SubscribeRequest};
 
 /// How a frame left the broker: it belongs to one connection's queue (`StreamDelivery`,
 /// `broker.ts:112-114`).
@@ -163,8 +161,9 @@ struct Subscription {
 
 /// One attached connection: its sink plus the subscriptions it carries.
 ///
-/// The subscriptions live HERE rather than in one flat table because the budget check is per
-/// connection (`subscriptions_per_connection`) and the fan-out walks them per connection anyway.
+/// The subscriptions live HERE rather than in one flat table because the fan-out walks them per
+/// connection. The per-connection COUNT budget that used to sit beside this map was removed by the
+/// unrestricted-admission wave, so the map is unbounded.
 struct Connection {
     sink: mpsc::UnboundedSender<Outbound>,
     subscriptions: BTreeMap<String, Subscription>,
@@ -424,24 +423,11 @@ impl StreamBroker {
             };
         }
 
-        // Precedence step 7: the per-connection budget (`broker.ts:708-718`).
-        if u64::try_from(connection.subscriptions.len()).unwrap_or(u64::MAX)
-            >= self.limits.subscriptions_per_connection
-        {
-            return SubscribeOutcome::Rejected {
-                failure: StreamFailure::for_subscription(
-                    StreamFailure::with_close(
-                        "too_many_subscriptions",
-                        format!(
-                            "A connection carries at most {} subscriptions.",
-                            self.limits.subscriptions_per_connection
-                        ),
-                        close_codes::TOO_MANY_SUBSCRIPTIONS,
-                    ),
-                    request.subscription_id.clone(),
-                ),
-            };
-        }
+        // Precedence step 7: the per-connection subscription budget was REMOVED by the
+        // unrestricted-admission wave (2026-12-11). `subscriptions_per_connection` publishes the
+        // JS-safe sentinel and the broker no longer refuses the 65th, the 1,000th or any later
+        // subscription; schema, scope, id-existence and filter checks above still decide whether a
+        // subscription is meaningful, and the send queue still decides whether its traffic fits.
 
         // A `subscribe` cursor is authoritative for its own subscription, ahead of any `hello` cursor
         // (swagger `resume.rules`: "the scopes of the two inputs do not overlap").

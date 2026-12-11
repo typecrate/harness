@@ -94,10 +94,6 @@ pub mod tools;
 pub mod transcript;
 pub mod turns;
 
-/// The store refuses more than this many QUEUED tasks per session (`sessions.ts:84`), and the refusal
-/// text interpolates this number exactly as TS does (`:2874`).
-pub const MAX_PENDING_TASKS: usize = 100;
-
 /// Turns kept live per session (`harnessService.ts:106 turnLimit = 200`).
 pub const DEFAULT_TURN_LIMIT: usize = 200;
 

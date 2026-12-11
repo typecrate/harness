@@ -1,178 +1,22 @@
-//! The browser-origin policy of the HTTP boundary.
+//! The minimal URL reader shared by the provider-settings rules and the models route.
 //!
-//! TypeScript origins (one definition, several callers that must not drift):
-//!   * `packages/underload/harness/src/shared/origin.ts` - the loopback set and the GitHub
-//!     Pages host test;
-//!   * `src/server/service.ts:165-180` (`isAllowedOrigin`) + `:456-464` - the inbound REST
-//!     gate, which answers 403 `Cross-origin requests are not allowed.`;
-//!   * `src/server/stream/mount.ts:46-81` (`isStreamOriginAllowed` / `policyFor`) - the same
-//!     rule at the upgrade, answering 403 `Cross-origin stream upgrades are not allowed.`
+//! WHAT THIS MODULE NO LONGER OWNS (2026-12-11)
+//! -------------------------------------------
+//! It used to be the browser-origin gate: the loopback/Pages policy, the REST `403
+//! Cross-origin requests are not allowed.` sentence and the stream `403 Cross-origin stream
+//! upgrades are not allowed.` sentence were all deleted by the unrestricted-admission wave. Every
+//! origin is admitted now; the listener's wildcard CORS layer (`server.rs`) is the only
+//! cross-origin statement the server makes.
 //!
-//! ORIGIN POLICY IS NOT AUTHENTICATION (`stream/mount.ts:12-16`): the handshake has no
-//! credential, so this is a policy refusal, not a challenge. A client with NO `Origin` header
-//! (curl, a native app, server-to-server) is not a cross-origin page and passes; an
-//! unparseable `Origin: null` (a sandboxed iframe or a `file://` page) proves nothing and
-//! fails.
+//! WHAT REMAINS
+//! ------------
+//! [`parse_url`] - a small URL reader for exactly the forms the provider rules need,
+//! `scheme://host[:port]/path?query#fragment`, including the WHATWG behaviours those rules depend
+//! on: a lowercased host, a default port that is dropped from `host`, and IPv6 brackets that are
+//! KEPT in the hostname. `config.rs` uses it to validate a provider base URL and to compare two
+//! endpoints; `api/models.rs` uses it to project a display origin.
 //!
-//! Loopback is matched by HOSTNAME, never by string prefix (`origin.ts:15-19`): values such as
-//! `http://127.0.0.1.evil.test` or `http://localhost.attacker.test` must not pass. The `github.io`
-//! zone is operated by GitHub, so a user cannot register `github.io.attacker.test` the way they
-//! can register `localhost.attacker.test` (`:73-75`), and the apex `github.io` is deliberately
-//! excluded because it is GitHub's own host, not a Pages site.
-//!
-//! NO `url` CRATE: this crate's dependency set is fixed, so [`parse_url`] is a small parser
-//! for exactly the forms the policy needs - `scheme://host[:port]/path?query#fragment` -
-//! including the WHATWG behaviours the TS comparisons depend on: a lowercased host, a default
-//! port that is dropped from `host`, and IPv6 brackets that are KEPT in the hostname.
-
-use crate::error::ApiError;
-
-/// Hostnames that denote this machine (`origin.ts:27-32`), EXACTLY the TS set:
-/// `{localhost, 127.0.0.1, [::1], ::1}`.
-///
-/// TS asserts `isLoopbackHostname('0.0.0.0') === false` (`origin.test.ts:38`), i.e. the bind
-/// address is NOT treated as loopback, and `host.docker.internal` is not in the set either. A
-/// local deployment that dials those hosts reaches the gate through the SAME-HOST rule (the
-/// `Origin` and the `Host` agree) rather than through the loopback list, so widening the list
-/// here would only loosen the policy.
-pub const LOOPBACK_HOSTNAMES: [&str; 4] = ["localhost", "127.0.0.1", "[::1]", "::1"];
-
-/// The GitHub Pages zone (`origin.ts:76`).
-pub const PAGES_HOST_SUFFIX: &str = "github.io";
-
-/// The refusal the REST mount prints (`service.ts:461`).
-pub const REST_ORIGIN_MESSAGE: &str = "Cross-origin requests are not allowed.";
-
-/// The refusal the stream upgrade prints (`stream/mount.ts:80`).
-pub const STREAM_ORIGIN_MESSAGE: &str = "Cross-origin stream upgrades are not allowed.";
-
-/// True when `host` denotes this machine. The caller has already normalized the hostname
-/// (`origin.ts:36-37`); the comparison is case-insensitive.
-#[must_use]
-pub fn is_loopback_hostname(host: &str) -> bool {
-    let normalized = host.trim().to_lowercase();
-
-    LOOPBACK_HOSTNAMES.contains(&normalized.as_str())
-}
-
-/// Hostname test for a Pages host, ANCHORED ON A LABEL BOUNDARY (`origin.ts:81-82`): every
-/// `<user>.github.io` subdomain passes, while `github.io.attacker.test` does not.
-#[must_use]
-pub fn is_pages_hostname(host: &str) -> bool {
-    host.trim()
-        .to_lowercase()
-        .ends_with(&format!(".{PAGES_HOST_SUFFIX}"))
-}
-
-/// True for an HTTPS GitHub Pages ORIGIN (`origin.ts:90-102`). HTTPS is required: Pages serves
-/// the deployed UI over https only, so an `http://<user>.github.io` origin is a redirect
-/// artifact or a spoofed header, and the gate must not widen for it.
-#[must_use]
-pub fn is_pages_origin(origin: &str) -> bool {
-    parse_url(origin).is_some_and(|url| url.is_https() && is_pages_hostname(&url.hostname))
-}
-
-/// The REST gate's rule (`service.ts:165-180`): same host (including port, case-insensitive),
-/// OR a loopback hostname, OR this package's deployed GitHub Pages UI.
-#[must_use]
-pub fn is_trusted_runtime_origin(origin: &str, request_host: Option<&str>) -> bool {
-    matches_origin(origin, request_host, true)
-}
-
-/// The stream gate's rule (`stream/mount.ts:46-60`): same host, OR a loopback hostname, OR
-/// this package's deployed GitHub Pages UI - deliberately IDENTICAL to the REST rule.
-///
-/// `mount.ts:41-44` says it outright: "Deliberately identical to `src/server/service.ts`'s HTTP
-/// rule; it lives here (rather than being imported from there) because service.ts imports THIS
-/// module for the upgrade, and a back-import would make that a cycle." `:59` ends with
-/// `return isPagesOrigin(origin)`, so a Pages page may upgrade exactly as it may call REST.
-#[must_use]
-pub fn is_stream_origin_allowed(origin: &str, request_host: Option<&str>) -> bool {
-    matches_origin(origin, request_host, true)
-}
-
-/// The one host comparison both gates share, so "which origins count as local" cannot drift
-/// between the REST mount and the upgrade. `allow_pages` is the ONLY degree of freedom and both
-/// callers pass `true`, which is the TS posture (`service.ts:176-179` and `mount.ts:56-59` run
-/// the same three tests); the flag is kept so a host that narrows one gate does it here and not
-/// by duplicating the rule.
-fn matches_origin(origin: &str, request_host: Option<&str>, allow_pages: bool) -> bool {
-    let Some(url) = parse_url(origin) else {
-        // `Origin: null`, a scheme with no authority, and garbage all prove nothing.
-        return false;
-    };
-
-    // Only web origins can host a harness API root: `data:` / `file:` have no meaningful origin
-    // and must never be trusted (`origin.ts:56-58`).
-    if !(url.is_http() || url.is_https()) {
-        return false;
-    }
-
-    if let Some(host) = request_host.filter(|value| !value.trim().is_empty())
-        && url.host.eq_ignore_ascii_case(host.trim())
-    {
-        return true;
-    }
-
-    if is_loopback_hostname(&url.hostname) {
-        return true;
-    }
-
-    allow_pages && url.is_https() && is_pages_hostname(&url.hostname)
-}
-
-/// The REST access boundary, applied before any handler work (`service.ts:454-464`).
-///
-/// # Errors
-///
-/// [`ApiError::forbidden`] with [`REST_ORIGIN_MESSAGE`] when an `Origin` is present and not
-/// trusted.
-pub fn check_rest_origin(origin: Option<&str>, request_host: Option<&str>) -> Result<(), ApiError> {
-    check_origin(origin, request_host, REST_ORIGIN_MESSAGE)
-}
-
-/// The stream access boundary, applied before the upgrade (`stream/mount.ts:68-81`).
-///
-/// # Errors
-///
-/// [`ApiError::forbidden`] with [`STREAM_ORIGIN_MESSAGE`] when an `Origin` is present and not
-/// trusted.
-pub fn check_stream_origin(
-    origin: Option<&str>,
-    request_host: Option<&str>,
-) -> Result<(), ApiError> {
-    check_origin(origin, request_host, STREAM_ORIGIN_MESSAGE)
-}
-
-/// The shared "absent or empty means not a browser, pass" rule (`service.ts:456`,
-/// `mount.ts:73`).
-fn check_origin(
-    origin: Option<&str>,
-    request_host: Option<&str>,
-    message: &str,
-) -> Result<(), ApiError> {
-    let Some(value) = origin.filter(|value| !value.is_empty()) else {
-        return Ok(());
-    };
-
-    // The two gates now decide identically (`mount.ts:41-44`); the only thing that differs is
-    // the refusal sentence each one prints, so the dispatch below is about the message.
-    let trusted = if message == STREAM_ORIGIN_MESSAGE {
-        is_stream_origin_allowed(value, request_host)
-    } else {
-        is_trusted_runtime_origin(value, request_host)
-    };
-
-    if trusted {
-        return Ok(());
-    }
-
-    Err(ApiError::forbidden(message))
-}
-
-// ---------------------------------------------------------------------------
-// The minimal URL reader the policy depends on
-// ---------------------------------------------------------------------------
+//! NO `url` CRATE: this crate's dependency set is fixed, so the reader stays local.
 
 /// A parsed `scheme://host/path?query#fragment`.
 #[derive(Debug, Clone, PartialEq, Eq)]

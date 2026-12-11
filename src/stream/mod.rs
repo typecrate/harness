@@ -17,16 +17,16 @@
 //!
 //! THE GATE ORDER IS THE CONTRACT (`transport.ts:603-645`, `api.ts:3906-3912`).
 //! A refusal happens BEFORE the upgrade, so it is an HTTP status with the `{error:{message}}`
-//! envelope, never a WS close frame. `mount.ts:12-16` states why the origin gate runs first: it is a
-//! policy refusal, not an authentication challenge, and it must answer before any per-root state is
-//! touched.
+//! envelope, never a WS close frame. The browser-origin gate that used to run first was removed by
+//! the unrestricted-admission wave (every origin is admitted; the listener's wildcard CORS layer
+//! answers the browser side), so the upgrade now starts from the runtime and its epoch.
 //!
 //! Cross-references:
-//!   * `server.rs:53-70` - the route that reaches [`upgrade`] (`ANY {root}/stream`).
+//!   * `server.rs` - the route that reaches [`upgrade`] (`ANY {root}/stream`) and the wildcard CORS
+//!     layer every response passes through.
 //!   * `api::handle_stream` - the one-line delegation T5a left as a stub.
 //!   * `runtime.rs` - `stream_broker`, the per-runtime broker every connection shares, so REST and WS
 //!     read one epoch and one set of counters.
-//!   * `origin.rs:47,140` - the 403 sentence and the rule behind it.
 
 pub mod broker;
 pub mod connection;
@@ -46,7 +46,6 @@ use serde_json::json;
 
 use crate::api;
 use crate::contract;
-use crate::origin;
 use crate::runtime;
 
 use connection::serve;
@@ -111,39 +110,35 @@ pub fn pathname_of(uri: Option<&str>) -> String {
 /// The stream mount (`api.ts:3906-3912` plus `stream/{transport,mount}.ts`).
 ///
 /// T5a answered every request with TypeScript's own honest non-upgrade 400; this is the upgrade body
-/// that replaces it. The gates run in TS's order, and each refusal is the TS sentence:
+/// that replaces it. The gates run in TS's order MINUS the retired origin gate, and each refusal is
+/// the TS sentence:
 ///
-/// 1. the ORIGIN gate (`mount.ts:68-81`) - a policy refusal, 403, before any state exists;
-/// 2. the runtime for this root (needed for the epoch header every JSON answer carries);
-/// 3. the capability advertisement (`api.ts:3907-3911`): a deployment that withholds the stream
+/// 1. the runtime for this root (needed for the epoch header every JSON answer carries);
+/// 2. the capability advertisement (`api.ts:3907-3911`): a deployment that withholds the stream
 ///    refuses rather than accepting an upgrade it will not answer;
-/// 4. the method (`transport.ts:617-620`), 405;
-/// 5. the upgrade tokens (`transport.ts:622-625`), 400 - the case `api.ts:3911` answers with its own
+/// 3. the method (`transport.ts:617-620`), 405;
+/// 4. the upgrade tokens (`transport.ts:622-625`), 400 - the case `api.ts:3911` answers with its own
 ///    sentence, because a request that never asked for an upgrade is the dispatcher's case;
-/// 6. `Sec-WebSocket-Key` (`:627-632`), 400;
-/// 7. `Sec-WebSocket-Version` (`:634-640`), 426 plus the version header;
-/// 8. the exact path (`:642-645`), 404 naming the path the client used;
-/// 9. the upgrade itself, with `harness.v1` offered back only when the client offered it, and
+/// 5. `Sec-WebSocket-Key` (`:627-632`), 400;
+/// 6. `Sec-WebSocket-Version` (`:634-640`), 426 plus the version header;
+/// 7. the exact path (`:642-645`), 404 naming the path the client used;
+/// 8. the upgrade itself, with `harness.v1` offered back only when the client offered it, and
 ///    `X-Harness-Epoch: <epoch>` on the 101 (`mount.ts:146`).
 ///
 /// A non-upgrade `GET` therefore still receives the TS 400 sentence, which is what `api.ts:3911`,
 /// `queue.test.ts:1090` and `view.test.ts:779` pin.
+///
+/// THE ORIGIN GATE IS GONE (`stream/mount.ts:68-81` retired on 2026-12-11): any web origin, an
+/// opaque `null` origin, and a malformed Origin header all reach the handshake, because the
+/// deployment is a trusted-LAN unauthenticated control plane. The listener's wildcard CORS layer
+/// (`server.rs`) is what a browser actually needs; it is not a gate.
 pub async fn upgrade(root: PathBuf, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     let headers = parts.headers.clone();
     let target = parts.uri.path().to_owned();
     let method = parts.method.clone();
 
-    // 1. The origin gate runs before anything exists, so its refusal quotes the PROCESS epoch - the
-    // same string a runtime for this root would quote (`events::process_epoch`).
-    if let Err(error) = origin::check_stream_origin(
-        header_text(&headers, "origin").as_deref(),
-        header_text(&headers, "host").as_deref(),
-    ) {
-        return json_error(error.status, &error.message, None);
-    }
-
-    // 2. The runtime for this root: its epoch is the 101's header, and its broker is the connection.
+    // 1. The runtime for this root: its epoch is the 101's header, and its broker is the connection.
     let runtime_for_request = match runtime::runtime_for(&root) {
         Ok(active) => active,
         Err(error) => {
@@ -153,7 +148,7 @@ pub async fn upgrade(root: PathBuf, request: Request) -> Response {
 
     let epoch = runtime_for_request.epoch();
 
-    // 3. A deployment that withholds `capabilities.websocket_stream` never accepts the upgrade, which
+    // 2. A deployment that withholds `capabilities.websocket_stream` never accepts the upgrade, which
     // is the same refusal `api::root::stream_route` prints for the non-upgrade answer.
     if !contract::service_capabilities().websocket_stream {
         let error = api::capability_denied(
@@ -164,13 +159,13 @@ pub async fn upgrade(root: PathBuf, request: Request) -> Response {
         return json_error(error.status, &error.message, None);
     }
 
-    // 4. `transport.ts:617`. Hyper has already parsed the verb, so this is the same test on the same
+    // 3. `transport.ts:617`. Hyper has already parsed the verb, so this is the same test on the same
     // header set.
     if method != Method::GET {
         return json_error(StatusCode::METHOD_NOT_ALLOWED.as_u16(), gate::METHOD, None);
     }
 
-    // 5. The upgrade tokens. A request that carries neither is the case `api.ts:3906-3912` answers,
+    // 4. The upgrade tokens. A request that carries neither is the case `api.ts:3906-3912` answers,
     // and its sentence is the one the REST suite pins, so the honest mapping is: tokens present but
     // wrong -> `transport.ts:623`, tokens absent entirely -> the dispatcher's 400.
     if !is_websocket_upgrade(&headers) {
@@ -197,7 +192,7 @@ pub async fn upgrade(root: PathBuf, request: Request) -> Response {
         );
     }
 
-    // 6. `transport.ts:627-632`.
+    // 5. `transport.ts:627-632`.
     let key = headers
         .get(header::SEC_WEBSOCKET_KEY)
         .and_then(|value| value.to_str().ok())
@@ -208,7 +203,7 @@ pub async fn upgrade(root: PathBuf, request: Request) -> Response {
         return json_error(StatusCode::BAD_REQUEST.as_u16(), gate::MISSING_KEY, None);
     }
 
-    // 7. `transport.ts:634-640`: 426 plus the version header is the RFC's answer to a client
+    // 6. `transport.ts:634-640`: 426 plus the version header is the RFC's answer to a client
     // speaking another version.
     let version = headers
         .get(header::SEC_WEBSOCKET_VERSION)
@@ -224,7 +219,7 @@ pub async fn upgrade(root: PathBuf, request: Request) -> Response {
         );
     }
 
-    // 8. `transport.ts:642-645` - the exact path, query string stripped.
+    // 7. `transport.ts:642-645` - the exact path, query string stripped.
     let pathname = pathname_of(Some(&target));
 
     if pathname != contract::HARNESS_WS_STREAM_PATH {
@@ -235,7 +230,7 @@ pub async fn upgrade(root: PathBuf, request: Request) -> Response {
         );
     }
 
-    // 9. The upgrade. Every gate above has already decided the questions this extractor re-asks
+    // 8. The upgrade. Every gate above has already decided the questions this extractor re-asks
     // (method, tokens, key, version), so its remaining rejection is the one this port cannot see
     // from a header: hyper did not mark the connection upgradable. That is still "a GET that asked
     // for an upgrade it did not send", which is the dispatcher's 400.
@@ -258,7 +253,14 @@ pub async fn upgrade(root: PathBuf, request: Request) -> Response {
 
     let broker = runtime_for_request.stream_broker();
 
+    // INBOUND SIZE ADMISSION IS UNBOUNDED. Axum's/tungstenite's defaults (16 MiB frame, 64 MiB
+    // message) are transport policy the contract never published, and the advertised
+    // `max_client_frame_bytes` is the JS-safe sentinel, so leaving the defaults in place would make
+    // the welcome frame dishonest. `usize::MAX` removes the ceiling entirely; liveness, schema
+    // parsing, the send queue and its backpressure verdict still apply.
     let mut response = upgrade
+        .max_message_size(usize::MAX)
+        .max_frame_size(usize::MAX)
         .protocols([contract::HARNESS_WS_SUBPROTOCOL])
         .on_upgrade(move |socket| serve(socket, runtime_for_request, broker));
 
@@ -320,13 +322,4 @@ fn json_error(status: u16, message: &str, extra: Option<(&str, &str)>) -> Respon
                 .body(axum::body::Body::empty())
                 .unwrap_or_default()
         })
-}
-
-/// One header value as text, `None` when absent or not UTF-8 (the dispatcher's own `header_text`).
-#[must_use]
-fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
 }

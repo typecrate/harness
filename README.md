@@ -25,8 +25,8 @@ Native only. `Cargo.toml` is a standalone workspace (its own `[workspace]` bound
 
 | Area | Module | What it is |
 | --- | --- | --- |
-| Contract | `src/contract.rs`, `src/error.rs` | The wire types (`HarnessEvent`, `ToolSummary`, `TurnDisplay`, the error envelope), every cap, the header names. |
-| Foundation | `src/{config,environment,origin,ids,labels,paging,attachments,package_root}.rs` | Env parsing with the TS defaults and sentences, the origin gate, session/turn ids, display labels, cursor paging, the attachment budget, the package-root probe. |
+| Contract | `src/contract.rs`, `src/error.rs` | The wire types (`HarnessEvent`, `ToolSummary`, `TurnDisplay`, the error envelope), the published limits (with `UNBOUNDED_LIMIT` = 9007199254740991 for every retired admission cap), the header names. |
+| Foundation | `src/{config,environment,origin,ids,labels,paging,attachments,package_root}.rs` | Env parsing with the TS defaults and sentences, the shared URL reader (origin policy removed), session/turn ids, display labels, cursor paging (no 100-item ceiling), attachment VALIDITY without byte/count gates, the package-root probe. |
 | Durability | `src/{persistence,journal,read,registry,agents}.rs` | The `state.json` (v1) + `agents.json` checkpoints, the append-only `events.jsonl` journal, the read models, the harness registry (presets + the three colour maps). |
 | Context rules | `src/core_pruning.rs` | The PURE context helpers the compaction policy needs: the tool-call fingerprint, the token estimate, canonical unit grouping and the progressive-prune plan (ports `src/engine/core/{argument-fingerprint,context-estimate,context-pruning}.ts`). Pure by design - no I/O, no clock, no store - and NOT wired into a turn yet, because nothing calls the plan on the turn path. |
 | Plugins (catalogue) | `src/plugins.rs` | The built-in plugin CATALOGUE - the **three** shipped built-ins as a `static` table (`BUILTIN_PLUGINS: [PluginMetadata; 3]`) instead of a scanned manifest - their settings descriptors, the operator's overrides, and every validation sentence the patch routes answer. |
@@ -82,7 +82,9 @@ TS refusal sentences - a bad value is a startup error, never a silent default):
 `HARNESS_THREAD_EXECUTION` / `HARNESS_IO_EXECUTION` (exactly `inline` \| `worker`; the parse accepts
 both spellings, and THIS build refuses to start on `worker` - see
 [Deviations](#deviations-the-full-list) item 15), `HARNESS_WORKER_IDLE_MS`,
-`HARNESS_MAX_LANE_WORKERS`, plus the provider and stream caps. A `.env` at the package root fills
+`HARNESS_MAX_LANE_WORKERS`, plus the provider and runtime bounds. Request admission itself is
+uncapped (see "Admission" under [The surface](#the-surface)); there are no body/input/page-cap
+variables because those caps no longer exist. A `.env` at the package root fills
 gaps and never overrides an exported value (`src/environment.rs`).
 
 The API key is **never persisted**: `state.json` stores the provider `baseURL` and `model` only, and
@@ -112,6 +114,21 @@ the credential lives in the process (or in the browser session that posted it).
   document's `links` map - the ten navigable keys of `api::root` - which is what the front-end's
   Plugins pane boots from. The global list route stamps NO `X-Harness-Revision`, like
   `GET /harnesses`; `api.ts` `getPlugins` answers the revision on the page body only.
+* **Admission is UNRESTRICTED (trusted-LAN deployment, changed 2026-12-11).** Every REST and WS
+  origin is accepted (the old browser-origin 403s are gone), the standalone router answers every
+  preflight with a header-only `204` and decorates every response - success, error, static file,
+  plain 404 and the WS `101` - with `Access-Control-Allow-Origin: *`, `Allow-Methods: *`,
+  `Allow-Headers: *, Authorization`, `Expose-Headers: *` and
+  `Access-Control-Allow-Private-Network: true` (never credentials). There is no request-body byte
+  cap (the old 1,000,000 / 16 MiB route limits and their 413 are gone, `DefaultBodyLimit` is
+  disabled), no task-input character cap, no attachment count/per-file/total-byte cap, no
+  `#LABEL` reference cap, no pending-task cap, no page-size ceiling above the default 25, no
+  per-connection subscription cap, no inbound WS frame-size cap and no inbound WS message rate. The
+  boot document and `welcome` publish `9007199254740991` (`contract::UNBOUNDED_LIMIT`) for every
+  one of those retired numbers so a validating client still sees a numeric limit. What is
+  PRESERVED is correctness rather than volume: media-type/JSON-shape refusal, canonical base64,
+  the marker/MIME/name/id grammars, ID grammar, traversal and tool sandboxing, provider retry/media
+  limits, and the WS heartbeat liveness, ack/replay windows, send queue and backpressure verdicts.
 * The response envelope is the contract's: `{harness, session, turn, ...}` blocks plus the error
   envelope `{error: {message}}`. `X-Harness-Epoch` and `X-Harness-Revision` are stamped by
   `api::with_revision`; a cursor carries the epoch, so a cursor from a previous process is a refusal
@@ -539,17 +556,18 @@ The suites are the specification, and each one is named for what it pins:
 | `context_lane` | the published display lane end to end, and the thread-roster restore asymmetry (item 26) |
 | `contract_message_flags` | the stored message axes (`included` / `reasoningIncluded`) and their decode rules |
 | `data_plane` | the durable round trip, the atomic commit, both repairs, the journal, the registry (eight presets), the agent catalogue (eight profiles), the instruction ladder |
-| `foundation` | the boot document (published == enforced `tool_result_bytes`, item 17), the wire vocabularies, cursors/limits/page slicing, the config loader, the hub, the origin gates, the body validators, the paths |
-| `http_host` | the host routes over a real `axum::serve` listener, the boot document's `limits` and its ten `links`, the tool page and the identified read |
+| `foundation` | the boot document (published == enforced `tool_result_bytes`, item 17; the JS-safe sentinels for retired caps), the wire vocabularies, cursors/limits/page slicing, the config loader, the hub, the body validators, the paths |
+| `http_host` | the host routes over a real `axum::serve` listener, the boot document's `limits` and its ten `links`, the tool page and the identified read, unrestricted origins and the wildcard CORS/preflight answer |
+| `delivery_surface` | the static mirror, the terminal plain 404, and the wildcard CORS headers on static/404/preflight answers |
 | `http_sessions` | the session domain: turns, threads, transcripts, actions, the task list, the session-agent rank vocabulary, the context-block inclusion write |
 | `plugin_host` | the bus, the gate, the budget, fail-open, the round reducer, the host's resolve/replace-in-place - driven DIRECTLY, so it is not evidence that a turn runs a hook (item 16) |
 | `plugins` | both plugin scopes over HTTP: the three catalogue rows and their descriptors, `q` and paging, the 405 sentences, the durable delta, the `null` reset, every refusal, the lenient and strict restores, the display-grouping projection |
 | `projector` | the display fold: sections, steps, nodes, tails, notices, and the context segments |
 | `routes` | the route table against the TypeScript contract - the 52 templates in order, the 74 operations and the verb split, one reachable mount per operation, and the reference-text re-read |
 | `runtime_execution` | the `worker` gate: the refusal sentence, the runtime constructor, and the standalone process's exit |
-| `store` | the session store's rules: the submit surface, the lanes and the pump, the command path, the recorder, transcripts, threads, owner actions, and what a run leaves durable |
+| `store` | the session store's rules: the submit surface (unbounded input/attachments/backlog), the lanes and the pump, the command path, the recorder, transcripts, threads, owner actions, and what a run leaves durable |
 | `store_restore` | the restart path: what a boot reads back out of `state.json` plus the per-session journal, the interrupted-run repair, and what it deliberately does not keep |
-| `stream` | the `harness.v1` handshake, frames, cursors, bounded replay, and the `1001` host shutdown |
+| `stream` | the `harness.v1` handshake (any Origin), frames, large frames, subscriptions past 64, message bursts past 32/s, cursors, bounded replay, and the `1001` host shutdown |
 | `tools` | the catalogue listing order, the listed/unlisted split, the declarations and policy, and the catalogued-only refusal matching the advertised `availability.hint` (item 23) |
 | `transport` | the provider request document and headers, the streamed SSE fold, every failure sentence against a local listener, and the wire transcript |
 | `turn` | the turn engine: the frame sequence per turn shape, the two commit rules, the retry arithmetic, the rollback rule, and the steering channel |

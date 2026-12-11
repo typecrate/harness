@@ -41,8 +41,9 @@ use std::path::{Path, PathBuf};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use tokio::net::TcpListener;
@@ -113,6 +114,101 @@ impl Surface {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The unrestricted cross-origin policy (standalone listener)
+// ---------------------------------------------------------------------------
+//
+// The deployment decision of 2026-12-11 is that this listener is a trusted-LAN, unauthenticated
+// control plane: every origin, every port and every path is admitted, and the browser-origin gates
+// that used to live in `api/mod.rs` and `stream/mod.rs` are gone. What a browser still needs is a
+// permissive CORS answer, so this router carries ONE outermost layer that:
+//
+//   * answers every CORS preflight (`OPTIONS` + `Access-Control-Request-Method`) with a header-only
+//     `204` before routing, so a preflight to a REST path, the stream mount, a static mirror path or
+//     the terminal 404 all succeed;
+//   * decorates EVERY other response - success, error, static file, plain `Not found` and the
+//     WebSocket 101 - with `Access-Control-Allow-Origin: *`,
+//     `Access-Control-Allow-Methods: *`, `Access-Control-Allow-Headers: *, Authorization` and
+//     `Access-Control-Allow-Private-Network: true`.
+//
+// `Access-Control-Allow-Headers` names `Authorization` explicitly because the wildcard does not
+// cover that header under the Fetch spec: a page that sends a bearer token on a preflight would be
+// blocked even with `*`, and this deployment has no credential to protect anyway. `Authorization`
+// is therefore advertised, never required.
+//
+// NO `Access-Control-Allow-Credentials`: the policy admits every origin, and combining credentials
+// with a wildcard is both forbidden by the Fetch spec and unnecessary here.
+//
+// The services gateway already mounts its own wildcard outer CORS (`packages/typecrate/services/
+// src/server/mod.rs`), and its harness bridge calls `api::handle_request` directly rather than this
+// router, so no header is added twice there and the dispatcher itself stays header-neutral.
+
+/// The Chrome-specified `Access-Control-Allow-Private-Network` header is not in the `http` crate's
+/// static table, so the compile-time name is spelled once here.
+const PRIVATE_NETWORK_ALLOW_HEADER: HeaderName =
+    HeaderName::from_static("access-control-allow-private-network");
+
+/// The wildcard used by the three `Access-Control-Allow-*` headers.
+const CORS_ALLOW_ALL: &str = "*";
+
+/// The allow-headers value: the wildcard plus the one header the Fetch spec refuses to wildcard.
+const CORS_ALLOW_HEADERS: &str = "*, Authorization";
+
+/// Adds the listener's cross-origin headers to `response`, replacing anything a handler set for
+/// them so the advertised policy is the transport's and no route can quietly narrow it.
+#[must_use]
+fn with_cors_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static(CORS_ALLOW_ALL),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static(CORS_ALLOW_ALL),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(CORS_ALLOW_HEADERS),
+    );
+    // `*` exposes every response header (the epoch, the revision, `content-length`, ...) without
+    // having to enumerate them; it is valid because the policy never allows credentials.
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(CORS_ALLOW_ALL),
+    );
+    // PNA is answered `true` rather than echoed: a client that did not ask ignores it, and a client
+    // that did (a public page fetching a LAN address) must not re-negotiate after a redirect.
+    headers.insert(
+        PRIVATE_NETWORK_ALLOW_HEADER,
+        HeaderValue::from_static("true"),
+    );
+
+    response
+}
+
+/// A CORS preflight: an `OPTIONS` that declares the verb it wants to send next. A plain `OPTIONS`
+/// with no `Access-Control-Request-Method` is not a preflight and keeps flowing to the router (which
+/// answers the dispatcher's 405 or the mirror's 404), exactly as the services gateway documents.
+#[must_use]
+fn is_cors_preflight(request: &Request) -> bool {
+    request.method() == Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+}
+
+/// The outermost layer of the standalone router: a preflight `204` before routing, otherwise the
+/// routed response with [`with_cors_headers`] applied.
+async fn cors_policy(request: Request, next: Next) -> Response {
+    if is_cors_preflight(&request) {
+        // Body-less by definition, and no media type is claimed: the CORS answer IS the response.
+        return with_cors_headers(StatusCode::NO_CONTENT.into_response());
+    }
+
+    with_cors_headers(next.run(request).await)
+}
+
 /// The whole HTTP surface, frozen with the database root it serves and no delivery surface.
 ///
 /// The root is the router's only state, and it is a `PathBuf` rather than a live runtime: the store
@@ -134,9 +230,11 @@ impl Surface {
 /// `src/routing/router.rs`), and restating it is `clippy::double_must_use` - the same rule
 /// `packages/typecrate/services/src/server/mod.rs:289-291` documents for its own `app()`.
 pub fn router(database_root: PathBuf) -> Router {
-    // The API-only shape, i.e. the shape every existing caller (the gateway mount included) had
-    // before the delivery surface existed. Behaviour is unchanged, down to which 404 answers an
-    // out-of-mount path.
+    // The API-only shape: the mount plus the same CORS layer every listener carries. Which 404
+    // answers an out-of-mount path is unchanged (the dispatcher's mount sentence), and this is the
+    // shape the standalone executable binds before it adds a mirror. The `typecrate-services`
+    // gateway does NOT call this factory - it mounts `api::handle_request` in its own router and
+    // supplies its own outer CORS - so no header is applied twice there.
     router_with(database_root, Delivery::default())
 }
 
@@ -165,6 +263,16 @@ pub fn router_with(database_root: PathBuf, delivery: Delivery) -> Router {
         // reference answers that request with the plain 404 (`static.ts:72` declines a write verb and
         // `start.ts:409` then sends `Not found`). One handler keeps the verb answers the reference's.
         .fallback(delivery_fallback)
+        // `DefaultBodyLimit::disable()` keeps every FUTURE extractor unbounded too: the dispatcher
+        // streams the body itself and never consults this layer, but a route added later that uses
+        // `Json`/`Bytes` must not silently reintroduce a 2 MB framework cap (axum's default) after
+        // the contract stopped publishing one.
+        .layer(DefaultBodyLimit::disable())
+        // The cross-origin policy is OUTERMOST, so it wraps the routes, the fallback, the body
+        // limit's own rejection and every handler answer. `.layer` after `.with_state` would erase
+        // the state type this router does not mention; the order above is the one that keeps
+        // `cors_policy` above everything.
+        .layer(middleware::from_fn(cors_policy))
         .with_state(Surface::new(database_root, &delivery))
 }
 

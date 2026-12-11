@@ -84,13 +84,6 @@ pub const WORKER_HANDSHAKE_MS_MIN: u64 = 1_000;
 /// Handshake ceiling.
 pub const WORKER_HANDSHAKE_MS_MAX: u64 = 600_000;
 
-/// Shared bounds for client-supplied settings (`config.ts:136-141`): a base URL is a URL, not a
-/// document; a model name is an id. Both caps are generous and exist so a settings body cannot
-/// smuggle an unbounded string into every provider request.
-pub const MAX_BASE_URL_LENGTH: usize = 2048;
-/// Model-name cap.
-pub const MAX_MODEL_LENGTH: usize = 256;
-
 /// Retries AFTER the initial attempt (`core/agent.ts:175`): one initial attempt plus TEN retries.
 pub const DEFAULT_MAX_RETRIES: u32 = 10;
 /// Base of the doubling backoff (`core/agent.ts:176`): waits of `1000 * 2 ** n` ms.
@@ -329,9 +322,10 @@ pub fn format_server_runtime_issues(issues: &[String]) -> String {
 
 /// Validates the provider trio, appending every problem instead of stopping at the first.
 ///
-/// Rules, in TS order: non-empty (`api.ts:1420-1422`), absolute http(s)
-/// (`transport/models.ts:99-127`), `<= MAX_BASE_URL_LENGTH` (`config.ts:424-430`), non-empty
-/// model, `<= MAX_MODEL_LENGTH` (`config.ts:428-430`).
+/// Rules, in TS order MINUS the retired length caps (`MAX_BASE_URL_LENGTH` /
+/// `MAX_MODEL_LENGTH` were removed by the unrestricted-admission wave): non-empty
+/// (`api.ts:1420-1422`), absolute http(s) (`transport/models.ts:99-127`), non-empty model.
+/// A base URL or model of any length is admitted when it is a valid value.
 fn validate_provider(base_url: &str, model: &str, issues: &mut Vec<String>) {
     if base_url.trim().is_empty() {
         issues.push("A provider base URL cannot be empty.".to_string());
@@ -343,24 +337,10 @@ fn validate_provider(base_url: &str, model: &str, issues: &mut Vec<String>) {
             }
             _ => {}
         }
-
-        // The bound is TypeScript's `.length`, i.e. UTF-16 code units, not scalar characters.
-        if base_url.encode_utf16().count() > MAX_BASE_URL_LENGTH {
-            issues.push(format!(
-                "A provider base URL cannot exceed {MAX_BASE_URL_LENGTH} characters."
-            ));
-        }
     }
 
     if model.trim().is_empty() {
         issues.push("A model name cannot be empty.".to_string());
-    }
-
-    // The bound is TypeScript's `.length`, i.e. UTF-16 code units, not scalar characters.
-    if model.encode_utf16().count() > MAX_MODEL_LENGTH {
-        issues.push(format!(
-            "A model name cannot exceed {MAX_MODEL_LENGTH} characters."
-        ));
     }
 }
 
@@ -528,8 +508,9 @@ pub fn is_same_provider(left: &str, right: &str) -> bool {
 ///
 /// # Errors
 ///
-/// [`ApiError::bad_request`] with the shared caps when the effective pair is too long
-/// (`config.ts:424-430`).
+/// [`ApiError::bad_request`] only for the shape rules this function can still reach; the retired
+/// length caps (`MAX_BASE_URL_LENGTH` / `MAX_MODEL_LENGTH`) no longer exist, so a long-but-valid
+/// pair is accepted.
 pub fn merge_settings(
     defaults: &HarnessRuntimeSettings,
     input: &RunnerSettingsInput,
@@ -547,19 +528,7 @@ pub fn merge_settings(
         _ => defaults.model.clone(),
     };
 
-    // The bound is TypeScript's `.length`, i.e. UTF-16 code units, not scalar characters.
-    if base_url.encode_utf16().count() > MAX_BASE_URL_LENGTH {
-        return Err(ApiError::bad_request(format!(
-            "A provider base URL cannot exceed {MAX_BASE_URL_LENGTH} characters."
-        )));
-    }
-
-    // The bound is TypeScript's `.length`, i.e. UTF-16 code units, not scalar characters.
-    if model.encode_utf16().count() > MAX_MODEL_LENGTH {
-        return Err(ApiError::bad_request(format!(
-            "A model name cannot exceed {MAX_MODEL_LENGTH} characters."
-        )));
-    }
+    // NO length admission: the old 2048/256 caps were removed by the unrestricted-admission wave.
 
     let explicit_key = input.api_key.as_deref().unwrap_or("").trim();
 
@@ -654,22 +623,10 @@ pub fn apply_settings_patch(
         }
     }
 
-    // Bounds and the non-empty rule, ALL before the commit (`api.ts:1410-1422`). The caps measure
-    // the TRIMMED value, because that is the string the provider request later sends.
-    // The bound is TypeScript's `.length`, i.e. UTF-16 code units, not scalar characters.
-    if next_base_url.encode_utf16().count() > MAX_BASE_URL_LENGTH {
-        return Err(ApiError::bad_request(format!(
-            "A provider base URL cannot exceed {MAX_BASE_URL_LENGTH} characters."
-        )));
-    }
-
-    // The bound is TypeScript's `.length`, i.e. UTF-16 code units, not scalar characters.
-    if next_model.encode_utf16().count() > MAX_MODEL_LENGTH {
-        return Err(ApiError::bad_request(format!(
-            "A model name cannot exceed {MAX_MODEL_LENGTH} characters."
-        )));
-    }
-
+    // Bounds and the non-empty rule, ALL before the commit (`api.ts:1410-1422`). The non-empty
+    // rule measures the TRIMMED value, because that is the string the provider request later
+    // sends. The 2048/256 length caps were removed by the unrestricted-admission wave, so an
+    // arbitrarily long base URL or model is accepted when it is otherwise valid.
     if next_base_url.trim().is_empty() {
         return Err(ApiError::bad_request(
             "A provider base URL cannot be empty.",

@@ -22,17 +22,18 @@
 //!    naming the bounded reads, with no `subscription_state` and no subscription registered;
 //! 7. `unsubscribe` answers nothing, and an `ack` on an `ordered` subscription is ignored; an
 //!    `ack`-paced subscription sends ONE frame and waits, then releases the backlog on the ack;
-//! 8. an invalid frame answers `invalid_payload`, an oversize one answers `frame_too_large` and closes
-//!    1009, a non-JSON frame closes 1003, and three consecutive union failures close 1007;
+//! 8. an invalid frame answers `invalid_payload`, a non-JSON frame closes 1003, three consecutive
+//!    union failures close 1007, and a frame LARGER than the retired 16 KiB ceiling is parsed;
 //! 9. `bye` closes 1000;
-//! 10. the pre-upgrade gates answer HTTP statuses, not close frames: 403 cross-origin, 400 non-upgrade
-//!     GET (TypeScript's own sentence), 405 non-GET, 400 missing key, 426 wrong version, 400 wrong
-//!     upgrade token, and the exact-path gate naming the path it was given;
+//! 10. the pre-upgrade gates answer HTTP statuses, not close frames: every Origin (foreign, LAN,
+//!     `null`, malformed) upgrades, 400 non-upgrade GET (TypeScript's own sentence), 405 non-GET, 400
+//!     missing key, 426 wrong version, 400 wrong upgrade token, and the exact-path gate naming the path
+//!     it was given;
 //! 11. an unknown `session_id` answers `unknown_resource`, a duplicate id answers `invalid_payload`, a
 //!     filter the scope does not publish answers `unsupported_filter`, and a late `hello` answers
 //!     `late_hello` - each leaving the connection usable;
-//! 12. the subscription budget answers `too_many_subscriptions` and closes 4401;
-//! 13. the per-second message budget answers `rate_limited` and closes 4429;
+//! 12. subscriptions past the retired 64 budget (80, then 81) are accepted;
+//! 13. a burst past the retired 32-messages-per-second budget (64 pings) is answered in full;
 //! 14. `broker.close_all(1012)` fans an `error` frame with the close code to every live connection,
 //!     which is the API T6's service route reaches on an epoch change;
 //! 15. the `actions` scope (T7a): the REST answer route arriving as an `action.answered` frame on a
@@ -320,6 +321,12 @@ impl Stream {
     }
 
     async fn connect_at(url: &str, offer: Option<&str>) -> Self {
+        Self::connect_with_origin(url, offer, None).await
+    }
+
+    /// Completes the handshake with an `Origin` header, so the admission tests can prove a foreign
+    /// or opaque origin reaches the upgrade rather than a 403.
+    async fn connect_with_origin(url: &str, offer: Option<&str>, origin: Option<&str>) -> Self {
         let mut request = url
             .into_client_request()
             .expect("the stream URL is a valid client request");
@@ -334,6 +341,13 @@ impl Stream {
             None => {
                 request.headers_mut().remove("Sec-WebSocket-Protocol");
             }
+        }
+
+        if let Some(origin) = origin {
+            request.headers_mut().insert(
+                "Origin",
+                HeaderValue::from_str(origin).expect("an ASCII origin"),
+            );
         }
 
         let (socket, response) =
@@ -715,18 +729,20 @@ async fn welcome_is_the_first_frame_and_carries_every_number_in_force() {
     );
 
     // Every number in the contract's `x-websocket.limits` map, in the contract's spelling. A client
-    // that hard-codes one of these and reads a different value back has a broken reconnect.
+    // that hard-codes one of these and reads a different value back has a broken reconnect. The
+    // three admission numbers publish the JS-safe sentinel because the caps were removed on
+    // 2026-12-11; every enforced number keeps its contract value.
     assert_eq!(
         welcome["limits"],
         json!({
-            "subscriptions_per_connection": 64,
+            "subscriptions_per_connection": 9_007_199_254_740_991_u64,
             "ops_per_update_frame": 32,
             "delta_chars_per_append_op": 2000,
             "events_per_update_frame": 16,
             "ids_per_invalidation_frame": 64,
-            "max_client_frame_bytes": 16384,
+            "max_client_frame_bytes": 9_007_199_254_740_991_u64,
             "max_server_frame_bytes": 65536,
-            "client_messages_per_second": 32,
+            "client_messages_per_second": 9_007_199_254_740_991_u64,
             "heartbeat_interval_ms": 15000,
             "heartbeat_timeout_intervals": 3,
             "heartbeat_timeout_close_code": 4408,
@@ -1316,7 +1332,7 @@ async fn three_consecutive_union_failures_close_1007_and_a_single_one_does_not()
 }
 
 #[tokio::test]
-async fn an_oversize_frame_answers_frame_too_large_and_closes_1009() {
+async fn a_frame_over_the_retired_sixteen_kib_ceiling_is_accepted() {
     let root = Root::new("oversize");
     let server = TestServer::start(&root).await;
 
@@ -1324,34 +1340,32 @@ async fn an_oversize_frame_answers_frame_too_large_and_closes_1009() {
 
     stream.expect_frame("welcome").await;
 
-    let raw = format!("{{\"type\":\"bye\",\"reason\":\"{}\"}}", "x".repeat(16_384));
+    // The retired `max_client_frame_bytes` cap was 16 KiB and answered `frame_too_large` + 1009.
+    // A 64 KiB `hello` frame is now parsed normally; the connection stays open, which the pong for
+    // the following small ping proves.
+    let raw = format!(
+        "{{\"type\":\"hello\",\"cursor\":\"{}\"}}",
+        "c".repeat(64 * 1024)
+    );
 
     assert!(
         raw.len() > 16_384,
-        "the probe is over the advertised cap: {}",
+        "the probe is over the retired cap: {}",
         raw.len()
     );
 
     stream.send_raw(&raw).await;
+    stream.send(json!({"type": "ping", "at": 7})).await;
 
-    let error = stream.expect_frame("error").await;
+    let pong = stream.expect_frame("pong").await;
 
     assert_eq!(
-        error,
-        json!({
-            "type": "error",
-            "code": "frame_too_large",
-            "message": "A client frame cannot exceed 16384 bytes.",
-            "retryable": false,
-            "close_code": 1009,
-        }),
-        "step (1) of the precedence is a sizing condition, not a schema one"
+        pong["at"],
+        json!(7),
+        "the connection survived the large frame"
     );
 
-    let reason = stream.expect_close(1009).await;
-
-    assert_eq!(reason, "A client frame cannot exceed 16384 bytes.");
-
+    drop(stream);
     server.stop().await;
 }
 
@@ -1445,22 +1459,34 @@ async fn the_handshake_gates_answer_http_status_and_not_a_close_frame() {
     let url = server.url(HARNESS_WS_STREAM_PATH);
     let http = client();
 
-    // A policy refusal, before the upgrade and before any per-root state is touched.
-    let refused = Reply::send(
-        http.get(&url)
-            .header("origin", "https://evil.example")
-            .header("connection", "Upgrade")
-            .header("upgrade", "websocket")
-            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .header("sec-websocket-version", "13"),
-    )
-    .await;
+    // The retired origin gate refused a foreign page with a 403. Every origin is admitted now: a
+    // foreign page, a LAN page and an opaque `null` origin all complete the upgrade and receive the
+    // `welcome` frame.
+    for origin in [
+        "https://evil.example",
+        "http://192.168.1.20:8080",
+        "null",
+        "not a url",
+    ] {
+        let mut admitted =
+            Stream::connect_with_origin(&server.stream_url(), Some("harness.v1"), Some(origin))
+                .await;
 
-    assert_eq!(refused.status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        refused.message(),
-        "Cross-origin stream upgrades are not allowed."
-    );
+        assert_eq!(
+            admitted.status,
+            StatusCode::SWITCHING_PROTOCOLS,
+            "`{origin}` upgrades"
+        );
+        let welcome = admitted.expect_frame("welcome").await;
+
+        assert_eq!(
+            welcome["type"],
+            json!("welcome"),
+            "`{origin}` reaches the conversation"
+        );
+
+        admitted.disconnect().await;
+    }
 
     // A plain GET that reaches the mount asked for an upgrade it did not send (`api.ts:3911`).
     let plain = Reply::send(http.get(&url)).await;
@@ -1738,11 +1764,11 @@ async fn a_late_hello_is_refused_and_changes_nothing() {
 }
 
 // ---------------------------------------------------------------------------
-// 12 - the subscription budget
+// 12 - subscriptions beyond the retired budget
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_sixty_fifth_subscription_answers_too_many_subscriptions_and_closes_4401() {
+async fn subscriptions_past_the_retired_sixty_four_budget_are_accepted() {
     let root = Root::new("budget");
     let server = TestServer::start(&root).await;
 
@@ -1752,17 +1778,13 @@ async fn the_sixty_fifth_subscription_answers_too_many_subscriptions_and_closes_
 
     stream.expect_frame("welcome").await;
 
-    // 64 registrations, each acknowledged by its own `subscription_state`, and none of them sharing an
-    // id - the budget is per CONNECTION, and the same scope+ids pair may be subscribed twice.
-    //
-    // The frames are sent in groups of 16 with a full rate window between them: the budget probe needs
-    // 65 messages, and the per-second budget is 32, so an unpaced burst would be refused by the RATE
-    // limiter (4429) long before it reached the SUBSCRIPTION budget (4401).
-    for index in 1..=64_u32 {
-        if index > 1 && (index - 1) % 16 == 0 {
-            tokio::time::sleep(Duration::from_millis(1_050)).await;
-        }
+    // 80 registrations, each acknowledged by its own `subscription_state`. The retired budget was 64
+    // and answered the 65th with `too_many_subscriptions` + 4401; the broker no longer counts them.
+    // The retired per-second message budget would also have refused an unpaced burst of 80, so the
+    // absence of both caps is proved by this one loop.
+    const SUBSCRIPTIONS: u32 = 80;
 
+    for index in 1..=SUBSCRIPTIONS {
         stream
             .send(json!({
                 "type": "subscribe",
@@ -1777,49 +1799,52 @@ async fn the_sixty_fifth_subscription_answers_too_many_subscriptions_and_closes_
         assert_eq!(state["subscription_id"], json!(format!("s{index}")));
     }
 
-    assert_eq!(server.broker().subscriptions(), 64);
+    assert_eq!(
+        server.broker().subscriptions(),
+        usize::try_from(SUBSCRIPTIONS).expect("a small count")
+    );
 
-    tokio::time::sleep(Duration::from_millis(1_050)).await;
-
+    // One MORE subscription, sent immediately after the burst, is accepted (no rate or count gate).
     stream
         .send(json!({
             "type": "subscribe",
-            "subscription_id": "s65",
+            "subscription_id": "s81",
             "scope": "session",
             "session_id": session_id.clone(),
         }))
         .await;
 
-    let error = stream.expect_frame("error").await;
+    let state = stream.expect_frame("subscription_state").await;
 
-    assert_eq!(
-        error,
-        json!({
-            "type": "error",
-            "code": "too_many_subscriptions",
-            "message": "A connection carries at most 64 subscriptions.",
-            "subscription_id": "s65",
-            "retryable": false,
-            "close_code": 4401,
-        }),
-        "the budget is the advertised number, and the frame names the subscription it refused"
+    assert_eq!(state["subscription_id"], json!("s81"));
+    assert_eq!(server.broker().subscriptions(), 81);
+
+    stream.disconnect().await;
+
+    // The disconnect released every subscription, and none of them had a frame to park. The detach
+    // runs on the SERVER's task after it observes the close, so the assertion polls the broker rather
+    // than racing the socket.
+    let released = tokio::time::timeout(Duration::from_secs(5), async {
+        while server.broker().subscriptions() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    assert!(
+        released.is_ok(),
+        "the connection detached every subscription"
     );
 
-    stream.expect_close(4401).await;
-
-    // The close released every subscription, and none of them had a frame to park.
-    assert_eq!(server.broker().subscriptions(), 0);
-
-    drop(stream);
     server.stop().await;
 }
 
 // ---------------------------------------------------------------------------
-// 13 - the message budget
+// 13 - messages beyond the retired per-second budget
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_per_second_message_budget_answers_rate_limited_and_closes_4429() {
+async fn more_than_the_retired_thirty_two_messages_per_second_are_answered() {
     let root = Root::new("rate-limit");
     let server = TestServer::start(&root).await;
 
@@ -1827,70 +1852,26 @@ async fn the_per_second_message_budget_answers_rate_limited_and_closes_4429() {
 
     stream.expect_frame("welcome").await;
 
-    // 33 frames inside one window: the first 32 are answered, the 33rd is the refusal, and the
-    // connection closes right after it. The burst stops AT the trip on purpose - a client that keeps
-    // writing past it leaves frames in the server's receive queue when the server closes, and a socket
-    // closed with unread data is RESET on Windows, which discards the pongs and the close frame the
-    // server already sent. The refusal is the same answer either way; the burst just makes this test
-    // race instead of pinning.
-    for index in 1..=33_u32 {
+    // 64 pings inside one window: the retired `client_messages_per_second` budget (32) would have
+    // answered the 33rd with `rate_limited` + 4429. Every one is now answered with its own pong.
+    const BURST: u64 = 64;
+
+    for index in 1..=BURST {
         stream.send(json!({"type": "ping", "at": index})).await;
     }
 
     let mut pongs: Vec<u64> = Vec::new();
-    let mut error: Option<Value> = None;
 
-    loop {
-        let message = tokio::time::timeout(READ_TIMEOUT, stream.socket.next())
-            .await
-            .expect("the conversation resolves")
-            .expect("the stream yields a message")
-            .expect("the socket is readable");
+    while (pongs.len() as u64) < BURST {
+        let frame = stream.expect_frame("pong").await;
 
-        let text = match message {
-            WsMessage::Text(text) => text,
-            WsMessage::Close(Some(frame)) => {
-                assert_eq!(
-                    u16::from(frame.code),
-                    4429,
-                    "the rate refusal closes with 4429"
-                );
-                assert_eq!(
-                    frame.reason.as_str(),
-                    "A client may send at most 32 messages per second.",
-                    "the close reason is the refusal the client already read"
-                );
-
-                break;
-            }
-            other => panic!("an unexpected frame after the burst: {other:?}"),
-        };
-
-        let frame: Value = serde_json::from_str(text.as_str()).expect("a JSON frame");
-
-        match frame["type"].as_str() {
-            Some("pong") => pongs.push(frame["at"].as_u64().expect("the echoed `at`")),
-            Some("error") => error = Some(frame),
-            Some(other) => panic!("only a pong or the refusal may answer the burst: {other}"),
-            None => panic!("a typed frame: {frame}"),
-        }
+        pongs.push(frame["at"].as_u64().expect("the echoed `at`"));
     }
 
     assert_eq!(
         pongs,
-        (1..=32_u64).collect::<Vec<_>>(),
-        "`client_messages_per_second` is the advertised 32, in order, not an approximation"
-    );
-    assert_eq!(
-        error.expect("the refusal frame"),
-        json!({
-            "type": "error",
-            "code": "rate_limited",
-            "message": "A client may send at most 32 messages per second.",
-            "retryable": true,
-            "close_code": 4429,
-        }),
-        "`retryable` is true for a rate refusal, because the client CAN resend"
+        (1..=BURST).collect::<Vec<_>>(),
+        "every message in the burst was answered, in order"
     );
 
     drop(stream);

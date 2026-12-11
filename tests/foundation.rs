@@ -1,10 +1,10 @@
 //! Foundation tests for the `typecrate-harness` primitives (T1).
 //!
 //! Every expected value below is taken from the TypeScript source of record, not observed from
-//! this Rust build: the constants from `src/shared/harness-api.ts`, the paging messages from
+//! this Rust build: the constants from `src/shared/harness-api.ts` (with the unrestricted-admission
+//! wave's JS-safe sentinels replacing removed caps), the paging messages from
 //! `src/server/api-paging.ts`, the runtime/credential rules from `src/server/config.ts` and
-//! `src/server/api.ts`, the origin table from `src/shared/origin.ts` + `src/server/service.ts`,
-//! and the hub semantics from `src/server/api-events.ts`.
+//! `src/server/api.ts`, and the hub semantics from `src/server/api-events.ts`.
 //!
 //! No network, no listener, no provider. Tests that touch the PROCESS environment take
 //! `ENV_LOCK`, because `cargo test` runs them on threads that share one environment block.
@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
 use typecrate_harness::{
-    config, contract, environment, error::ApiError, events, ids, origin, package_root, paging,
-    projector, store, version,
+    config, contract, environment, error::ApiError, events, ids, package_root, paging, projector,
+    store, version,
 };
 
 /// Serializes every test that mutates the process environment or the `.env` cache.
@@ -74,19 +74,21 @@ fn service_info_serializes_with_the_contract_shape() {
         ]
     );
 
-    // `HARNESS_SERVICE_LIMITS` (`harness-api.ts:197-213`), value for value.
+    // The boot document's numeric envelope. The nine admission figures whose caps were removed
+    // by the unrestricted-admission wave publish the JS-safe sentinel; the enforced roster/ledger
+    // bounds keep their own numbers.
     assert_eq!(
         body["limits"],
         json!({
-            "body_bytes": 1_000_000_u64,
-            "submit_body_bytes": 16_777_216_u64,
-            "input_chars": 200_000_u64,
-            "pending_tasks": 100_u64,
+            "body_bytes": 9_007_199_254_740_991_u64,
+            "submit_body_bytes": 9_007_199_254_740_991_u64,
+            "input_chars": 9_007_199_254_740_991_u64,
+            "pending_tasks": 9_007_199_254_740_991_u64,
             "thread_records": 256_u64,
-            "attachments_per_turn": 4_u64,
-            "attachment_bytes": 4_194_304_u64,
-            "total_attachment_bytes": 8_388_608_u64,
-            "result_references": 16_u64,
+            "attachments_per_turn": 9_007_199_254_740_991_u64,
+            "attachment_bytes": 9_007_199_254_740_991_u64,
+            "total_attachment_bytes": 9_007_199_254_740_991_u64,
+            "result_references": 9_007_199_254_740_991_u64,
             "pending_actions": 10_u64,
             "steer_records": 64_u64,
             "created_tools": 32_u64,
@@ -98,7 +100,7 @@ fn service_info_serializes_with_the_contract_shape() {
             // longer advertises a budget 8x wider than the replacement target enforces.
             "tool_result_bytes": 32_768_u64,
             "page_limit_default": 25_u64,
-            "page_limit_max": 100_u64,
+            "page_limit_max": 9_007_199_254_740_991_u64,
         })
     );
 
@@ -152,18 +154,20 @@ fn service_info_serializes_with_the_contract_shape() {
     assert_eq!(body["api_version"], "v1");
     assert_eq!(body["build_version"], "1.0.2");
 
-    // The Rust constants and the advertised block can never disagree.
+    // The Rust constants and the advertised block can never disagree. The retired admission caps
+    // are gone; the sentinel is the published value, and the pagination ceiling IS that sentinel.
     let limits = contract::service_limits();
-    assert_eq!(
-        usize::try_from(limits.body_bytes).ok(),
-        Some(contract::MAX_BODY_BYTES)
-    );
-    assert_eq!(
-        usize::try_from(limits.submit_body_bytes).ok(),
-        Some(contract::MAX_SUBMIT_BODY_BYTES)
-    );
+    assert_eq!(limits.body_bytes, contract::UNBOUNDED_LIMIT);
+    assert_eq!(limits.submit_body_bytes, contract::UNBOUNDED_LIMIT);
+    assert_eq!(limits.input_chars, contract::UNBOUNDED_LIMIT);
+    assert_eq!(limits.pending_tasks, contract::UNBOUNDED_LIMIT);
+    assert_eq!(limits.attachments_per_turn, contract::UNBOUNDED_LIMIT);
+    assert_eq!(limits.attachment_bytes, contract::UNBOUNDED_LIMIT);
+    assert_eq!(limits.total_attachment_bytes, contract::UNBOUNDED_LIMIT);
+    assert_eq!(limits.result_references, contract::UNBOUNDED_LIMIT);
     assert_eq!(limits.page_limit_default, contract::PAGE_LIMIT_DEFAULT);
     assert_eq!(limits.page_limit_max, contract::PAGE_LIMIT_MAX);
+    assert_eq!(contract::PAGE_LIMIT_MAX, contract::UNBOUNDED_LIMIT);
     // The advertised budget IS the enforced one: `service_limits()` publishes
     // `contract::PUBLISHED_TOOL_RESULT_BYTES`, which is derived from
     // `MODEL_TOOL_RESULT_BUDGET_BYTES`. Pinned so a future split of the two constants shows up
@@ -592,14 +596,27 @@ fn paging_cursors_are_epoch_bound_and_opaque() {
     );
 }
 
-/// 3b. `limit` clamps to the contract bounds, with one exact message.
+/// 3b. `limit` resolves the default, admits any JS-safe positive integer, and names the parameter
+/// on every refusal. The old 100-item ceiling was removed by the unrestricted-admission wave.
 #[test]
 fn paging_limit_names_the_parameter_on_every_refusal() {
-    const MESSAGE: &str = "Query parameter \"limit\" must be an integer between 1 and 100.";
+    let message = format!(
+        "Query parameter \"limit\" must be an integer between 1 and {}.",
+        contract::PAGE_LIMIT_MAX
+    );
 
     assert_eq!(paging::resolve_limit(None).unwrap(), 25);
     assert_eq!(paging::resolve_limit(Some("1")).unwrap(), 1);
     assert_eq!(paging::resolve_limit(Some("100")).unwrap(), 100);
+    // The retired ceiling is no longer a boundary: 101, 255 and 1,000 are ordinary page sizes.
+    assert_eq!(paging::resolve_limit(Some("101")).unwrap(), 101);
+    assert_eq!(paging::resolve_limit(Some("255")).unwrap(), 255);
+    assert_eq!(paging::resolve_limit(Some("1e3")).unwrap(), 1_000);
+    // The largest exactly-representable JS integer is accepted and its next value is not.
+    assert_eq!(
+        paging::resolve_limit(Some("9007199254740991")).unwrap(),
+        9_007_199_254_740_991
+    );
     assert_eq!(paging::resolve_limit(Some(" 7 ")).unwrap(), 7);
 
     // T7b: TS coerces the raw query value with `Number()` (`api-paging.ts:101`), so every spelling
@@ -615,6 +632,7 @@ fn paging_limit_names_the_parameter_on_every_refusal() {
         ("0x19", 25),
         ("0o17", 15),
         ("0b110", 6),
+        ("0x1f4", 500),
     ] {
         assert_eq!(
             paging::resolve_limit(Some(spelling)).unwrap(),
@@ -625,14 +643,26 @@ fn paging_limit_names_the_parameter_on_every_refusal() {
 
     // `?limit=` is NOT absent: the route passes the raw `URLSearchParams` value, `Number("")` is
     // `0`, and 0 is below the bound (`api-paging.ts:95-103`). Only a MISSING parameter is the
-    // default.
+    // default. Spellings outside JS's safe-integer range are the same refusal.
     for refused in [
-        "", "   ", "0", "101", "-1", "1.5", "abc", "1e3", "255", "0x", "0x1f.5", "1_000", "1e400",
-        "Infinity", "NaN", "12px",
+        "",
+        "   ",
+        "0",
+        "9007199254740992",
+        "-1",
+        "1.5",
+        "abc",
+        "0x",
+        "0x1f.5",
+        "1_000",
+        "1e400",
+        "Infinity",
+        "NaN",
+        "12px",
     ] {
         let error = paging::resolve_limit(Some(refused)).unwrap_err();
         assert_eq!(error.status, 400, "{refused}");
-        assert_eq!(error.message, MESSAGE, "{refused}");
+        assert_eq!(error.message, message, "{refused}");
     }
 }
 
@@ -1042,23 +1072,21 @@ fn config_refusals_are_aggregated_and_prefixed() {
         )
     );
 
-    // Length caps are the shared ones from `config.ts:140-141`.
+    // Length caps are GONE (unrestricted-admission wave): a long but valid URL and model load.
     let long_url = BTreeMap::from([(
         "HARNESS_BASE_URL".to_string(),
-        format!("http://provider.test/{}", "x".repeat(2100)),
+        format!("http://provider.test/{}", "x".repeat(2_100)),
     )]);
-    assert!(
-        config::load_server_config(&long_url)
-            .unwrap_err()
-            .message
-            .contains("A provider base URL cannot exceed 2048 characters."),
-        "url cap"
-    );
+    let loaded = config::load_server_config(&long_url).expect("a long base URL is admitted");
+    assert_eq!(loaded.base_url.len(), "http://provider.test/".len() + 2_100);
 
     let long_model = BTreeMap::from([("HARNESS_MODEL".to_string(), "m".repeat(257))]);
     assert_eq!(
-        config::load_server_config(&long_model).unwrap_err().message,
-        format!("{PREFIX}A model name cannot exceed 256 characters.")
+        config::load_server_config(&long_model)
+            .expect("a long model name is admitted")
+            .model
+            .len(),
+        257
     );
 
     // THREE bad variables are reported in one pass, so an operator fixes them in one edit.
@@ -1211,19 +1239,21 @@ fn config_scopes_the_credential_to_its_provider() {
     .unwrap();
     assert_eq!(merged_same.api_key, "secret");
 
-    // The shared caps are enforced by the merge as well (`config.ts:424-430`).
+    // The retired 2048/256 length caps are gone: the merge admits an arbitrarily long pair.
+    let long = config::merge_settings(
+        &current,
+        &contract::RunnerSettingsInput {
+            base_url: Some(format!("http://a.test/{}", "y".repeat(2_100))),
+            api_key: None,
+            model: Some("m".repeat(257)),
+        },
+    )
+    .expect("a long provider pair is admitted");
+    assert_eq!(long.base_url.len(), "http://a.test/".len() + 2_100);
+    assert_eq!(long.model.len(), 257);
     assert_eq!(
-        config::merge_settings(
-            &current,
-            &contract::RunnerSettingsInput {
-                base_url: Some(format!("http://a.test/{}", "y".repeat(2100))),
-                api_key: None,
-                model: None,
-            },
-        )
-        .unwrap_err()
-        .message,
-        "A provider base URL cannot exceed 2048 characters."
+        long.api_key, "",
+        "a foreign endpoint never receives the key"
     );
 }
 
@@ -1757,225 +1787,6 @@ fn event_hub_baseline_links_match_the_route_table() {
         events::baseline_link("turn", Some("t1")),
         "/v1/harness/sessions//turns/t1"
     );
-}
-
-/// 7a. The loopback and Pages host rules (`origin.ts:27-37`, `:81-102`).
-#[test]
-fn origin_helper_rules_match_the_shared_module() {
-    // EXACTLY the TS set, in TS's order (`origin.ts:27-32`).
-    for loopback in ["localhost", "127.0.0.1", "[::1]", "::1", "LOCALHOST"] {
-        assert!(origin::is_loopback_hostname(loopback), "{loopback}");
-    }
-
-    // Prefix lookalikes must not pass (`origin.ts:15-19`), and neither does the bind address
-    // or the container gateway: `origin.test.ts:38` asserts `0.0.0.0` is NOT loopback, and
-    // `host.docker.internal` is not in the TS set either.
-    for not_loopback in [
-        "127.0.0.1.evil.test",
-        "localhost.attacker.test",
-        "notlocalhost",
-        "192.168.1.20",
-        "0.0.0.0",
-        "[::]",
-        "host.docker.internal",
-        "host.docker.internal.evil.test",
-    ] {
-        assert!(
-            !origin::is_loopback_hostname(not_loopback),
-            "{not_loopback}"
-        );
-    }
-
-    assert_eq!(
-        origin::LOOPBACK_HOSTNAMES,
-        ["localhost", "127.0.0.1", "[::1]", "::1"]
-    );
-
-    assert!(origin::is_pages_hostname("underloadjs.github.io"));
-    assert!(origin::is_pages_hostname("any-user.github.io"));
-    assert!(
-        !origin::is_pages_hostname("github.io"),
-        "the apex is not a Pages site"
-    );
-    assert!(!origin::is_pages_hostname("github.io.attacker.test"));
-    assert!(!origin::is_pages_hostname(
-        "underloadjs.github.io.attacker.test"
-    ));
-    assert!(!origin::is_pages_hostname("mygithub.io"));
-
-    assert!(origin::is_pages_origin("https://underloadjs.github.io"));
-    assert!(origin::is_pages_origin(
-        "https://underloadjs.github.io/harness/"
-    ));
-    assert!(
-        !origin::is_pages_origin("http://underloadjs.github.io"),
-        "Pages serves the UI over https only"
-    );
-    assert!(!origin::is_pages_origin("null"));
-    assert!(!origin::is_pages_origin("https://evil.example"));
-    assert!(!origin::is_pages_origin("https://localhost:5180"));
-}
-
-/// 7b. The two gates: one rule (`mount.ts:41-44`), two refusal sentences.
-#[test]
-fn origin_gates_answer_with_the_contract_messages() {
-    // No Origin header, or an empty one, is not a cross-origin page (`service.ts:456`).
-    assert!(origin::check_rest_origin(None, Some("127.0.0.1:5000")).is_ok());
-    assert!(origin::check_rest_origin(Some(""), Some("127.0.0.1:5000")).is_ok());
-    assert!(origin::check_stream_origin(None, None).is_ok());
-
-    // Same host, including the port, case-insensitively (`service.ts:175`).
-    assert!(
-        origin::check_rest_origin(Some("http://127.0.0.1:5000"), Some("127.0.0.1:5000")).is_ok()
-    );
-    assert!(
-        origin::check_stream_origin(Some("http://127.0.0.1:5000"), Some("127.0.0.1:5000")).is_ok()
-    );
-
-    // A different HOST is not the same origin even when the name is (`origin.test.ts:50-52`).
-    assert_eq!(
-        origin::check_rest_origin(Some("http://ui.example:8443"), Some("http://ui.example"))
-            .unwrap_err()
-            .message,
-        origin::REST_ORIGIN_MESSAGE
-    );
-
-    // Loopback passes by design on any port (`api.test.ts:846-850`), in both gates.
-    assert!(
-        origin::check_rest_origin(Some("http://localhost:5173"), Some("127.0.0.1:5000")).is_ok()
-    );
-    assert!(
-        origin::check_rest_origin(Some("http://127.0.0.1:8800"), Some("127.0.0.1:5000")).is_ok()
-    );
-    assert!(origin::check_stream_origin(Some("http://[::1]:5180"), Some("0.0.0.0:5000")).is_ok());
-    assert!(origin::check_stream_origin(Some("http://::1:5180"), None).is_ok());
-
-    // `0.0.0.0` and `host.docker.internal` are NOT loopback (`origin.ts:27-32`), so they pass
-    // only through the SAME-HOST test (`service.ts:175`, `mount.ts:56`) - and are refused when
-    // the `Host` header does not match.
-    for (not_local, matching_host) in [
-        ("http://0.0.0.0:5173", "0.0.0.0:5173"),
-        (
-            "http://host.docker.internal:5173",
-            "host.docker.internal:5173",
-        ),
-    ] {
-        assert_eq!(
-            origin::check_rest_origin(Some(not_local), Some("127.0.0.1:5000"))
-                .unwrap_err()
-                .message,
-            origin::REST_ORIGIN_MESSAGE,
-            "{not_local}"
-        );
-        assert_eq!(
-            origin::check_stream_origin(Some(not_local), Some("127.0.0.1:5000"))
-                .unwrap_err()
-                .message,
-            origin::STREAM_ORIGIN_MESSAGE,
-            "{not_local}"
-        );
-        assert_eq!(
-            origin::check_stream_origin(Some(not_local), None)
-                .unwrap_err()
-                .message,
-            origin::STREAM_ORIGIN_MESSAGE,
-            "{not_local} with no Host header to agree with"
-        );
-        assert!(
-            origin::check_rest_origin(Some(not_local), Some(matching_host)).is_ok(),
-            "{not_local} is same-host when the Host header agrees"
-        );
-        assert!(
-            origin::check_stream_origin(Some(not_local), Some(matching_host)).is_ok(),
-            "{not_local} upgrades when the Host header agrees"
-        );
-    }
-
-    // A LAN origin is refused (`api.test.ts:852-855`).
-    let lan = origin::check_rest_origin(Some("http://192.168.1.20:8080"), Some("127.0.0.1:5000"))
-        .unwrap_err();
-    assert_eq!(lan.status, 403);
-    assert_eq!(lan.message, "Cross-origin requests are not allowed.");
-
-    // The deployed Pages UI may dial REST cross-origin (`api.test.ts:858-872`), and the
-    // upgrade gate applies the SAME rule (`mount.ts:41-44`, `:59` ends with
-    // `return isPagesOrigin(origin)`).
-    for allowed in [
-        "https://foo.github.io",
-        "https://underloadjs.github.io",
-        "https://any-user.github.io/harness/",
-    ] {
-        assert!(
-            origin::check_rest_origin(Some(allowed), Some("127.0.0.1:5000")).is_ok(),
-            "REST: {allowed}"
-        );
-        assert!(
-            origin::check_stream_origin(Some(allowed), Some("192.168.50.109:5000")).is_ok(),
-            "stream: {allowed}"
-        );
-        assert!(
-            origin::is_stream_origin_allowed(allowed, None),
-            "isStreamOriginAllowed: {allowed}"
-        );
-    }
-
-    // The Pages allowance does not widen to a lookalike, to the apex, or to http
-    // (`api.test.ts:874-891`) - in EITHER gate.
-    for refused in [
-        "http://underloadjs.github.io",
-        "http://foo.github.io",
-        "https://github.io",
-        "https://github.io.attacker.test",
-        "https://underloadjs.github.io.attacker.test",
-        "https://evil.example",
-    ] {
-        let error = origin::check_rest_origin(Some(refused), Some("127.0.0.1:5000")).unwrap_err();
-        assert_eq!(error.status, 403, "{refused}");
-        assert_eq!(error.message, origin::REST_ORIGIN_MESSAGE, "{refused}");
-
-        let stream_error =
-            origin::check_stream_origin(Some(refused), Some("127.0.0.1:5000")).unwrap_err();
-        assert_eq!(stream_error.status, 403, "{refused}");
-        assert_eq!(
-            stream_error.message,
-            origin::STREAM_ORIGIN_MESSAGE,
-            "{refused}"
-        );
-    }
-
-    // `Origin: null` (a sandboxed iframe or a `file://` page) proves nothing (`origin.ts:46`).
-    assert_eq!(
-        origin::check_rest_origin(Some("null"), Some("127.0.0.1:5000"))
-            .unwrap_err()
-            .message,
-        origin::REST_ORIGIN_MESSAGE
-    );
-    assert_eq!(
-        origin::check_stream_origin(Some("null"), Some("127.0.0.1:5000"))
-            .unwrap_err()
-            .message,
-        origin::STREAM_ORIGIN_MESSAGE
-    );
-    assert_eq!(
-        origin::check_rest_origin(Some("javascript:alert(1)"), None)
-            .unwrap_err()
-            .message,
-        origin::REST_ORIGIN_MESSAGE
-    );
-    assert_eq!(
-        origin::check_rest_origin(Some("ftp://127.0.0.1"), None)
-            .unwrap_err()
-            .message,
-        origin::REST_ORIGIN_MESSAGE,
-        "a non-web scheme is never trusted"
-    );
-
-    // A default port normalizes away, so `http://x.test:80` IS the same host as `http://x.test`.
-    assert!(origin::check_rest_origin(Some("http://x.test:80"), Some("x.test")).is_ok());
-    assert!(!origin::is_trusted_runtime_origin(
-        "http://x.test:8080",
-        Some("x.test")
-    ));
 }
 
 /// 8. The handler-level body validators (`api.ts:504-518`).

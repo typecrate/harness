@@ -91,8 +91,10 @@ const SHIPPED_AGENTS: [&str; 8] = [
     "summarizer",
 ];
 
-/// The refusal `api-paging.ts:99` prints for every unusable `?limit=`.
-const LIMIT_MESSAGE: &str = "Query parameter \"limit\" must be an integer between 1 and 100.";
+/// The refusal `api-paging.ts:99` prints for every unusable `?limit=`, naming the new published
+/// ceiling (the JS-safe sentinel) rather than the retired 100-item cap.
+const LIMIT_MESSAGE: &str =
+    "Query parameter \"limit\" must be an integer between 1 and 9007199254740991.";
 
 // ---------------------------------------------------------------------------
 // Fixtures and the test listener
@@ -247,11 +249,6 @@ impl TestServer {
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
-    }
-
-    /// The `host:port` of this listener, for a same-origin `Origin` header.
-    fn host(&self) -> String {
-        self.base.trim_start_matches("http://").to_owned()
     }
 
     /// Stops the listener and waits for it, which is what makes the restart test's second
@@ -480,19 +477,21 @@ async fn the_boot_document_advertises_the_contract() {
         "server_time is this process' clock: {server_time} not in {before}..={after}"
     );
 
-    // `harness-api.ts:197-213`, verbatim: a limit that moves is a contract change.
+    // The boot document's numeric envelope: the nine admission figures whose caps were removed
+    // by the unrestricted-admission wave publish the JS-safe sentinel; the enforced roster/ledger
+    // bounds keep their own numbers.
     assert_eq!(
         reply.body["limits"],
         json!({
-            "body_bytes": 1_000_000,
-            "submit_body_bytes": 16_777_216,
-            "input_chars": 200_000,
-            "pending_tasks": 100,
+            "body_bytes": 9_007_199_254_740_991_u64,
+            "submit_body_bytes": 9_007_199_254_740_991_u64,
+            "input_chars": 9_007_199_254_740_991_u64,
+            "pending_tasks": 9_007_199_254_740_991_u64,
             "thread_records": 256,
-            "attachments_per_turn": 4,
-            "attachment_bytes": 4_194_304,
-            "total_attachment_bytes": 8_388_608,
-            "result_references": 16,
+            "attachments_per_turn": 9_007_199_254_740_991_u64,
+            "attachment_bytes": 9_007_199_254_740_991_u64,
+            "total_attachment_bytes": 9_007_199_254_740_991_u64,
+            "result_references": 9_007_199_254_740_991_u64,
             "pending_actions": 10,
             "steer_records": 64,
             "created_tools": 32,
@@ -502,7 +501,7 @@ async fn the_boot_document_advertises_the_contract() {
             // figures and their equality.
             "tool_result_bytes": 32_768,
             "page_limit_default": 25,
-            "page_limit_max": 100,
+            "page_limit_max": 9_007_199_254_740_991_u64,
         })
     );
 
@@ -915,13 +914,13 @@ async fn every_refused_config_patch_leaves_the_settings_untouched() {
     let boot = boot_config();
 
     // The T39 regression: a write-as-you-go loop answered 400 for a late key while the EARLIER keys
-    // had already moved the live defaults, and an unbounded `base_url` poisoned every later
-    // `POST /sessions`. Every case below must be a refusal AND a no-op.
+    // had already moved the live defaults. Every case below must be a refusal AND a no-op. The
+    // 2048/256 length caps are gone (unrestricted-admission wave), so a long value is no longer a
+    // refusal case; the long-value ACCEPTANCE is asserted at the end of this test instead.
     let long_url = "http://provider.test/".repeat(200);
-    let long_model = "m".repeat(config::MAX_MODEL_LENGTH + 1);
+    let long_model = "m".repeat(257);
 
     assert_eq!(long_url.chars().count(), 4_200);
-    assert!(long_url.chars().count() > config::MAX_BASE_URL_LENGTH);
 
     let cases: Vec<(Value, u16, &str)> = vec![
         (
@@ -970,16 +969,6 @@ async fn every_refused_config_patch_leaves_the_settings_untouched() {
             json!({ "settings": { "api_key": true } }),
             400,
             "\"settings.api_key\" must be a string or null.",
-        ),
-        (
-            json!({ "settings": { "base_url": long_url.clone() } }),
-            400,
-            "A provider base URL cannot exceed 2048 characters.",
-        ),
-        (
-            json!({ "settings": { "model": long_model } }),
-            400,
-            "A model name cannot exceed 256 characters.",
         ),
         (
             json!({ "settings": { "base_url": "   " } }),
@@ -1033,6 +1022,17 @@ async fn every_refused_config_patch_leaves_the_settings_untouched() {
         !root.path.join("harness").join("state.json").exists(),
         "every write in this test was refused, so nothing was committed"
     );
+
+    // The retired length caps are not a refusal case: a long-but-valid pair is ACCEPTED and moves
+    // the live defaults, which is the proof the cap was removed rather than renamed.
+    let long_accepted = Reply::send(client().patch(server.url("/v1/harness/config")).json(
+        &json!({ "settings": { "base_url": long_url.clone(), "model": long_model.clone() } }),
+    ))
+    .await;
+
+    assert_eq!(long_accepted.status, StatusCode::OK);
+    assert_eq!(long_accepted.body["defaults"]["base_url"], json!(long_url));
+    assert_eq!(long_accepted.body["defaults"]["model"], json!(long_model));
 
     server.stop().await;
 }
@@ -2721,84 +2721,37 @@ async fn the_body_policy_is_route_aware_media_type_checked_and_lazily_read() {
         "A config patch requires a \"settings\" object."
     );
 
-    // A 1 MB route over its cap is 413, and the sentence carries the cap that applied
-    // (`handler.ts:109`, `service.ts:315`).
+    // THE BYTE CAPS ARE GONE. A body over the retired 1,000,000-byte cap used to be a 413; now the
+    // body is read, parsed and answered by the domain. A 2 MB `model` is a valid patch.
     let oversized = format!(
         "{{\"settings\":{{\"model\":\"{}\"}}}}",
-        "m".repeat(contract::MAX_BODY_BYTES + 21)
+        "m".repeat(2_000_000)
     );
 
-    assert!(oversized.len() > contract::MAX_BODY_BYTES);
+    assert!(oversized.len() > 1_000_000);
 
-    let too_big = Reply::read(
+    let large_patch = Reply::read(
         client()
             .patch(server.url("/v1/harness/config"))
             .header("content-type", "application/json")
             .body(oversized)
             .send()
             .await
-            .expect("the refusal arrives"),
+            .expect("the large patch answers"),
     )
     .await;
 
-    assert_eq!(too_big.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(large_patch.status, StatusCode::OK);
     assert_eq!(
-        too_big.message(),
-        "A request body cannot exceed 1000000 bytes."
+        large_patch.body["defaults"]["model"].as_str().map(str::len),
+        Some(2_000_000),
+        "the whole 2 MB value reached the settings document"
     );
 
-    // THE BOUNDARY: only the submit route carries raw base64 media, so only it gets the 16 MiB cap
-    // (`bodyLimitFor`, `api.ts:713-723`). A 2 MB submit is READ, which is why the answer is the
-    // SESSION route's refusal and not a 413. (T5b replaced the session stub, so the route now runs
-    // its real `requireSession` first — `api.ts:2200` — and `session-1` was never created in this
-    // test; either way the point stands: the handler ran under the LARGE cap.)
-    let submit = format!("{{\"prompt\":\"{}\"}}", "x".repeat(2_000_000));
-
+    // The retired 16 MiB submit cap was removed with the small one: a >16 MiB submit reaches the
+    // session lookup, so the answer is the domain's 404 rather than a 413. (`session-1` was never
+    // created in this test; the point is that the handler RAN.)
     let accepted = Reply::read(
-        client()
-            .post(server.url("/v1/harness/sessions/session-1/tasks"))
-            .header("content-type", "application/json")
-            .body(submit)
-            .send()
-            .await
-            .expect("the submit answers"),
-    )
-    .await;
-
-    assert_eq!(
-        accepted.status,
-        StatusCode::NOT_FOUND,
-        "2 MB is under the 16 MiB submit cap, so the handler ran"
-    );
-    assert_eq!(accepted.message(), "Unknown session \"session-1\".");
-
-    // The same size on a 1 MB route IS a 413, which is the boundary the contract draws. The submit
-    // call above is what makes this one prove something: it touched the same session id under the
-    // LARGE cap, and this route now resolves the small one.
-    let same_size = Reply::read(
-        client()
-            .post(server.url("/v1/harness/models"))
-            .header("content-type", "application/json")
-            .body(format!(
-                "{{\"settings\":{{\"model\":\"{}\"}}}}",
-                "x".repeat(2_000_000)
-            ))
-            .send()
-            .await
-            .expect("the refusal arrives"),
-    )
-    .await;
-
-    assert_eq!(same_size.status, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(
-        same_size.message(),
-        "A request body cannot exceed 1000000 bytes."
-    );
-
-    // Over the submit cap the refusal names the LARGER limit, proving the cap is route-resolved
-    // before the first byte is read. The payload is 16 MiB + 200 bytes, and `{"prompt":"…"}}` is 13
-    // bytes of framing, so it lands clear of the 16_777_216 boundary the 2 MB case sits UNDER.
-    let huge = Reply::read(
         client()
             .post(server.url("/v1/harness/sessions/session-1/tasks"))
             .header("content-type", "application/json")
@@ -2808,14 +2761,34 @@ async fn the_body_policy_is_route_aware_media_type_checked_and_lazily_read() {
             ))
             .send()
             .await
+            .expect("the large submit answers"),
+    )
+    .await;
+
+    assert_eq!(
+        accepted.status,
+        StatusCode::NOT_FOUND,
+        "a >16 MiB submit is admitted, so the session lookup decides"
+    );
+    assert_eq!(accepted.message(), "Unknown session \"session-1\".");
+
+    // Size alone is never a refusal: a 2 MB document that is not JSON is the contract's 400, with
+    // the media type accepted and the JSON decode the only failing step.
+    let large_malformed = Reply::read(
+        client()
+            .patch(server.url("/v1/harness/config"))
+            .header("content-type", "application/json")
+            .body("x".repeat(2_000_000))
+            .send()
+            .await
             .expect("the refusal arrives"),
     )
     .await;
 
-    assert_eq!(huge.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(large_malformed.status, StatusCode::BAD_REQUEST);
     assert_eq!(
-        huge.message(),
-        "A request body cannot exceed 16777216 bytes."
+        large_malformed.message(),
+        "The request body must be valid JSON."
     );
 
     // Laziness is the contract, twice over: a 405 never consumes the body (`api.ts:4009`), and a
@@ -2852,83 +2825,139 @@ async fn the_body_policy_is_route_aware_media_type_checked_and_lazily_read() {
 }
 
 // ---------------------------------------------------------------------------
-// 11 - the Origin gate
+// 11 - unrestricted origins and the wildcard CORS policy
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_origin_gate_is_the_contracts_policy() {
+async fn every_origin_is_admitted_and_the_listener_answers_wildcard_cors() {
     let root = Root::new("origin");
     let server = TestServer::start(&root).await;
 
-    // A foreign page origin is refused before any runtime work, with the policy sentence
-    // (`service.ts:529-539`). `0.0.0.0` and every other host are NOT loopback
-    // (`knowledge.md`: `LOOPBACK_HOSTNAMES` is exactly four entries).
+    // The retired REST origin gate refused these with a 403. The unrestricted-admission wave
+    // admits every origin: a foreign page, a LAN page, an opaque `null` origin and a malformed
+    // Origin all reach the dispatcher and get its normal answer.
     for origin in [
         "http://evil.example",
         "https://evil.example:8443",
         "null",
         "http://localhost.other.test:5181",
         "http://127.0.0.2:5181",
+        "http://192.168.1.20:8080",
         "javascript:alert(1)",
+        "not a url",
     ] {
-        let reply = Reply::read(
+        let reply = Reply::send(
             client()
-                .get(server.url("/v1/harness"))
-                .header("origin", origin)
-                .send()
-                .await
-                .unwrap_or_else(|error| panic!("`{origin}` answers: {error}")),
+                .get(server.url("/v1/harness/health"))
+                .header("origin", origin),
         )
         .await;
 
-        assert_eq!(reply.status, StatusCode::FORBIDDEN, "`{origin}` is refused");
-        assert_eq!(reply.message(), "Cross-origin requests are not allowed.");
+        assert_eq!(reply.status, StatusCode::OK, "`{origin}` is admitted");
+        assert_eq!(
+            reply.header(&HeaderName::from_static("access-control-allow-origin")),
+            Some("*".to_owned()),
+            "`{origin}` still receives the wildcard CORS answer"
+        );
+        assert_eq!(
+            reply.header(&HeaderName::from_static("access-control-allow-credentials")),
+            None,
+            "the wildcard policy never allows credentials"
+        );
     }
 
-    // The same host, a loopback origin, and a GitHub Pages origin are all trusted
-    // (`origin.ts:27-43`).
-    for origin in [
-        format!("http://{}", server.host()),
-        "http://localhost:5181".to_owned(),
-        "http://127.0.0.1:4321".to_owned(),
-        "http://[::1]:5181".to_owned(),
-        "https://any-user.github.io".to_owned(),
+    // The same origins on a REFUSAL (`404`, `405`) and on a preflight are wrapped by the same layer.
+    for (method, path, status) in [
+        ("GET", "/v1/harness/tools/ghost", StatusCode::NOT_FOUND),
+        (
+            "DELETE",
+            "/v1/harness/health",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        ("GET", "/not-the-harness", StatusCode::NOT_FOUND),
     ] {
-        let reply = Reply::read(
-            client()
-                .get(server.url("/v1/harness"))
-                .header("origin", &origin)
-                .send()
-                .await
-                .unwrap_or_else(|error| panic!("`{origin}` answers: {error}")),
-        )
-        .await;
+        let request = match method {
+            "GET" => client().get(server.url(path)),
+            "DELETE" => client().delete(server.url(path)),
+            _ => unreachable!(),
+        };
 
-        assert_eq!(reply.status, StatusCode::OK, "`{origin}` is trusted");
+        let reply = Reply::send(request.header("origin", "https://evil.example")).await;
+
+        assert_eq!(reply.status, status, "{method} {path}");
+        assert_eq!(
+            reply.header(&HeaderName::from_static("access-control-allow-origin")),
+            Some("*".to_owned()),
+            "{method} {path} carries the wildcard origin"
+        );
     }
 
-    // No Origin header is a non-browser client, which the policy has never gated: the check runs
-    // only when a non-empty Origin is present (`service.ts:530`).
-    let no_origin = Reply::send(client().get(server.url("/v1/harness/health"))).await;
+    // A CORS preflight is a header-only 204 BEFORE routing, with the full wildcard answer. It names
+    // `Authorization` explicitly because the Fetch spec does not let the header wildcard cover it.
+    let preflight = client()
+        .request(
+            reqwest::Method::OPTIONS,
+            server.url("/v1/harness/sessions/ghost/tasks"),
+        )
+        .header("origin", "http://evil.example")
+        .header("access-control-request-method", "POST")
+        .header(
+            "access-control-request-headers",
+            "authorization, content-type",
+        )
+        .header("access-control-request-private-network", "true")
+        .send()
+        .await
+        .expect("the preflight answers");
 
-    assert_eq!(no_origin.status, StatusCode::OK);
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    let headers = preflight.headers();
 
-    // The stream mount applies the SAME rule, in its own sentence (`stream/mount.ts:41-44` says the
-    // rule is "deliberately identical" to `service.ts`'s).
-    let stream = Reply::read(
+    assert_eq!(
+        headers
+            .get("access-control-allow-origin")
+            .and_then(|value| value.to_str().ok()),
+        Some("*")
+    );
+    assert_eq!(
+        headers
+            .get("access-control-allow-methods")
+            .and_then(|value| value.to_str().ok()),
+        Some("*")
+    );
+    assert_eq!(
+        headers
+            .get("access-control-allow-headers")
+            .and_then(|value| value.to_str().ok()),
+        Some("*, Authorization")
+    );
+    assert_eq!(
+        headers
+            .get("access-control-expose-headers")
+            .and_then(|value| value.to_str().ok()),
+        Some("*")
+    );
+    assert_eq!(
+        headers
+            .get("access-control-allow-private-network")
+            .and_then(|value| value.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(headers.get("access-control-allow-credentials"), None);
+
+    // A plain OPTIONS is NOT a preflight and stays routable: the dispatcher answers its own 405.
+    let plain = Reply::send(
         client()
-            .get(server.url("/v1/harness/stream"))
-            .header("origin", "http://evil.example")
-            .send()
-            .await
-            .expect("the stream refusal arrives"),
+            .request(reqwest::Method::OPTIONS, server.url("/v1/harness/health"))
+            .header("origin", "http://evil.example"),
     )
     .await;
 
-    assert_eq!(stream.status, StatusCode::FORBIDDEN);
+    assert_eq!(plain.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(plain.message(), "Use GET for /v1/harness/health.");
     assert_eq!(
-        stream.message(),
-        "Cross-origin stream upgrades are not allowed."
+        plain.header(&HeaderName::from_static("access-control-allow-origin")),
+        Some("*".to_owned())
     );
 
     server.stop().await;
@@ -2948,15 +2977,16 @@ async fn the_paging_parameters_are_strict_and_the_limit_echoes_the_page() {
 
     let cases: Vec<(String, &str)> = vec![
         ("limit=0".to_owned(), LIMIT_MESSAGE),
-        ("limit=101".to_owned(), LIMIT_MESSAGE),
         ("limit=-1".to_owned(), LIMIT_MESSAGE),
         ("limit=abc".to_owned(), LIMIT_MESSAGE),
         ("limit=1.5".to_owned(), LIMIT_MESSAGE),
         // T7b: `?limit=` is NOT absent. The route passes the raw `URLSearchParams` value
         // (`api.ts:1489`), `Number("")` is `0`, and 0 is below the bound (`api-paging.ts:95-103`).
         ("limit=".to_owned(), LIMIT_MESSAGE),
-        // A value `Number()` cannot coerce to a safe integer is the same refusal.
+        // A value `Number()` cannot coerce to a safe integer is the same refusal. The NEXT value
+        // after the JS-safe sentinel is exactly such a value.
         ("limit=1e400".to_owned(), LIMIT_MESSAGE),
+        ("limit=9007199254740992".to_owned(), LIMIT_MESSAGE),
         ("limit=1_000".to_owned(), LIMIT_MESSAGE),
         (
             "cursor=%21%21%21".to_owned(),
@@ -3004,10 +3034,13 @@ async fn the_paging_parameters_are_strict_and_the_limit_echoes_the_page() {
         ("limit=0x5", 5),
         ("limit=0b101", 5),
         ("limit=0o5", 5),
-        // `1e1` coerces to TEN, which is inside the 1..=100 bounds but ABOVE the eight-card
-        // collection, so this page serves all eight (`api-paging.ts:142-153`).
+        // `1e1` coerces to TEN, and a page larger than the eight-card collection serves all eight
+        // (`api-paging.ts:142-153`). The retired 100-item ceiling no longer refuses 101 or 1,000.
         ("limit=1e1", 8),
         ("limit=5e0", 5),
+        ("limit=101", 8),
+        ("limit=1e3", 8),
+        ("limit=9007199254740991", 8),
         ("limit=%205%20", 5),
     ] {
         let reply =

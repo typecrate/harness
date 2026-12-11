@@ -366,9 +366,11 @@ pub use crate::api::usage::get_session_usage;
 /// Three things the handler owns and the store does not: the session lookup runs BEFORE the body is
 /// parsed (`:2200`), the field set is this route's list (`:2203`), and `input` must be a string with
 /// TS's exact sentence (`:2205`) - a serde-shaped "invalid type: string" would be a different
-/// contract. Everything else (trim, the 200k bound, the attachment matrix, the 16-reference cap, the
-/// pending cap, steering, the lane, the queue ordinal and the 429) is `store::submit_task`, which is
-/// also what makes a slash command reach 202 through the same door.
+/// contract. Everything else (trim, the empty rule, the attachment matrix, reference binding,
+/// steering, the lane and the queue ordinal) is `store::submit_task`, which is also what makes a
+/// slash command reach 202 through the same door. The input-length, attachment-count/size,
+/// reference-count and pending-task caps that used to live there were removed by the
+/// unrestricted-admission wave.
 pub async fn post_session_task(ctx: &mut Ctx) -> ApiResult {
     let session_id = session_of(ctx);
 

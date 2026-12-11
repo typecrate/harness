@@ -34,11 +34,11 @@ use typecrate_harness::contract::{
     self, ActionChoiceInput, AttachmentKind, CancelSessionResult, CancelThreadResult,
     CreateSessionRequest, CreateSessionToolRequest, DeleteSessionResult, DeleteSessionToolResult,
     HarnessActionAnswer, HarnessAssistantMessage, HarnessAttachment, HarnessErrorInfo,
-    HarnessEvent, HarnessMessage, HarnessStopReason, HarnessUsage, MAX_PENDING_TASKS, MessageRole,
-    ResetSessionResult, SessionDefinitionResponse, SessionResponse, SessionStatus,
-    SessionToolOrigin, SessionTurnStatus, SessionUsageResponse, TaskReceipt, ThreadLifecycle,
-    ThreadOrigin, ThreadResponse, ThreadSummary, TranscriptAcceptedAs, TranscriptState,
-    TranscriptWriteReceipt, UpdateSessionToolRequest, UpdateThreadTranscriptRequest,
+    HarnessEvent, HarnessMessage, HarnessStopReason, HarnessUsage, MessageRole, ResetSessionResult,
+    SessionDefinitionResponse, SessionResponse, SessionStatus, SessionToolOrigin,
+    SessionTurnStatus, SessionUsageResponse, TaskReceipt, ThreadLifecycle, ThreadOrigin,
+    ThreadResponse, ThreadSummary, TranscriptAcceptedAs, TranscriptState, TranscriptWriteReceipt,
+    UpdateSessionToolRequest, UpdateThreadTranscriptRequest,
 };
 use typecrate_harness::error::ApiError;
 use typecrate_harness::events::EventHub;
@@ -2606,25 +2606,6 @@ async fn attachment_refusals_happen_before_any_turn_exists() {
         )
     );
 
-    // 413: one clip past the per-attachment byte cap. The cheap base64 CEILING fires first, and its
-    // sentence names the decoded cap (`attachments.ts:483-485`, `sessions.ts:1353`).
-    let huge = clip(
-        "a1",
-        "big.png",
-        "image/png",
-        AttachmentKind::Image,
-        "[Image 1]",
-        4 * 1024 * 1024 + 1,
-    );
-    assert_eq!(
-        refused(submit(vec![huge], "see [Image 1]").await.unwrap_err()),
-        (
-            413,
-            "attachments[0].data is 4194305 bytes, above the 4194304-byte attachment limit."
-                .to_owned(),
-        )
-    );
-
     // 400: a marker whose label disagrees with the kind (`attachments.ts:436-443`).
     assert_eq!(
         refused(
@@ -2645,27 +2626,6 @@ async fn attachment_refusals_happen_before_any_turn_exists() {
         (
             400,
             "attachments[0].marker \"[File 1]\" does not match kind \"image\".".to_owned(),
-        )
-    );
-
-    // 400: five clips, one past `attachments_per_turn` (`attachments.ts:530-532`).
-    let five = (1..=5)
-        .map(|n| {
-            clip(
-                &format!("a{n}"),
-                &format!("pic{n}.png"),
-                "image/png",
-                AttachmentKind::Image,
-                &format!("[Image {n}]"),
-                8,
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        refused(submit(five, "many clips").await.unwrap_err()),
-        (
-            400,
-            "attachments may contain at most 4 entries; received 5.".to_owned(),
         )
     );
 
@@ -2790,7 +2750,127 @@ async fn attachment_refusals_happen_before_any_turn_exists() {
 }
 
 #[tokio::test]
-async fn a_full_session_refuses_more_work_with_the_pending_cap() {
+async fn a_task_past_the_retired_input_cap_is_accepted() {
+    let fixture = Fixture::with_scripts(
+        "input-unbounded",
+        vec![Script::Ok(Answer::new("long", 1, 1))],
+    );
+    let id = fixture.session(None).await;
+
+    // The retired `input_chars` cap was 200,000 and answered a 413. 250,000 characters is now an
+    // ordinary task, and the record keeps the whole trimmed text.
+    let input = "x".repeat(250_000);
+    let accepted = fixture
+        .task(&id, &input, None)
+        .await
+        .expect("a 250k-character task is admitted");
+
+    assert_eq!(accepted.status, SessionTurnStatus::Queued);
+
+    let record = fixture
+        .wait_turn(&id, &accepted.turn_id, SessionTurnStatus::Done)
+        .await;
+
+    assert_eq!(record.prompt.len(), 250_000);
+    assert_eq!(record.prompt, input);
+}
+
+#[tokio::test]
+async fn attachments_past_the_retired_count_and_byte_caps_are_accepted() {
+    let fixture = Fixture::with_scripts(
+        "attachments-unbounded",
+        vec![Script::Ok(Answer::new("clipped", 4, 2))],
+    );
+    let id = fixture.session(None).await;
+    let thread = fixture
+        .thread(&id, &json!({"agent": "instruct", "origin": "host"}))
+        .await;
+
+    // Five entries is PAST the retired `attachments_per_turn` cap (4); two of them are also past the
+    // retired `attachment_bytes` cap (4 MiB) and together past the retired `total_attachment_bytes`
+    // cap (8 MiB). Every one is still valid media, so the submit is accepted.
+    const OVER_CAP: usize = 4 * 1024 * 1024 + 1;
+
+    let attachments = vec![
+        clip(
+            "a1",
+            "one.png",
+            "image/png",
+            AttachmentKind::Image,
+            "[Image 1]",
+            OVER_CAP,
+        ),
+        clip(
+            "a2",
+            "two.png",
+            "image/png",
+            AttachmentKind::Image,
+            "[Image 2]",
+            OVER_CAP,
+        ),
+        clip(
+            "a3",
+            "three.png",
+            "image/png",
+            AttachmentKind::Image,
+            "[Image 3]",
+            8,
+        ),
+        clip(
+            "a4",
+            "four.png",
+            "image/png",
+            AttachmentKind::Image,
+            "[Image 4]",
+            8,
+        ),
+        clip(
+            "a5",
+            "five.png",
+            "image/png",
+            AttachmentKind::Image,
+            "[Image 5]",
+            8,
+        ),
+    ];
+
+    let accepted = fixture
+        .submit(
+            &id,
+            contract::SubmitTaskRequest {
+                input: "all five".to_owned(),
+                attachments: attachments.clone(),
+                references: Vec::new(),
+                thread_id: Some(thread.clone()),
+            },
+        )
+        .await
+        .expect("five large clips are admitted");
+
+    assert_eq!(accepted.status, SessionTurnStatus::Queued);
+
+    let record = fixture
+        .wait_turn(&id, &accepted.turn_id, SessionTurnStatus::Done)
+        .await;
+
+    assert_eq!(
+        record.attachments.as_ref().map(Vec::len),
+        Some(5),
+        "every entry reached the turn record"
+    );
+    let sizes: Vec<u64> = record
+        .attachments
+        .as_ref()
+        .expect("five")
+        .iter()
+        .map(|entry| entry.size)
+        .collect();
+
+    assert_eq!(sizes, vec![OVER_CAP as u64, OVER_CAP as u64, 8, 8, 8]);
+}
+
+#[tokio::test]
+async fn a_session_accepts_more_than_the_retired_hundred_pending_tasks() {
     let (_release_tx, release_rx) = mpsc::channel::<()>(1);
 
     // Only ONE script is needed: a parked run holds the lane, and the executor's default answer
@@ -2813,8 +2893,12 @@ async fn a_full_session_refuses_more_work_with_the_pending_cap() {
         .expect("the first submit runs");
     fixture.wait_running(&id, &running.turn_id).await;
 
-    // 100 clips queue behind it (a clip is never steered), filling the session's whole budget.
-    for ordinal in 0..MAX_PENDING_TASKS {
+    // 120 clips queue behind it. The old pending-task cap refused the 101st with a 429; the
+    // unrestricted-admission wave removed both the cap and its sentence, so the whole backlog is
+    // accepted and sequenced.
+    const QUEUED: usize = 120;
+
+    for ordinal in 0..QUEUED {
         let accepted = fixture
             .task_with_clip(&id, &format!("queued {ordinal}"), &thread)
             .await
@@ -2823,30 +2907,23 @@ async fn a_full_session_refuses_more_work_with_the_pending_cap() {
     }
 
     let resource = fixture.resource(&id).await;
-    assert_eq!(resource.session.queue_depth, Some(MAX_PENDING_TASKS as u64));
+    assert_eq!(resource.session.queue_depth, Some(QUEUED as u64));
 
-    // The 101st waiting task is refused BEFORE a turn exists, with the cap's own sentence
-    // (`sessions.ts:8553-8561`).
-    assert_eq!(
-        refused(
-            fixture
-                .task_with_clip(&id, "one too many", &thread)
-                .await
-                .unwrap_err()
-        ),
-        (
-            429,
-            "A session cannot queue more than 100 pending tasks.".to_owned(),
-        )
-    );
+    // A PAST-CAP submit is accepted too, and it gets the next sequence position rather than a 429.
+    let over_cap = fixture
+        .task_with_clip(&id, "past the old cap", &thread)
+        .await
+        .expect("a submit past the retired cap is accepted");
+
+    assert_eq!(over_cap.queue_position, Some(QUEUED as u64 + 1));
     assert_eq!(
         fixture.resource(&id).await.session.queue_depth,
-        Some(MAX_PENDING_TASKS as u64)
+        Some(QUEUED as u64 + 1)
     );
     assert_eq!(
         fixture.turn_ids(&id).len(),
-        MAX_PENDING_TASKS + 1,
-        "the refusal created no turn"
+        QUEUED + 2,
+        "the active run plus every accepted queued turn"
     );
 }
 
@@ -3583,8 +3660,8 @@ fn answer_with_custom(
 /// D9: a free-text answer is capped at TS's `ACTION_REQUEST_LIMITS.customTextMax` (4,000) on the
 /// STORE door, counted in UTF-16 code units exactly like the question bounds.
 ///
-/// The old store only trimmed and rejected empty text, so a ~1 MB answer (still under
-/// `MAX_BODY_BYTES`) was accepted and later made the batch `{answers:[...]}` document exceed
+/// The old store only trimmed and rejected empty text, so a ~1 MB answer (there is no body-byte cap
+/// at all now) was accepted and later made the batch `{answers:[...]}` document exceed
 /// `ACTION_BATCH_RESULT_BUDGET_BYTES`; `tools/result.rs` refuses a JSON document WHOLE, which would
 /// drop every answer in the batch. Rejecting here is what keeps a multi-KB answer out of that
 /// document.

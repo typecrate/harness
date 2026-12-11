@@ -52,7 +52,8 @@ impl ApiError {
         Self::new(400, message)
     }
 
-    /// 403 - a policy refusal, used by the origin gate (`service.ts:461`).
+    /// 403 - a policy refusal (a withheld capability, a protected row, an unsupported edit).
+    /// The retired origin gate used to be one producer; it was removed on 2026-12-11.
     #[must_use]
     pub fn forbidden(message: impl Into<String>) -> Self {
         Self::new(403, message)
@@ -76,7 +77,9 @@ impl ApiError {
         Self::new(409, message)
     }
 
-    /// 413 - an oversized body or attachment (`MAX_BODY_BYTES`, `MAX_SUBMIT_BODY_BYTES`).
+    /// 413 - a payload refusal kept for API compatibility. The byte/drain admission caps that used
+    /// to produce one (`body_bytes`, `submit_body_bytes`, `attachment_bytes`, ...) were removed by
+    /// the unrestricted-admission wave, so no current route emits this status.
     #[must_use]
     pub fn payload_too_large(message: impl Into<String>) -> Self {
         Self::new(413, message)
@@ -88,7 +91,9 @@ impl ApiError {
         Self::new(415, message)
     }
 
-    /// 429 - a rate or queue budget refusal (`MAX_PENDING_TASKS`).
+    /// 429 - a rate or queue refusal kept for API compatibility. The pending-task and WS admission
+    /// budgets that used to produce one were removed by the unrestricted-admission wave; a thread
+    /// roster cap is the only remaining producer.
     #[must_use]
     pub fn too_many_requests(message: impl Into<String>) -> Self {
         Self::new(429, message)

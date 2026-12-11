@@ -64,17 +64,13 @@ use crate::persistence::SessionTurn;
 use crate::ports::TurnInput;
 use crate::store::{
     self, ActiveRun, SessionState, SessionStore, StoreInner, TurnState,
-    session::ACTION_RUN_ENDED_MESSAGE, session::CANCELLED_RUN_MESSAGE, session::MAX_PENDING_TASKS,
-    session::receipt, session::require_session, session::require_session_mut,
-    session::validate_input, turn_key,
+    session::ACTION_RUN_ENDED_MESSAGE, session::CANCELLED_RUN_MESSAGE, session::receipt,
+    session::require_session, session::require_session_mut, session::validate_input, turn_key,
 };
 
 /// `PRESET_MAX_ITERATIONS` (`harnesses/toolbox.ts`): the tool-loop budget every profiled harness
 /// runs with — uncapped, because the count guard is an optional safeguard rather than policy.
 pub const PRESET_MAX_ITERATIONS: u64 = u64::MAX;
-
-/// `A session cannot queue more than 100 pending tasks.` (`sessions.ts:8556-8561`).
-pub const PENDING_CAP_MESSAGE: &str = "A session cannot queue more than 100 pending tasks.";
 
 /// `` `threadId` must be a non-empty string when present. `` (`sessions.ts:6345-6347`).
 pub const THREAD_ID_SHAPE_MESSAGE: &str = "`threadId` must be a non-empty string when present.";
@@ -116,10 +112,11 @@ impl SessionStore {
 
     /// The queued submit path (`sessions.ts:5828-6017` `enqueue`).
     ///
-    /// ORDER, and why it is load-bearing: attachments, then the empty/200k bounds, then references,
-    /// then the pending cap, then steering, then the turn itself. A malformed clip plus an empty
-    /// prompt must answer the ATTACHMENT error, and the cap is checked before steering because a
-    /// steer consumes no queue slot.
+    /// ORDER, and why it is load-bearing: attachments, then the empty bound, then references, then
+    /// steering, then the turn itself. A malformed clip plus an empty prompt must answer the
+    /// ATTACHMENT error. (The pending-task cap that used to sit between references and steering was
+    /// removed by the unrestricted-admission wave: a session may queue any number of tasks, and
+    /// sequencing plus the lane pump decide when each runs.)
     pub async fn submit_queued(
         &self,
         id: &str,
@@ -143,12 +140,6 @@ impl SessionStore {
         // never lets a new turn sort before a survivor (`sessions.ts:5844-5845`).
         let prospective_index = state.turn_seq;
         let bound = bind_references(state, prospective_index, references.as_deref())?;
-
-        // Pending only. The active turn is not in a queue, so one task per lane can run while this
-        // many wait; the cap spans every lane (`sessions.ts:8553-8561`).
-        if state.pending_count() >= MAX_PENDING_TASKS {
-            return Err(ApiError::too_many_requests(PENDING_CAP_MESSAGE));
-        }
 
         // A conversation the caller named must exist (`sessions.ts:6370-6374`): an honest "no such
         // conversation" beats silently opening a new one.
@@ -2199,12 +2190,10 @@ pub(crate) fn bind_references(
         bound.push(reference.clone());
     }
 
-    if bound.len() > crate::contract::MAX_RESULT_REFERENCES {
-        return Err(ApiError::bad_request(format!(
-            "A task cannot reference more than {} result blocks.",
-            crate::contract::MAX_RESULT_REFERENCES
-        )));
-    }
+    // The retired 16-reference admission cap (`result_references`) was removed by the
+    // unrestricted-admission wave: every reference the caller names is bound (each still has to
+    // pass the label grammar and target lookup above), and the published `result_references`
+    // limit is the JS-safe sentinel.
 
     Ok(bound)
 }

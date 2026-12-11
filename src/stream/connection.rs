@@ -7,19 +7,26 @@
 //! states in `harness.swagger.yaml:2389-2413`:
 //!
 //! ```text
-//! (1) UTF-8 JSON text object within `max_client_frame_bytes`  -> axum/tungstenite + protocol.rs
+//! (1) UTF-8 JSON text object                                  -> axum/tungstenite + protocol.rs
 //! (2) client-union schema                                      -> ./protocol.rs `parse_client_frame`
 //! (3) `hello` only as the first frame                          -> here (`late_hello`)
 //! (4) known `subscription_id` for ack/unsubscribe              -> here + ./broker.rs
 //! (5) required resource id exists                              -> ./broker.rs (`unknown_resource`)
 //! (6) filter published for the scope                           -> ./broker.rs (`unsupported_filter`)
-//! (7) budgets and rates                                        -> here (`rate_limited`) + broker
+//! (7) budgets and liveness                                     -> here (send queue) + ./broker.rs
 //! ```
+//!
+//! INBOUND ADMISSION IS UNRESTRICTED (2026-12-11): the origin gate, the 32-messages-per-second
+//! budget and its 4429 close, the 16 KiB frame cap and its 1009 close, and the 64-subscription
+//! budget and its 4401 close were all removed. A client may send as many frames as the socket
+//! delivers, subscribe as often as it likes, and use a frame larger than 16 KiB. What remains is
+//! the traffic-shaping side: sequences, acks, replay, the send queue, the drop-oldest-droppable
+//! rule, the sustained-stall verdict (1013) and the heartbeat liveness close (4408).
 //!
 //! WHAT THE CONNECTION OWNS AND THE BROKER CANNOT SEE
 //! --------------------------------------------------
-//! The `welcome` frame, the heartbeat budget, the per-second message budget, the invalid-frame streak,
-//! the send queue (and therefore the drop-oldest-droppable backpressure rule), and the close codes.
+//! The `welcome` frame, the heartbeat budget, the invalid-frame streak, the send queue (and
+//! therefore the drop-oldest-droppable backpressure rule), and the close codes.
 //! Everything else - sequences, cursors, replay windows, revisions - is the broker's, so two
 //! connections on one runtime cannot disagree about a number.
 //!
@@ -220,9 +227,6 @@ struct ConnectionState {
     hello_seen: bool,
     /// The first `subscribe` closes the `hello` window (`connection.ts:213-216`).
     first_subscribe_sent: bool,
-    /// Messages counted in the current one-second window (`connection.ts:296-310`).
-    messages_this_window: u32,
-    window_started: Instant,
     last_activity: Instant,
     /// When the queue first went over budget and stayed there; the stall clock measures a queue that
     /// STAYS full, which is a property of the queue and not of whether an eviction was possible.
@@ -248,11 +252,9 @@ impl ConnectionState {
             invalid_streak: 0,
             hello_seen: false,
             first_subscribe_sent: false,
-            messages_this_window: 0,
             queued_bytes: 0,
             queue: VecDeque::new(),
             lost: BTreeMap::new(),
-            window_started: Instant::now(),
             last_activity: Instant::now(),
             stall_since: None,
             closing: None,
@@ -376,35 +378,6 @@ impl ConnectionState {
         self.last_activity.elapsed() >= budget
     }
 
-    /// The per-second message budget (`connection.ts:296-310`), checked AFTER the schema question has
-    /// had its turn for this frame - a malformed flood is reported as `invalid_payload` first.
-    fn allow_rate(&mut self) -> bool {
-        let now = Instant::now();
-
-        if now.duration_since(self.window_started) >= Duration::from_millis(1_000) {
-            self.window_started = now;
-            self.messages_this_window = 0;
-        }
-
-        self.messages_this_window += 1;
-
-        self.messages_this_window
-            <= u32::try_from(self.limits.client_messages_per_second).unwrap_or(u32::MAX)
-    }
-
-    /// The rate-limit refusal, in the contract's own wording and with its close code
-    /// (`connection.ts:305-309`).
-    fn rate_limited(&self) -> StreamFailure {
-        StreamFailure::with_close(
-            "rate_limited",
-            format!(
-                "A client may send at most {} messages per second.",
-                self.limits.client_messages_per_second
-            ),
-            close_codes::RATE_LIMITED,
-        )
-    }
-
     /// One inbound text frame: parse, then dispatch (`handleMessage`, `connection.ts:276-345`).
     fn handle_text(&mut self, text: &str, broker: &StreamBroker) {
         let outcome = protocol::parse_client_frame(text);
@@ -417,8 +390,8 @@ impl ConnectionState {
                     frame: protocol::error_frame(&failure),
                 });
 
-                // `frame_too_large` arrives with a close code of its own (1009 or 1003), and TS closes
-                // as soon as that frame is on the wire. Three consecutive union failures close with
+                // A framing refusal arrives with a close code of its own (1003), and TS closes as
+                // soon as that frame is on the wire. Three consecutive union failures close with
                 // 1007; a single bad frame never kills a live UI.
                 if let Some(code) = failure.close_code {
                     self.request_close(code, failure.message);
@@ -431,18 +404,6 @@ impl ConnectionState {
             ParseOutcome::Frame(frame) => {
                 // A frame that validates resets the streak: the contract counts CONSECUTIVE failures.
                 self.invalid_streak = 0;
-
-                if !self.allow_rate() {
-                    let failure = self.rate_limited();
-
-                    self.push(Outbound {
-                        conn_id: self.conn_id,
-                        frame: protocol::error_frame(&failure),
-                    });
-                    self.request_close(close_codes::RATE_LIMITED, failure.message);
-
-                    return;
-                }
 
                 frame
             }

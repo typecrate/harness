@@ -9,23 +9,22 @@
 //! WHAT THIS PORT COVERS
 //! ---------------------
 //! `attachments.ts` carries TWO trust profiles. This module ports the UPLOAD profile only - the
-//! four-file / 4 MiB / 8 MiB composer-and-submit contract the brief names - because the download
-//! profile (20 MiB, tool-fetched media) belongs to the tool stage, and its only difference is the
-//! three byte/count gates (`:12-17`: "grammar, MIME tables, magic signatures and canonical base64
-//! are common"). The grammar constants are therefore shared here, and a later caller that wants
-//! the download profile passes different limits rather than a second validator.
+//! grammar, MIME tables, magic signatures and canonical base64 the composer-and-submit contract
+//! shares with the download profile. The three BYTE/COUNT gates that used to make the upload
+//! profile distinct (`attachments_per_turn`, `attachment_bytes`, `total_attachment_bytes`) were
+//! removed by the unrestricted-admission wave (2026-12-11), so a submit may carry any number of
+//! attachments of any decoded size. Validity is still enforced exactly: required nonblank fields,
+//! the marker/MIME/name/id grammars, canonical base64, the declared-size equality and the magic
+//! signature.
 //!
 //! THE STATUS MAPPING IS PORTED AS TWO REGEXES, NOT AS A RULE TABLE
 //! ---------------------------------------------------------------
 //! TS throws plain `Error`s from the validator and maps them onto 413/415/400 by TESTING THE
 //! MESSAGE TEXT (`sessions.ts:1353-1361`), because the validator is shared with the browser and
 //! has no HTTP type to throw. Porting the two regexes verbatim keeps that behaviour identical by
-//! construction - including the two places where the regex and the prose disagree:
-//!   * `attachments may contain at most 4 entries; received 5.` matches NEITHER regex, so the
-//!     per-turn COUNT refusal is a 400 in TS. The stage brief calls that case 413; TS wins
-//!     (see `knowledge.md`), and the message is the load-bearing half either way.
-//!   * `attachments[N].size is S, but its data decodes to D bytes.` also matches neither, so a
-//!     size/length disagreement is a 400, not a 413.
+//! construction for any future byte-bound message; with the byte/count gates gone, every refusal
+//! this module can currently produce is a 400 or a 415 (a size/length disagreement matches neither
+//! regex, exactly as in TS).
 //!
 //! `data` is RAW canonical base64 (no `data:` prefix, no whitespace), and the `isCanonicalBase64`
 //! rules are ported exactly: whole 4-character groups, at most two trailing `=`, and the DISCARDED
@@ -36,10 +35,7 @@ use base64::Engine as _;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::contract::{
-    AttachmentDescriptor, AttachmentKind, HarnessAttachment, MAX_ATTACHMENT_BYTES,
-    MAX_ATTACHMENTS_PER_TURN, MAX_TOTAL_ATTACHMENT_BYTES,
-};
+use crate::contract::{AttachmentDescriptor, AttachmentKind, HarnessAttachment};
 use crate::error::ApiError;
 
 /// The inline window of the compact display row (`turn-display.ts:169`
@@ -150,14 +146,9 @@ pub fn attachment_kind_of_mime(mime: &str) -> Option<AttachmentKind> {
 pub fn validate_attachments(
     attachments: &[HarnessAttachment],
 ) -> Result<Vec<HarnessAttachment>, ApiError> {
-    // `attachments.length > limits.count` (`attachments.ts:530-532`). See the module header for
-    // why this is a 400 in TS while the stage brief calls it 413.
-    if attachments.len() > MAX_ATTACHMENTS_PER_TURN {
-        return Err(attachment_error(format!(
-            "attachments may contain at most {MAX_ATTACHMENTS_PER_TURN} entries; received {}.",
-            attachments.len()
-        )));
-    }
+    // NO count admission: `attachments_per_turn` was removed by the unrestricted-admission wave, so
+    // the list is validated entry by entry and nothing here refuses the 5th, the 50th or any later
+    // entry. The per-entry rules remain the whole validity contract.
 
     let mut validated: Vec<HarnessAttachment> = Vec::with_capacity(attachments.len());
 
@@ -169,7 +160,6 @@ pub fn validate_attachments(
     // SECOND occurrence exactly like TS does.
     let mut seen_ids: Vec<&str> = Vec::with_capacity(validated.len());
     let mut seen_markers: Vec<&str> = Vec::with_capacity(validated.len());
-    let mut total_bytes: u64 = 0;
 
     for attachment in &validated {
         if seen_ids.contains(&attachment.id.as_str()) {
@@ -188,18 +178,11 @@ pub fn validate_attachments(
 
         seen_ids.push(&attachment.id);
         seen_markers.push(&attachment.marker);
-        total_bytes += attachment.size;
     }
 
-    // The per-turn bound is checked AFTER the per-entry rules, i.e. against the SUM of the sizes
-    // that were each individually acceptable (`:553-557`).
-    let total_limit = u64::try_from(MAX_TOTAL_ATTACHMENT_BYTES).unwrap_or(u64::MAX);
-
-    if total_bytes > total_limit {
-        return Err(attachment_error(format!(
-            "attachments total {total_bytes} bytes, above the {MAX_TOTAL_ATTACHMENT_BYTES}-byte per-turn limit."
-        )));
-    }
+    // NO per-turn total admission: `total_attachment_bytes` was removed with the other byte gates.
+    // A transfer may therefore cost any amount of memory that the JSON body itself already cost; a
+    // caller that still wants a ceiling enforces it at the proxy, not in this validator.
 
     Ok(validated)
 }
@@ -368,15 +351,11 @@ fn read_attachment(
         )));
     }
 
-    // Cheap CEILING before the canonical check, derived from the profile's DECODED-byte cap, so a
-    // hostile multi-megabyte string cannot spend time matching beyond anything that could be
-    // accepted (`:483-485`).
-    if attachment.data.len() > MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 + 4 {
-        return Err(attachment_error(format!(
-            "{label}.data exceeds the {MAX_ATTACHMENT_BYTES}-byte attachment limit."
-        )));
-    }
-
+    // NO size ceiling before the canonical check: the per-attachment byte gate
+    // (`attachment_bytes`) was removed by the unrestricted-admission wave. The canonical-base64
+    // scan below is linear and allocates nothing, and `decoded_bytes` uses saturating arithmetic so
+    // a multi-gigabyte string cannot overflow the sizing (the retired ceiling's
+    // `div_ceil(3) * 4 + 4` arithmetic was the overflow hazard on a `usize::MAX` sentinel).
     if !is_canonical_base64(&attachment.data) {
         return Err(attachment_error(format!(
             "{label}.data must be canonical base64 (no data: prefix or whitespace)."
@@ -391,14 +370,9 @@ fn read_attachment(
         )));
     }
 
-    if decoded > MAX_ATTACHMENT_BYTES {
-        return Err(attachment_error(format!(
-            "{label}.data is {decoded} bytes, above the {MAX_ATTACHMENT_BYTES}-byte attachment limit."
-        )));
-    }
-
-    // The declared length must equal the DECODED length (`:500-502`): a client that ships a stale
-    // `size` would otherwise reserve the wrong budget in every later model request.
+    // NO decoded-byte ceiling: any payload whose base64 is canonical is admitted. The declared
+    // length must still equal the DECODED length (`:500-502`): a client that ships a stale `size`
+    // would otherwise reserve the wrong budget in every later model request.
     if usize::try_from(attachment.size).unwrap_or(usize::MAX) != decoded {
         return Err(attachment_error(format!(
             "{label}.size is {}, but its data decodes to {decoded} bytes.",
@@ -485,12 +459,16 @@ fn base64_value(byte: u8) -> Option<u32> {
 }
 
 /// Decoded byte length of canonical base64, without allocating the bytes (`:278-281`).
+///
+/// Saturating on purpose: the byte ceilings are gone, so a hostile length is bounded only by what a
+/// `String` can hold. `(len / 4) * 3` cannot overflow for a real string, but the explicit saturating
+/// form documents that this arithmetic must never panic in a release profile (`panic = "abort"`).
 #[must_use]
 fn decoded_bytes(value: &str) -> usize {
     let padding = usize::from(value.ends_with("==")) * 2
         + usize::from(!value.ends_with("==") && value.ends_with('='));
 
-    (value.len() / 4) * 3 - padding
+    (value.len() / 4).saturating_mul(3).saturating_sub(padding)
 }
 
 /// Decodes just enough leading bytes to check a media signature (`:253-275`): a full decode is

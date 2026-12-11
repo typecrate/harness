@@ -128,10 +128,10 @@ fn normalize_choice(value: &Value) -> Result<ActionChoiceInput, ApiError> {
             })?;
 
             // D9: the answer-path custom-text cap, shared with the store door
-            // (`store::actions::Store::answer_action`). A ~1 MB body is under `MAX_BODY_BYTES`, so
-            // this is the gate that keeps an oversized answer out of the batch `{answers:[...]}`
-            // result (whose batch budget refuses a JSON document whole). The helper returns the
-            // TS sentence `actionRequest.choice.text is N characters; the maximum is 4000.`
+            // (`store::actions::Store::answer_action`). There is no body-byte cap, so this is the
+            // gate that keeps an oversized answer out of the batch `{answers:[...]}` result (whose
+            // batch budget refuses a JSON document whole). The helper returns the TS sentence
+            // `actionRequest.choice.text is N characters; the maximum is 4000.`
             let text = crate::action_wire::validate_custom_action_text(text)
                 .map_err(ApiError::bad_request)?;
 

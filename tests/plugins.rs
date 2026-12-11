@@ -45,7 +45,8 @@ const REVISION_HEADER: HeaderName = HeaderName::from_static("x-harness-revision"
 const MOUNT: &str = "/v1/harness";
 
 /// The refusal `api-paging.ts:99` prints for every unusable `?limit=`.
-const LIMIT_MESSAGE: &str = "Query parameter \"limit\" must be an integer between 1 and 100.";
+const LIMIT_MESSAGE: &str =
+    "Query parameter \"limit\" must be an integer between 1 and 9007199254740991.";
 
 /// The two built-ins this build ships, in scan order: the list the 404 sentence prints, and the order
 /// `GET /plugins` answers in.
@@ -768,8 +769,9 @@ async fn q_filters_the_catalogue_and_limit_pages_it_like_every_other_collection(
     assert_eq!(past.body["items"], json!([]));
     assert_eq!(past.body["next_cursor"], Value::Null);
 
-    // A limit outside 1..=100 is a 400 naming the parameter.
-    for query in ["limit=0", "limit=101", "limit=abc"] {
+    // A limit outside 1..=Number.MAX_SAFE_INTEGER is a 400 naming the parameter. The retired
+    // 100-item ceiling no longer refuses 101; the value just past the safe-integer sentinel does.
+    for query in ["limit=0", "limit=9007199254740992", "limit=abc"] {
         let refused = list(&server, query).await;
 
         assert_eq!(

@@ -653,6 +653,73 @@ async fn an_unknown_asset_404s_and_an_unknown_route_falls_back_to_the_document()
     served.stop().await;
 }
 
+/// The listener's wildcard CORS policy wraps the DELIVERY surface too: a static asset, the entry
+/// document, the terminal plain 404 and a preflight all carry the same five headers, so a browser on
+/// any origin can read a built UI served beside the API.
+#[tokio::test]
+async fn every_delivery_response_carries_the_wildcard_cors_policy() {
+    let fixture = Fixture::new("cors-delivery");
+    let served = Served::with_delivery(
+        &fixture.database,
+        server::Delivery::with_static_root(&fixture.dist),
+    )
+    .await;
+
+    for path in ["/index.html", "/assets/index-8Kq2.js", "/missing.png"] {
+        let reply = Raw::send(
+            client()
+                .get(served.url(path))
+                .header("origin", "https://evil.example"),
+        )
+        .await;
+
+        assert_eq!(
+            reply.header("access-control-allow-origin").as_deref(),
+            Some("*"),
+            "{path} carries the wildcard origin"
+        );
+        assert_eq!(
+            reply.header("access-control-expose-headers").as_deref(),
+            Some("*"),
+            "{path} exposes the epoch/revision headers"
+        );
+        assert_eq!(
+            reply
+                .header("access-control-allow-private-network")
+                .as_deref(),
+            Some("true"),
+            "{path} answers the private-network preflight"
+        );
+        assert_eq!(
+            reply.header("access-control-allow-credentials"),
+            None,
+            "{path} never allows credentials"
+        );
+    }
+
+    // A preflight to a mirror path is the header-only 204 from the outer layer, never the mirror's
+    // 404/405.
+    let preflight = Raw::send(
+        client()
+            .request(
+                reqwest::Method::OPTIONS,
+                served.url("/assets/index-8Kq2.js"),
+            )
+            .header("origin", "https://evil.example")
+            .header("access-control-request-method", "GET"),
+    )
+    .await;
+
+    assert_eq!(preflight.status, StatusCode::NO_CONTENT);
+    assert_eq!(preflight.text, "");
+    assert_eq!(
+        preflight.header("access-control-allow-origin").as_deref(),
+        Some("*")
+    );
+
+    served.stop().await;
+}
+
 /// The mirror is GET/HEAD-only, and a decline is a fall-through, so every write verb lands on the
 /// reference's plain 404 - not a 405, and not the JSON sentence that names the mount.
 #[tokio::test]

@@ -38,8 +38,8 @@ pub const ACTION_QUESTION_MAX_CHARS: usize = 4_000;
 
 /// The longest free-text answer an owner may submit (`ACTION_REQUEST_LIMITS.customTextMax`, 4000).
 ///
-/// This is the cap D9 was missing: before it, a ~1 MB custom answer passed the answer route (it is
-/// under `MAX_BODY_BYTES`) and then the batch `{answers:[...]}` document exceeded
+/// This is the cap D9 was missing: before it, a ~1 MB custom answer passed the answer route (there
+/// is no body-byte cap at all now) and then the batch `{answers:[...]}` document exceeded
 /// [`crate::contract::ACTION_BATCH_RESULT_BUDGET_BYTES`], which refuses a JSON document WHOLE
 /// (`tools::result::bound_with_reason`) and therefore dropped every answer in the batch. Enforced
 /// at both answer doors - the HTTP route (`api::actions::normalize_choice`) and the store

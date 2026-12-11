@@ -42,10 +42,12 @@
 //! 2. **`Ctx`.** Every handler - this stage's host handlers and T5b's session handlers - has the
 //!    one shape `async fn(&mut Ctx) -> ApiResult`. The route table maps a path + verb onto one of
 //!    those functions, so adding an operation never changes the dispatch mechanism.
-//! 3. **The body policy.** Bodies are read LAZILY, per route, under the route's own cap
-//!    (`bodyLimitFor`), because "a route that rejects before looking at the body (an unknown id)
-//!    never consumes it" (`api.ts:4022-4024`) - and because a 405 must not drain a body an adapter
-//!    may still want (`api.ts:4009`).
+//! 3. **The body policy.** Bodies are read LAZILY, per route, with NO byte cap: the
+//!    unrestricted-admission wave removed the per-route `bodyLimitFor` limits (`api.ts:707-723`)
+//!    because the deployment is a trusted-LAN, unauthenticated control plane. "A route that
+//!    rejects before looking at the body (an unknown id) never consumes it" (`api.ts:4022-4024`)
+//!    still holds, and a 405 must not drain a body an adapter may still want (`api.ts:4009`).
+//!    Media-type and JSON-shape refusals are preserved; size alone is never refused.
 //! 4. **The response envelope.** `{"error":{"message": ...}}` for every failure, and the contract
 //!    headers on every JSON response (`api.ts:1224-1230`, `harness-api.ts:15-18`).
 
@@ -54,7 +56,7 @@ use std::path::PathBuf;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use serde::Serialize;
@@ -63,7 +65,6 @@ use serde_json::{Map, Value};
 use crate::contract;
 use crate::error::ApiError;
 use crate::events;
-use crate::origin;
 use crate::paging;
 use crate::ports::Query;
 use crate::runtime::{self, HarnessRuntime};
@@ -133,7 +134,7 @@ pub struct Ctx {
     /// (`session_id`, not `:0`) so "a handler reads a stable key regardless of the value in the
     /// path" (`api.ts:670-673`).
     pub params: BTreeMap<String, String>,
-    /// The request headers (the origin gate and the body's content-type rule read these).
+    /// The request headers (the body's content-type rule reads these).
     pub headers: HeaderMap,
     /// The lazily-read body.
     pub body: BodyReader,
@@ -141,9 +142,8 @@ pub struct Ctx {
 
 impl Ctx {
     /// The parsed JSON body, or `{}` when the request carried none (`readJson`'s empty-chunks arm,
-    /// `handler.ts:120-123`). Reads at most the route's cap, and caches the value so a second read
-    /// costs nothing (TS's `readBody` is called by one route at most, but `body_object` and
-    /// `body_value` both route through here).
+    /// `handler.ts:120-123`). Caches the value so a second read costs nothing (TS's `readBody` is
+    /// called by one route at most, but `body_object` and `body_value` both route through here).
     pub async fn body_value(&mut self) -> Result<Value, ApiError> {
         self.body.read().await
     }
@@ -234,50 +234,47 @@ impl Ctx {
 }
 
 // ---------------------------------------------------------------------------
-// The bounded body reader
+// The body reader
 // ---------------------------------------------------------------------------
 
-/// The request body, read at most once, under the route's cap.
+/// The request body, read at most once, with no byte cap.
 ///
-/// Three states because the read is lazy AND its outcome is sticky: a route that refuses before
+/// Two live states because the read is lazy AND its outcome is sticky: a route that refuses before
 /// touching the body must leave the stream alone (`api.ts:4009`, `:4022-4024`), and a route that
 /// reads a rejected body twice must report the SAME refusal rather than an empty second read.
+///
+/// The unrestricted-admission wave removed the per-route `limit` and the declared-length arm: a
+/// request is never refused for its SIZE. What remains is the contract's content rule - a non-empty
+/// body must declare `application/json` and must parse as JSON.
 pub enum BodyReader {
-    /// Not read yet: the stream, the cap from [`body_limit_for`], the declared content type, and
-    /// the declared `content-length` (which [`service.ts:504-509`] refuses before a byte is read).
+    /// Not read yet: the stream and the declared content type.
     Pending {
         body: Option<Body>,
-        limit: usize,
         content_type: Option<String>,
-        declared: Option<u64>,
     },
-    /// Read and parsed (or genuinely absent, which is `{}`).
-    Ready(Value),
-    /// Refused: 413, 415 or 400, replayed on every later read.
-    Failed(ApiError),
+    /// Read and parsed (or genuinely absent, which is `{}`), or refused with the sticky error.
+    Ready(Result<Value, ApiError>),
 }
 
 impl BodyReader {
     /// A body that has not been read yet.
     #[must_use]
-    pub fn pending(body: Body, limit: usize, headers: &HeaderMap) -> Self {
+    pub fn pending(body: Body, headers: &HeaderMap) -> Self {
         Self::Pending {
             body: Some(body),
-            limit,
             content_type: headers
                 .get(header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
-            declared: declared_length(headers),
         }
     }
 }
 
 impl BodyReader {
-    /// Throws away an unread body WITHOUT parsing it: no cap check, no media-type check, no JSON
-    /// decode. This is what a body-less verb does with a body the contract never documents
-    /// ([`Ctx::ignore_body`]), and it is also the dispatcher's sweep after a handler that refused
-    /// before looking at the stream.
+    /// Throws away an unread body WITHOUT parsing it: no media-type check, no JSON decode. This is
+    /// what a body-less verb does with a body the contract never documents ([`Ctx::ignore_body`]),
+    /// and it is also the dispatcher's sweep after a handler that refused before looking at the
+    /// stream.
     ///
     /// The state becomes `Ready({})` so a later sweep does not read the same (now empty) stream
     /// twice; the parsed value is deliberately never produced, because the whole point is that these
@@ -286,74 +283,41 @@ impl BodyReader {
         if matches!(self, Self::Pending { .. }) {
             drain(pending_stream(self), BODY_DRAIN_GRACE_BYTES).await;
 
-            *self = Self::Ready(Value::Object(serde_json::Map::new()));
+            *self = Self::Ready(Ok(Value::Object(serde_json::Map::new())));
         }
     }
 
-    /// Reads, caps, type-checks and parses the stream (`readJson` + `readBoundedBody`).
+    /// Reads, type-checks and parses the stream (`readJson`).
     pub async fn read(&mut self) -> Result<Value, ApiError> {
         let outcome = match self {
-            Self::Ready(value) => return Ok(value.clone()),
-            Self::Failed(error) => return Err(error.clone()),
-            Self::Pending {
-                body,
-                limit,
-                content_type,
-                declared,
-            } => {
+            Self::Ready(outcome) => return outcome.clone(),
+            Self::Pending { body, content_type } => {
                 // Everything the read needs is copied out first, so no borrow of `self` is held
                 // across the await while the state is still `Pending`.
                 let stream = body.take().unwrap_or_else(Body::empty);
-                let limit = *limit;
-                let declared = *declared;
                 let content_type = content_type.clone();
 
-                read_bounded(stream, limit, content_type.as_deref(), declared).await
+                read_json(stream, content_type.as_deref()).await
             }
         };
 
-        match outcome {
-            Ok(value) => {
-                *self = Self::Ready(value.clone());
-                Ok(value)
-            }
-            Err(error) => {
-                *self = Self::Failed(error.clone());
-                Err(error)
-            }
-        }
+        *self = Self::Ready(outcome.clone());
+
+        outcome
     }
 }
 
-/// The refusal for one oversized body (`handler.ts:109`, `service.ts:315`): the cap is stated in
-/// bytes, and it is the ROUTE's cap, so the message tells the client which limit it hit.
-#[must_use]
-fn too_large(limit: usize) -> ApiError {
-    ApiError::payload_too_large(format!("A request body cannot exceed {limit} bytes."))
-}
-
-/// The declared `content-length`, when the client stated one and it parses (`service.ts:343-345`).
-///
-/// The check is deliberately about the CLAIM, not the bytes: an honest length is refused at the door
-/// for free, and a liar is caught by the running total inside [`read_bounded`].
-#[must_use]
-fn declared_length(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-}
-
-/// Bytes the adapter is willing to DISCARD after an early body refusal, so the refusal reaches the
-/// caller as a 413 rather than as a reset connection.
+/// Bytes the adapter is willing to DISCARD after an early semantic refusal, so the refusal reaches
+/// the caller as its 404/405/415 rather than as a reset connection.
 ///
 /// Hyper ends the connection once the handler answers with the request body still arriving, and a
 /// client still writing into that socket gets `ConnectionReset` instead of the contract's envelope.
 /// TypeScript's gateway cancels the reader and lets node absorb it (`service.ts:378-381`, "stop the
 /// transfer rather than drain a body nobody will read"); the equivalent here is to keep reading and
-/// throw the bytes away, bounded. Every body the contract ALLOWS fits inside this grace, so a client
-/// that respects the cap always receives its 413/415/400, and only a client that streams an
-/// arbitrary amount past the cap is dropped - which is exactly what TS's cancel does to it.
+/// throw the bytes away. The budget is a DRAIN budget only - it never rejects a request, because a
+/// valid request's bytes have already been consumed by the time an early refusal runs. A client that
+/// streams an arbitrary amount past the budget is dropped, which is exactly what TS's cancel does
+/// to it.
 const BODY_DRAIN_GRACE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Reads and discards the rest of `body`, up to `budget` bytes, then gives up.
@@ -371,35 +335,20 @@ async fn drain(mut body: Body, mut budget: usize) {
     }
 }
 
-/// Streams `body` under `limit`, then parses it as JSON.
+/// Streams `body` to its end and parses it as JSON - with NO byte cap.
 ///
-/// * a declared `content-length` above the cap is refused BEFORE the first byte is read
-///   (`service.ts:504-509`), which costs nothing and stops an honest client at the door;
-/// * the running total is checked per frame, so an oversized submit is rejected before the whole
-///   payload is buffered (`handler.ts:103-111`);
 /// * a body of zero bytes (or whitespace only) is `{}` - the value TS resolves for a request that
 ///   carried no chunks, which is what keeps the "object body" rules unchanged for a GET
 ///   (`handler.ts:120-123`, `service.ts:361`);
 /// * a non-empty body must declare `application/json` (the contract's 415; TS's Node adapter
 ///   inherits the check from its loader and the gateway from its pre-parse, so the sentence is
 ///   this port's, stated in the same voice as the two messages above);
-/// * text that is not JSON is the 400 `handler.ts:128` and `service.ts:393` both print.
-async fn read_bounded(
-    mut body: Body,
-    limit: usize,
-    content_type: Option<&str>,
-    declared: Option<u64>,
-) -> Result<Value, ApiError> {
-    if let Some(declared) = declared
-        && declared > limit as u64
-    {
-        drain(body, BODY_DRAIN_GRACE_BYTES).await;
-
-        return Err(too_large(limit));
-    }
-
+/// * text that is not JSON is the 400 `handler.ts:128` and `service.ts:393` both print;
+/// * SIZE IS NEVER A REFUSAL. The retired `MAX_BODY_BYTES` / `MAX_SUBMIT_BODY_BYTES` caps and the
+///   declared-length fast refusal were removed on 2026-12-11, so a multi-gigabyte document is
+///   bounded only by memory rather than by a 413.
+async fn read_json(mut body: Body, content_type: Option<&str>) -> Result<Value, ApiError> {
     let mut bytes: Vec<u8> = Vec::new();
-    let mut over_cap = false;
 
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| {
@@ -407,23 +356,8 @@ async fn read_bounded(
         })?;
 
         if let Some(data) = frame.data_ref() {
-            if bytes.len() + data.len() > limit {
-                // Refuse at the cap rather than after the whole payload has been allocated and
-                // JSON-parsed (`handler.ts:103-111`).
-                over_cap = true;
-                break;
-            }
-
             bytes.extend_from_slice(data);
         }
-    }
-
-    if over_cap {
-        // The bytes still in flight are discarded, not interpreted, so the client finishes its write
-        // and reads the 413 instead of a reset (`service.ts:379` cancels the reader instead).
-        drain(body, BODY_DRAIN_GRACE_BYTES).await;
-
-        return Err(too_large(limit));
     }
 
     if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -451,29 +385,6 @@ fn require_json_content_type(content_type: Option<&str>) -> Result<(), ApiError>
     Err(ApiError::unsupported_media_type(format!(
         "A request body must be application/json (content-type \"{raw}\" is not supported)."
     )))
-}
-
-/// The cap for one route (`bodyLimitFor`, `api.ts:707-723`).
-///
-/// Only `POST {root}/sessions/{id}/tasks` gets the 16 MiB submit cap, because only that route
-/// carries raw base64 media inside JSON; every other route keeps 1 MB. The path test is the same
-/// structural one TS uses - three segments under the mount, `sessions` first, `tasks` last - so a
-/// nested path cannot pick up the larger limit by accident.
-#[must_use]
-pub fn body_limit_for(method: &str, pathname: &str) -> usize {
-    if method.to_ascii_uppercase() != Method::POST.as_str() {
-        return contract::MAX_BODY_BYTES;
-    }
-
-    let Some(segments) = mount_segments(pathname) else {
-        return contract::MAX_BODY_BYTES;
-    };
-
-    if segments.len() == 3 && segments[0] == "sessions" && segments[2] == "tasks" {
-        return contract::MAX_SUBMIT_BODY_BYTES;
-    }
-
-    contract::MAX_BODY_BYTES
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,13 +1224,18 @@ fn write_error(error: &ApiError, _epoch: &str) -> Response {
 
 /// Dispatches one REST request (`api` + `dispatch`, `api.ts:3980-4064`).
 ///
-/// The order is TS's, and every step of it is a contract rule rather than an implementation detail:
+/// The order is TS's minus the retired origin gate, and every remaining step is a contract rule
+/// rather than an implementation detail:
 ///
-/// 1. the ORIGIN gate, before any runtime work (`service.ts:529-539`);
-/// 2. the per-root runtime, created on first use for this database root (`service.ts:515-528`);
-/// 3. the mount guard, so a stale prefix names the canonical root (`api.ts:3987-3989`);
-/// 4. the route match (`:3991-4001`), then the verb (`:4003-4014`);
-/// 5. the handler, with the body resolved under the route's cap ONLY if the handler asks for it.
+/// 1. the per-root runtime, created on first use for this database root (`service.ts:515-528`);
+/// 2. the mount guard, so a stale prefix names the canonical root (`api.ts:3987-3989`);
+/// 3. the route match (`:3991-4001`), then the verb (`:4003-4014`);
+/// 4. the handler, with the body read only if the handler asks for it (and never refused for size).
+///
+/// The CORS/origin policy lives at the listener edge (`server.rs`'s wildcard layer), not here: the
+/// adoption decision is that every origin is admitted, so the dispatcher has no origin question to
+/// ask. The services bridge supplies its own wildcard outer CORS and does not call this router's
+/// layer, which is why no header here would be duplicated there.
 pub async fn handle_request(root: PathBuf, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
@@ -1327,17 +1243,7 @@ pub async fn handle_request(root: PathBuf, request: Request) -> Response {
     let query = parse_query(parts.uri.query());
     let method = parts.method.as_str().to_ascii_uppercase();
 
-    // 1. Access boundary, before anything else exists. A refusal here quotes the PROCESS epoch,
-    // because no runtime was needed to answer it - and the epoch is the same value a runtime for
-    // this root would quote, since every hub in the process takes `events::process_epoch()`.
-    if let Err(error) = origin::check_rest_origin(
-        header_text(&headers, "origin").as_deref(),
-        header_text(&headers, "host").as_deref(),
-    ) {
-        return write_error(&error, events::process_epoch());
-    }
-
-    // 2. The runtime for this root.
+    // 1. The runtime for this root.
     let runtime = match runtime::runtime_for(&root) {
         Ok(runtime) => runtime,
         Err(error) => return write_error(&error, events::process_epoch()),
@@ -1346,7 +1252,7 @@ pub async fn handle_request(root: PathBuf, request: Request) -> Response {
     let epoch = runtime.epoch();
     let mount = requested_mount(&pathname);
 
-    // 3. T13 removed the second mount: an adapter addressed at anything else is a 404 that NAMES
+    // 2. T13 removed the second mount: an adapter addressed at anything else is a 404 that NAMES
     // the canonical root (`api.ts:3987-3989`).
     if mount != contract::HARNESS_API_ROOT {
         return write_error(
@@ -1365,7 +1271,7 @@ pub async fn handle_request(root: PathBuf, request: Request) -> Response {
         );
     };
 
-    // 4. The path, then the verb.
+    // 3. The path, then the verb.
     let Some(matched) = match_route(&segments) else {
         return write_error(
             &ApiError::not_found(format!("Unknown API route: {method} {pathname}")),
@@ -1397,11 +1303,11 @@ pub async fn handle_request(root: PathBuf, request: Request) -> Response {
         };
 
         // The contract's laziness rule says a wrong verb does not PARSE the body
-        // (`api.ts:4009`), and that is what this arm honours: no cap check, no media-type check and no
-        // JSON decode happens here. The stream is still drained, because a 405 written over a body that
-        // is mid-flight makes hyper reset the socket and the client would read a connection error
-        // instead of the contract's sentence - node's adapter gets that drain for free, this one takes
-        // it deliberately, and in both cases the bytes are discarded rather than interpreted.
+        // (`api.ts:4009`), and that is what this arm honours: no media-type check and no JSON decode
+        // happens here. The stream is still drained, because a 405 written over a body that is
+        // mid-flight makes hyper reset the socket and the client would read a connection error
+        // instead of the contract's sentence - node's adapter gets that drain for free, this one
+        // takes it deliberately, and in both cases the bytes are discarded rather than interpreted.
         drain(body, BODY_DRAIN_GRACE_BYTES).await;
 
         return write_error(
@@ -1410,24 +1316,10 @@ pub async fn handle_request(root: PathBuf, request: Request) -> Response {
         );
     };
 
-    // 5. The declared-length fast refusal (`service.ts:502-506`): a client that TELLS the truth about
-    // an oversize body is refused before a single byte is read, under the ROUTE's cap. TypeScript runs
-    // this in the gateway, before the dispatcher, which is why an unknown session id under a 20 MB
-    // submit is a 413 rather than a 404 - the body was never the handler's to read. This adapter runs
-    // it after the route and verb have resolved and immediately before the handler, because its 405
-    // arm must not look at a body at all (`api.ts:4009`); the two orders differ only for a wrong verb
-    // carrying an oversize claim, and there the port keeps its own documented laziness.
-    let limit = body_limit_for(&method, &pathname);
-
-    if let Some(declared) = declared_length(&headers)
-        && declared > limit as u64
-    {
-        drain(body, BODY_DRAIN_GRACE_BYTES).await;
-
-        return write_error(&too_large(limit), &epoch);
-    }
-
-    let reader = BodyReader::pending(body, limit, &headers);
+    // 4. The handler reads the body itself when it needs it. There is no per-route byte cap and no
+    // declared-length fast refusal anymore: the unrestricted-admission wave removed both, so a
+    // huge-but-well-formed document reaches the same domain validation a small one does.
+    let reader = BodyReader::pending(body, &headers);
     let mut ctx = Ctx {
         runtime,
         method,
@@ -1452,7 +1344,7 @@ pub async fn handle_request(root: PathBuf, request: Request) -> Response {
 fn pending_stream(reader: &mut BodyReader) -> Body {
     match reader {
         BodyReader::Pending { body, .. } => body.take().unwrap_or_else(Body::empty),
-        BodyReader::Ready(_) | BodyReader::Failed(_) => Body::empty(),
+        BodyReader::Ready(_) => Body::empty(),
     }
 }
 
@@ -1460,14 +1352,14 @@ fn pending_stream(reader: &mut BodyReader) -> Body {
 ///
 /// The contract's laziness rule (`api.ts:4022-4024`, `:4009`) says a route that refuses before
 /// looking at the body - an unknown id, a withheld capability - must not consume it, and this port
-/// honours that literally: no cap check, no media-type check, no JSON decode. TypeScript never sees
-/// the problem because its Node adapter hands the handler an ALREADY-parsed body and the gateway
+/// honours that literally: no media-type check and no JSON decode. TypeScript never sees the
+/// problem because its Node adapter hands the handler an ALREADY-parsed body and the gateway
 /// cancels the reader otherwise (`service.ts:378-381`, "stop the transfer rather than drain a body
 /// nobody will read"). Hyper has no such luxury: the answer is flushed the moment the handler
 /// returns, and a client still writing its upload reads `ConnectionReset` instead of the envelope -
-/// which is exactly what the 16 MiB submit boundary proof hit when a session-domain stub answered a
-/// 2 MB body. The bytes are therefore read and thrown away, bounded by the same grace the 405 arm
-/// uses, so a compliant client always receives its 400/404/405/415.
+/// which is what the old 16 MiB boundary proof hit when a session-domain stub answered a 2 MB body.
+/// The bytes are therefore read and thrown away, bounded by the same drain grace the 405 arm uses,
+/// so a client always receives its 400/404/405/415 even when its body is larger than the grace.
 async fn drain_unread_body(reader: &mut BodyReader) {
     reader.drain_pending().await;
 }
@@ -1649,13 +1541,4 @@ fn decode_component(raw: &str, plus_as_space: bool) -> String {
     };
 
     percent_decode(&replaced)
-}
-
-/// One header value as text, `None` when absent or not UTF-8.
-#[must_use]
-fn header_text(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
 }

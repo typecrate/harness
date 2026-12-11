@@ -234,22 +234,19 @@ type, so a later stage cannot send a misspelled field on those paths.
   with the same caps and messages, because sessions and model discovery need the scoped-key rule
   too.
 
-### Origin
+### Origin (URL reader only since 2026-12-11)
 
-- `LOOPBACK_HOSTNAMES` is EXACTLY TS's four entries: `localhost`, `127.0.0.1`, `[::1]`, `::1`
-  (`origin.ts:27-32`). `0.0.0.0` (the address the service gateway binds) and
-  `host.docker.internal` are **not** loopback - `origin.test.ts:38` asserts the first one - so
-  those origins pass only through the SAME-HOST rule when the `Host` header agrees. (The T1
-  port widened the list to six; that deviation is removed and the tests moved with it.)
-- The stream gate applies the SAME rule as REST, including `https://*.github.io`
-  (`stream/mount.ts:46-60`, whose header at `:41-44` says the rule is "deliberately identical"
-  to `service.ts`'s). The only remaining difference between `check_rest_origin` and
-  `check_stream_origin` is the refusal sentence (`service.ts:461` vs `stream/mount.ts:80`).
-  `matches_origin`'s `allow_pages` flag is kept so a host that narrows one gate does it in one
-  place; both callers pass `true`.
+- The browser-origin POLICY is gone: `LOOPBACK_HOSTNAMES`, `PAGES_HOST_SUFFIX`,
+  `check_rest_origin`, `check_stream_origin`, their 403 sentences and every gate test were deleted
+  by the unrestricted-admission wave. Any Origin - foreign, LAN, `null`, malformed - is admitted.
+  The listener's wildcard CORS layer (`server.rs`) is the only cross-origin statement left.
+- `origin.rs` now owns only `parse_url` and `ParsedUrl`, shared by the provider validation and the
+  models display URL. The behaviours below still matter to those callers.
 - The host comparison normalizes a **default port away** and lowercases the host, which is what
   `new URL` does and what `config.ts:172-175` depends on for `isSameProvider`. IPv6 brackets are
   kept in the hostname (`[::1]`), matching `URL.hostname`.
+- `ParsedUrl` must have a host (an absolute URL with an authority); `file:`/`data:`/relative text
+  parse as `None`, which the provider rules treat as "not an absolute URL".
 
 ### Ids and labels
 
@@ -531,7 +528,9 @@ brief and `persistence.ts` disagreed is recorded with the side that won and why.
   removed on `Drop`, so a parallel `cargo test` cannot share a directory.
 - `tests/foundation.rs`: 22 tests over the boot document, the wire spellings, cursors/limits/page
   slicing (including a known total), the config loader, the hub (bump ownership, report-only
-  publish, ops fan-out, baseline links), the origin gates, the body validators, and the paths.
+  publish, ops fan-out, baseline links), the body validators, and the paths. (The origin-gate
+  tests were deleted on 2026-12-11 with the gate itself; `origin.rs` is covered through the config
+  and models URL rules.)
 
 ### T2.5 - foundation contract remediation (audit fixes, this stage)
 
@@ -1176,7 +1175,8 @@ real provider or the network.
   (`sessions.ts:2675-2691`: `state.json` first, then the `agents.json` overlay).
 * `src/api/mod.rs` - the one composition every handler shares: `Ctx` (runtime + method + pathname +
   parsed query + captured params + headers + a `BodyReader`), `ApiResponse` / `ApiResult`,
-  `body_limit_for`, `requested_mount`, `mount_segments`, `match_route`, `ROUTES`, `Operation`,
+  (`body_limit_for` was removed 2026-12-11), `requested_mount`, `mount_segments`, `match_route`,
+  `ROUTES`, `Operation`,
   `dispatch_operation`, `handle_request`, `handle_stream`, `write_response` / `write_error`.
 * `src/api/{root,config,harnesses,agents,tools,models}.rs` - every host route in
   `api.ts:1292-1950`: the boot document, health, `GET/PATCH /config` with the credential channels,
@@ -1193,10 +1193,11 @@ real provider or the network.
 
 ### The dispatcher order is the contract
 
-`api.ts:3980-4064` + `service.ts:553-556`, and each step exists on purpose: origin gate (before
-any runtime work) -> per-root runtime -> mount guard -> route match -> verb -> handler, where the
-body is read under the route's cap ONLY if the handler asks for it. A wrong verb and an unknown id
-therefore never parse a body (`api.ts:4009`, `:4022-4024`).
+`api.ts:3980-4064` + `service.ts:553-556`, and each step exists on purpose: per-root runtime ->
+mount guard -> route match -> verb -> handler, where the body is read ONLY if the handler asks for
+it. A wrong verb and an unknown id therefore never parse a body (`api.ts:4009`, `:4022-4024`).
+(The origin gate that used to run before any runtime work was REMOVED on 2026-12-11 by the
+unrestricted-admission wave; see "Unrestricted admission - 2026-12-11" below.)
 
 SUPERSEDED 2026-11-27 on the figures: `pub static ROUTES: [Route; 52]` at `src/api/mod.rs:704`, and the
 pin now asserts 52 templates, 74 operations, and GET 42 / POST 14 / PATCH 11 / DELETE 6 / PUT 1
@@ -1244,7 +1245,8 @@ DELETE 6, PUT 1), one reachable mount per operation, and the parameter-grammar/m
    WHATWG's literal `"null"` origin for `file:` - so a `file:///tmp/provider` base URL answers
    `"null/tmp/provider" must use http or https to list models.`, and the request-failure sentence
    quotes the RESOLVED `{base}/models` endpoint (`:189`, `:211`), not the caller's base.
-   `origin::parse_url` is the origin gate's reader and it requires a host to compare, so
+   `origin::parse_url` is the shared URL reader (it was the origin gate's reader before the
+   2026-12-11 removal) and it requires a host to compare, so
    `api/models.rs::originless_url` recognises the empty-authority shape locally rather than widening
    a T1 file.
 6. **A failed runtime creation is not cached.** `src/server/runtime.ts:300` keeps the rejected
@@ -1275,8 +1277,9 @@ DELETE 6, PUT 1), one reachable mount per operation, and the parameter-grammar/m
 * `api/sessions.rs` and the eight sibling session stubs - a stub that answers without touching the
   stream leaves the client's upload half-written, so the 500 arrived as a reset. Each stub now
   consumes the body its verb documents (`require_empty_body` / `body_object` / `body_value`), which
-  keeps the cap and media-type rules live on those routes; `POST {root}/sessions/{id}/tasks` keeps
-  its 16 MiB boundary proof, and `api/mod.rs` drains on the 405 arm for the same transport reason.
+  keeps the media-type rule live on those routes. (`POST {root}/sessions/{id}/tasks` had a 16 MiB
+  boundary proof here until the 2026-12-11 unrestricted-admission wave removed every body cap, and
+  `api/mod.rs` drains on the 405 arm for the same transport reason.)
 * `api/models.rs` - the resolved provider URL DROPPED the base URL's query. `modelsUrl` assigns the
   pathname only (`transport/models.ts:129-131`), so the search survives into `url.href`; a base URL
   addressed as `{base}/v1?tag=live` lost its selector here. `models_url` now appends `url.search`,
@@ -1308,10 +1311,11 @@ DELETE 6, PUT 1), one reachable mount per operation, and the parameter-grammar/m
 * `runtime::evict_runtime(root)` is the per-root reset (the restart tests use it);
   `clear_runtime_cache()` resets EVERY root and therefore every hub's counters, which is why a test
   that needs a fresh instance for one root must not call it.
-* `handle_stream` currently answers the TS `api.ts:3911` sentence - `GET /stream expects a WebSocket
-  upgrade (Sec-WebSocket-Key/Version) for the harness.v1 subprotocol.` - which is what
-  `queue.test.ts:1090` and `view.test.ts:779` pin. T5c replaces the body of that function; the
-  origin gate (`check_stream_origin`, including `https://*.github.io`) is already the stream's.
+* `handle_stream` answers the TS `api.ts:3911` sentence for a non-upgrade GET -
+  `GET /stream expects a WebSocket upgrade (Sec-WebSocket-Key/Version) for the harness.v1 subprotocol.` -
+  which is what `queue.test.ts:1090` and `view.test.ts:779` pin. The origin gate this note used to
+  point at (`check_stream_origin`, including `https://*.github.io`) was REMOVED on 2026-12-11:
+  every origin upgrades now.
 
 ### Tests
 
@@ -1329,10 +1333,11 @@ counter sequence, and `agents.json` holding ONLY the operator's decisions), the 
 (36 rows in catalogue order, both filters, the identified read's `{scope, manual}` gate, the manual
 execution pair including the `ToolCallResult` discriminant), model discovery against a local mock
 provider (parse and dedupe, the credential scoping rules, the ten-attempt retry budget, every
-failure class verbatim, and the body policy), the body policy itself (the 64 KiB cap, the 16 MiB
-submit boundary in both directions, the 415, the malformed-JSON 400, and the two laziness proofs),
-the origin gate's whole policy table, and strict paging (`limit` refusals, the four cursor
-refusals, and the exact `limit` echo of a short page).
+failure class verbatim, and the body policy), the body policy itself (the retired 1 MB / 16 MiB caps
+are now proved GONE: a 2 MB patch and a >16 MiB submit are admitted, the 415 and malformed-JSON 400
+remain, and the two laziness proofs remain), unrestricted origins and the wildcard CORS/preflight
+answer, and strict paging (`limit` refusals, the four cursor refusals, and the exact `limit` echo of
+a short page).
 
 ## T5b - the session domain (`api/{sessions,actions,queue,usage,threads,transcript,turns,session_agents,session_tools}`)
 
@@ -1361,11 +1366,10 @@ refusals, and the exact `limit` echo of a short page).
   `chars()` sites T5a listed as follow-ups (`registry/mod.rs:803`, `store/agents.rs:126`) now use the
   same helper, so the "one shared helper" end state T5a asked for exists.
 * `api/mod.rs` - three seam edits, each reported: (1) the body is drained AFTER the handler answers, so
-  a handler that refuses early cannot leave a 16 MiB upload half-read; (2) the declared-length 413 moved
-  BEFORE the handler using `body_limit_for` plus a new `declared_length`, which is what makes
-  `POST {root}/sessions/{id}/tasks` reject an over-budget submit against an UNKNOWN session - the order
-  `service.ts:502-506` proves (`api.ts:503-509`'s cap check runs before the route's id lookup); (3)
-  `assert_dispatch_future_is_send` documents the `Ctx` rule below as a compile-time probe.
+  a handler that refuses early cannot leave an upload half-read; (2) [SUPERSEDED 2026-12-11: the
+  declared-length 413 and `body_limit_for` were REMOVED by the unrestricted-admission wave, so request
+  bodies are never refused for size] the declared-length 413 used to run BEFORE the handler - and
+  (3) `assert_dispatch_future_is_send` documents the `Ctx` rule below as a compile-time probe.
 
 ### The wire contract, not the TypeScript response object
 
@@ -1477,8 +1481,8 @@ parked turn's `partial: true`, the result-less step, the answer event and the cu
 
 Two pre-existing assertions moved, both forced by deleting a stub rather than by weakening a check:
 `tests/http_host.rs`'s submit-cap boundary now expects the real `404 Unknown session "session-1".`
-instead of the stub's `500 not implemented` (the 16 MiB refusal below it still answers 413, which is the
-proof that test exists for), and `tests/store.rs::a_queued_submit_runs_the_turn_and_the_record_keeps_every_event`'s display-row block (the `promptPreview` assertion at `:1261`) now expects the merged
+instead of the stub's `500 not implemented` (that test later became the proof the 1 MB / 16 MiB caps
+are GONE as of 2026-12-11), and `tests/store.rs::a_queued_submit_runs_the_turn_and_the_record_keeps_every_event`'s display-row block (the `promptPreview` assertion at `:1261`) now expects the merged
 `promptPreview` / `promptChars` pair plus the `id` / `index` / `threadId` stamps T5b added, replacing the
 empty-pair expectation T4 recorded while the projector was the only source.
 
@@ -1686,10 +1690,12 @@ and the durable document are per-root in both hosts and no path is re-derived fr
   behaviour all live below the router. Services' `DefaultBodyLimit` is safe here for exactly one
   reason: that layer only governs extractors that ask for it, not a handler that reads `Request`
   (`axum-core-0.5.6/src/extract/default_body_limit.rs`), so the gateway's 1 MiB never becomes the
-  harness's cap - the 1 000 000 / 16 MiB caps in `body_limit_for` stay in force, and
-  `services/tests/harness_gateway.rs::the_gateway_body_cap_governs_extractors_not_the_harness_route`
-  pins the three-way difference (harness 404 for a 1.5 MiB submit, harness 413 with its own sentence at
-  1 000 500, axum's plain-text 413 for the same size on `POST /v1/services/echo`).
+  harness's cap. [SUPERSEDED 2026-12-11: the harness's own `body_limit_for` caps are GONE - a body of
+  any size is read by the dispatcher - and the standalone router calls `DefaultBodyLimit::disable()`.
+  The services bridge still owns its own outer 1 MiB extractor layer, which is a separate worker's
+  scope; the harness route itself answers domain responses for any body size.] The original
+  three-way pin lived in
+  `services/tests/harness_gateway.rs::the_gateway_body_cap_governs_extractors_not_the_harness_route`.
 
 ### Why `ANY`, and what the router must not decide
 
@@ -3273,3 +3279,66 @@ passed and spawns it with `--exact --ignored` in a second OS process. `cargo che
 The T24 rollback test was checked RED (its restore arm temporarily removed: it failed at "the failed
 tombstone is not in the live registry") and GREEN after restoring the byte-identical file. Logs:
 `Temp/typecrate-rollback-correction/`.
+
+## Unrestricted admission - 2026-12-11 (L-T5)
+
+The deployment decision is a TRUSTED-LAN, unauthenticated harness: every origin, port and path is
+admitted and request volume is not a refusal reason. This section is the current state; older
+sections that quote a retired cap are marked SUPERSEDED in place above.
+
+### What was removed (source of truth: `src/`)
+
+| Retired admission | Where it used to live | Current behaviour |
+| --- | --- | --- |
+| REST + WS `Origin` gate (403 sentences) | `origin.rs` policy, `api/mod.rs` step 1, `stream/mod.rs` step 1 | Deleted. Any origin - foreign, LAN, `null`, malformed - reaches the dispatcher/upgrade. `origin.rs` keeps only `parse_url` (used by config and models). |
+| CORS | none inside dispatch | `server.rs` adds ONE outermost `from_fn` layer on the standalone router: preflight (`OPTIONS` + `Access-Control-Request-Method`) -> `204`; every other response gets `Access-Control-Allow-Origin: *`, `Allow-Methods: *`, `Allow-Headers: *, Authorization`, `Expose-Headers: *`, `Allow-Private-Network: true`; never `Allow-Credentials`. Applies to REST, errors, static mirror, plain 404 and the WS 101. The services bridge keeps its own wildcard layer and does not double-wrap. |
+| Body caps: 1,000,000 / 16 MiB, declared-length fast 413 | `contract::MAX_BODY_BYTES` / `MAX_SUBMIT_BODY_BYTES`, `api/mod.rs::body_limit_for`/`read_bounded`/`declared_length` | Deleted. `BodyReader` has no limit; `read_json` streams to end. Media-type 415, malformed-JSON 400, whitespace-as-`{}` and lazy reading stay. `DefaultBodyLimit::disable()` on the standalone router keeps future extractors unbounded. `BODY_DRAIN_GRACE_BYTES` survives only as a DRAIN budget after an early semantic refusal; it never rejects. |
+| Task text 200,000 chars | `contract::MAX_INPUT_CHARS`, `store/session.rs::validate_input` | Deleted; trim + non-empty rule stay. |
+| Base URL 2048 / model 256 chars | `config::{MAX_BASE_URL_LENGTH,MAX_MODEL_LENGTH}`, `config.rs` (3 sites), `api/config.rs` (2 sites) | Deleted. Non-empty and absolute http(s) rules stay (redacted refusal included). |
+| Attachments: 4 per turn, 4 MiB each, 8 MiB total | `contract::{MAX_ATTACHMENTS_PER_TURN,MAX_ATTACHMENT_BYTES,MAX_TOTAL_ATTACHMENT_BYTES}`, `attachments.rs` | Deleted. Grammar, required fields, MIME tables, magic signatures, canonical base64, decode>=1 and size==decoded stay. `decoded_bytes` uses saturating arithmetic (the retired `div_ceil(3)*4+4` ceiling was the `usize::MAX` overflow hazard). Provider media grouping in `transport.rs` keeps its own 4/8 MiB constants - that is provider-message shaping, not admission. |
+| `#LABEL` results: 16 per task | `contract::MAX_RESULT_REFERENCES`, `store/turns.rs::bind_references` | Deleted; reference grammar and target binding stay. |
+| Pending tasks: 100 -> 429 | `contract::MAX_PENDING_TASKS`, `store::{MAX_PENDING_TASKS}`, `store/turns.rs::submit_queued` | Deleted; sequencing, lanes and the pump stay. |
+| Page size 100 | `contract::PAGE_LIMIT_MAX`, `paging::resolve_limit` | `PAGE_LIMIT_MAX` is now `UNBOUNDED_LIMIT`; default 25, lower bound 1 and JS safe-integer coercion stay. The 400 message names the new ceiling. |
+| WS subscriptions 64 -> 4401 | `contract::ws_stream_limits`, `stream/broker.rs::subscribe` | Deleted. The published value is `UNBOUNDED_LIMIT`; tunable minimum 1 remains, maximum is the sentinel. |
+| WS inbound frame 16,384 -> 1009 | `stream/protocol.rs::parse_client_frame`, axum/tungstenite defaults | Deleted. `max_client_frame_bytes` publishes `UNBOUNDED_LIMIT`; `WebSocketUpgrade` sets `max_message_size(usize::MAX).max_frame_size(usize::MAX)` so the transport default cannot undercut the advertisement. |
+| WS messages 32/s -> 4429 | `stream/connection.rs` (`allow_rate`, window fields) | Deleted. `client_messages_per_second` publishes `UNBOUNDED_LIMIT`. |
+
+### What was PRESERVED (must not be mistaken for admission)
+
+Media-type and JSON-shape refusal; the attachment grammars and signature checks; ID grammar; route
+table/verb/mount rules; body laziness on 404/405 and the post-handler drain; traversal and the tool
+sandbox; per-tool fetch/download/read/command bounds; model/tool result budgets; step/roster/created
+tool/pending action/steer limits; provider retries and media grouping; WS `welcome`, heartbeat 4408,
+ack/replay windows, send queue, drop-oldest-droppable, 1013 sustained stall, close codes 1000/1001/
+1002/1003/1007/1012/1013.
+
+### Publication
+
+`contract::UNBOUNDED_LIMIT = 9_007_199_254_740_991` (`Number.MAX_SAFE_INTEGER`) is published for
+`body_bytes`, `submit_body_bytes`, `input_chars`, `pending_tasks`, `attachments_per_turn`,
+`attachment_bytes`, `total_attachment_bytes`, `result_references`, `page_limit_max`, and in the WS
+`welcome` for `subscriptions_per_connection`, `max_client_frame_bytes`,
+`client_messages_per_second`. It is a real JSON number, never `null`, never a serde non-finite.
+`tool_result_bytes` remains 32,768 and the other enforced bounds keep their numbers.
+
+### Code map
+
+`src/contract.rs` (sentinel, `service_limits`, `ws_stream_limits`), `src/paging.rs`,
+`src/api/mod.rs` (dispatch + `BodyReader`), `src/server.rs` (CORS layer, `DefaultBodyLimit::disable`),
+`src/stream/{mod,connection,broker,protocol}.rs`, `src/store/{mod,session,turns,read}.rs`,
+`src/attachments.rs`, `src/config.rs`, `src/api/{config,sessions,actions}.rs`, `src/transport.rs`,
+`src/origin.rs` (URL reader only), `src/error.rs` (comments), `src/bin/server.rs` (unchanged help;
+it never advertised a cap).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo test` focused targets: `foundation` 22 passed, `http_host` 19 passed, `delivery_surface` 14
+passed, `store` 41 passed, `stream` 25 passed, `http_sessions` 36 passed + 1 ignored, `plugins` 24
+passed. Full `cargo test --no-fail-fast`: every target passed EXCEPT `tests/routes.rs`, whose
+contract pin re-reads the live TypeScript source and observed a NEW `POST
+/v1/harness/sessions/{session_id}/sample` template added concurrently (23:21) by another lane
+(contract now 54 templates / 76 operations; this crate mounts 52/74 and deliberately holds back
+`regenerate`). That failure is external to the admission wave and is reported to the orchestrator.
+`cargo fmt -- --check` clean. `cargo check --all-targets` clean. `cargo clippy --all-targets -- -D
+warnings -A clippy::doc_lazy_continuation` clean; the bare clippy command still fails on a
+PRE-EXISTING `doc_lazy_continuation` in `src/tools/mod.rs:1221-1223`, untouched by this wave.

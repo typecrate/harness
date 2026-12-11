@@ -901,12 +901,20 @@ fn prepare_tool_media<'a>(pending: &[PendingMedia<'a>]) -> Vec<(HarnessAttachmen
 
 /// `groupToolMedia` (`openai.ts:394-420`): split one block into the groups ONE provider
 /// message may carry, bounded by the profile's count and total bytes.
+///
+/// These two figures are PROVIDER-MESSAGE shaping, not request admission: the contract's
+/// `attachments_per_turn` / `total_attachment_bytes` admission gates were removed by the
+/// unrestricted-admission wave, but a provider request still groups media the way TS's
+/// `groupToolMedia` does (four files or eight MiB per assistant message), so they stay local
+/// constants rather than boot-document limits.
+const PROVIDER_MEDIA_ATTACHMENTS_PER_MESSAGE: usize = 4;
+const PROVIDER_MEDIA_BYTES_PER_MESSAGE: u64 = 8 * 1024 * 1024;
+
 fn group_tool_media(
     prepared: Vec<(HarnessAttachment, String)>,
 ) -> Vec<Vec<(HarnessAttachment, String)>> {
-    let count_limit = crate::contract::MAX_ATTACHMENTS_PER_TURN;
-    let bytes_limit =
-        u64::try_from(crate::contract::MAX_TOTAL_ATTACHMENT_BYTES).unwrap_or(u64::MAX);
+    let count_limit = PROVIDER_MEDIA_ATTACHMENTS_PER_MESSAGE;
+    let bytes_limit = PROVIDER_MEDIA_BYTES_PER_MESSAGE;
     let mut groups: Vec<Vec<(HarnessAttachment, String)>> = Vec::new();
     let mut current: Vec<(HarnessAttachment, String)> = Vec::new();
     let mut bytes = 0u64;

@@ -2,15 +2,14 @@
 //!
 //! TypeScript origin: `src/server/api.ts` - `configDocument` (`:1329-1334`), `getConfig`
 //! (`:1336`), and `patchConfig` (`:1338-1462`) including the T28 credential rule
-//! (`:795-838`, `:1368-1374`, `:1424-1446`) and the T39 atomicity rule (`:1355-1367`). The caps
-//! themselves belong to `src/server/config.ts` (`MAX_BASE_URL_LENGTH` / `MAX_MODEL_LENGTH`,
-//! `:424-430`) and are re-used from `crate::config` so the route that SETS a default answers
-//! exactly what the route that CONSUMES it does.
+//! (`:795-838`, `:1368-1374`, `:1424-1446`) and the T39 atomicity rule (`:1355-1367`). The length
+//! caps TS declares (`MAX_BASE_URL_LENGTH` / `MAX_MODEL_LENGTH`, `config.ts:424-430`) were removed
+//! by the unrestricted-admission wave: the shape rules (string-or-null, non-empty, absolute URL)
+//! remain, the 2048/256-character refusals are gone.
 
 use serde_json::Value;
 
 use crate::api::{self, ApiResult, Ctx};
-use crate::config;
 use crate::contract;
 use crate::error::ApiError;
 use crate::events::ResourceRef;
@@ -141,24 +140,10 @@ pub async fn patch_config(ctx: &mut Ctx) -> ApiResult {
         }
     }
 
-    // Bounds and the non-empty rule, ALL before the commit (`api.ts:1410-1422`). The caps measure
-    // the trimmed value, because that is the string `merge_settings` later validates and sends.
-    // The bound is TypeScript's `.length`, i.e. UTF-16 code units, not scalar characters.
-    if next_base_url.encode_utf16().count() > config::MAX_BASE_URL_LENGTH {
-        return Err(ApiError::bad_request(format!(
-            "A provider base URL cannot exceed {} characters.",
-            config::MAX_BASE_URL_LENGTH
-        )));
-    }
-
-    // The bound is TypeScript's `.length`, i.e. UTF-16 code units, not scalar characters.
-    if next_model.encode_utf16().count() > config::MAX_MODEL_LENGTH {
-        return Err(ApiError::bad_request(format!(
-            "A model name cannot exceed {} characters.",
-            config::MAX_MODEL_LENGTH
-        )));
-    }
-
+    // The non-empty rule, before the commit (`api.ts:1410-1422`). The old length caps
+    // (`MAX_BASE_URL_LENGTH` / `MAX_MODEL_LENGTH`) were removed by the unrestricted-admission
+    // wave, so an arbitrary-length value is accepted when it is otherwise valid; the trimmed value
+    // is what `merge_settings` later uses and sends.
     if next_base_url.trim().is_empty() {
         return Err(ApiError::bad_request(
             "A provider base URL cannot be empty.",

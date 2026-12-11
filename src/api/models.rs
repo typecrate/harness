@@ -386,8 +386,8 @@ fn display_of(url: &origin::ParsedUrl) -> String {
     format!("{}://{}{}", url.scheme, url.host, url.pathname)
 }
 
-/// A `scheme:/path` URL whose authority is EMPTY, which [`origin::parse_url`] refuses because the
-/// origin gate has nothing to compare. Only the shape `new URL()` accepts is recognised here: a
+/// A `scheme:/path` URL whose authority is EMPTY, which [`origin::parse_url`] refuses because it
+/// requires a host. Only the shape `new URL()` accepts is recognised here: a
 /// scheme, `//`, and then straight into the path (`file:///tmp/provider`, `mailto://x`).
 fn originless_url(trimmed: &str) -> Option<origin::ParsedUrl> {
     let (scheme, rest) = trimmed.split_once(':')?;

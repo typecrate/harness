@@ -3,14 +3,16 @@
 //! TypeScript origin: `packages/underload/harness/src/server/api-paging.ts` (T13), a direct
 //! port of `components.parameters.Limit` / `.Cursor` in `harness.swagger.yaml:2887`.
 //!
-//! WHY one clamp (`api-paging.ts:3-11`): the SAME default (25) and maximum (100) apply to
-//! every paginated route, so one helper is the contract rather than a per-route invention;
-//! a page that returns exactly `limit` items ALWAYS carries `next_cursor`, "possibly to an
-//! empty page", which is how the end of a collection is detected WITHOUT a total - and when the
-//! total IS known (`api-paging.ts:130-136`) an exactly-full page that has REACHED that total
-//! ends the collection instead, which is what every real route does; and a cursor is OPAQUE,
-//! issued by the route that accepts it, so an unrecognised or stale one answers 400 NAMING the
-//! parameter and the client restarts from the first page.
+//! WHY one clamp (`api-paging.ts:3-11`): the SAME default (25) applies to every paginated route,
+//! so one helper is the contract rather than a per-route invention; the old 100-item maximum was
+//! removed by the unrestricted-admission wave and the published ceiling is now the JS-safe
+//! sentinel (`contract::UNBOUNDED_LIMIT`). A page that returns exactly `limit` items ALWAYS
+//! carries `next_cursor`, "possibly to an empty page", which is how the end of a collection is
+//! detected WITHOUT a total - and when the total IS known (`api-paging.ts:130-136`) an
+//! exactly-full page that has REACHED that total ends the collection instead, which is what every
+//! real route does; and a cursor is OPAQUE, issued by the route that accepts it, so an
+//! unrecognised or stale one answers 400 NAMING the parameter and the client restarts from the
+//! first page.
 //!
 //! CURSOR SHAPE (`api-paging.ts:13-21`, server-private and never a published format):
 //! `base64url("<epoch>.<ordinal>")`. The epoch half makes staleness DECIDABLE for free: a
@@ -214,16 +216,20 @@ fn decode_token(token: &str) -> Option<String> {
 
 /// Resolve `limit` for any paginated route (`api-paging.ts:94-108`).
 ///
-/// An absent limit is the contract default (25); a non-integer, zero, or over-max value is a
-/// 400 naming the parameter (the schema bounds it at 1..=100, and a schema violation is a 400
-/// on every other surface too).
+/// An absent limit is the contract default (25); a non-integer, zero, or a value beyond the
+/// published [`PAGE_LIMIT_MAX`] is a 400 naming the parameter. The old 100-item ceiling was
+/// removed on 2026-12-11: the published maximum is now the JS-safe sentinel
+/// (`contract::UNBOUNDED_LIMIT`), so a client may ask for any page a safe integer can express.
 ///
 /// # Errors
 ///
 /// [`ApiError::bad_request`] with
-/// `Query parameter "limit" must be an integer between 1 and 100.`
+/// `Query parameter "limit" must be an integer between 1 and 9007199254740991.`
 pub fn resolve_limit(limit: Option<&str>) -> Result<u64, ApiError> {
-    const LIMIT_MESSAGE: &str = "Query parameter \"limit\" must be an integer between 1 and 100.";
+    let message = format!(
+        "Query parameter \"limit\" must be an integer between {} and {PAGE_LIMIT_MAX}.",
+        PAGE_LIMIT_MIN
+    );
 
     // An ABSENT `limit` is the default. `?limit=` is NOT absent: the TS route passes the RAW
     // `URLSearchParams.get` value to `resolveLimit` (`api.ts:1489`), and `Number("")` is `0`, which
@@ -237,14 +243,16 @@ pub fn resolve_limit(limit: Option<&str>) -> Result<u64, ApiError> {
     // `25.0`, `1e2` and `0x19` all resolve, while `1.5`, `abc`, `1e400` and an over-2^53 digit run
     // do not.
     let Some(value) = number_value(raw).filter(|value| is_safe_integer(*value)) else {
-        return Err(ApiError::bad_request(LIMIT_MESSAGE));
+        return Err(ApiError::bad_request(message));
     };
 
     // `value < HARNESS_PAGE_LIMIT.min || value > HARNESS_PAGE_LIMIT.max` (`:103`). The comparison is
     // on the coerced number because that is what TS bounds, and a negative zero is inside the range
-    // exactly as it is there.
+    // exactly as it is there. `PAGE_LIMIT_MAX` is `Number.MAX_SAFE_INTEGER`, so the upper arm can
+    // never fire for a value that passed `is_safe_integer`; it is kept so the bounds check remains
+    // one readable rule rather than a comment.
     if value < PAGE_LIMIT_MIN as f64 || value > PAGE_LIMIT_MAX as f64 {
-        return Err(ApiError::bad_request(LIMIT_MESSAGE));
+        return Err(ApiError::bad_request(message));
     }
 
     Ok(value as u64)

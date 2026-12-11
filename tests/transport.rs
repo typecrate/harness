@@ -1175,9 +1175,11 @@ fn tool_media_flushes_after_the_block_with_its_provenance() {
 
 #[test]
 fn a_five_file_block_is_grouped_into_numbered_parts() {
-    // `MAX_ATTACHMENTS_PER_TURN` is 4, so five files become two provider messages, and the
-    // download tool's own stable ids (`dl-1`, marker `[Image 1]`) are re-suffixed per block
-    // because one validated list must carry unique ids AND unique markers.
+    // The PROVIDER media grouping is four files per assistant message (the retired request
+    // admission cap used the same number, which is a coincidence, not a contract), so five files
+    // become two provider messages, and the download tool's own stable ids (`dl-1`, marker
+    // `[Image 1]`) are re-suffixed per block because one validated list must carry unique ids AND
+    // unique markers.
     let calls: Vec<HarnessToolCall> = (1..=5)
         .map(|index| HarnessToolCall {
             id: format!("call-{index}"),

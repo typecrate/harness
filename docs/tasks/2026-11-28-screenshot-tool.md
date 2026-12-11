@@ -29,9 +29,11 @@ bytes at three points:
    `HarnessMessage::Tool { attachments: Vec::new(), ... }`. The bytes that survived step 1 never
    reach the transcript.
 3. **The transport validates tool media with the upload profile.** `src/transport.rs:773` calls
-   `validate_attachments`, and `group_tool_media` uses `MAX_ATTACHMENTS_PER_TURN` /
-   `MAX_TOTAL_ATTACHMENT_BYTES` (`src/transport.rs:904-909`). Those are the 4 MiB / 8 MiB / 4-file
-   upload limits. `download` advertises 20 MiB, but a >4 MiB download is rejected at the wire.
+   `validate_attachments`, and `group_tool_media` groups by the PROVIDER's 4-file / 8 MiB
+   per-message constants (`src/transport.rs` `PROVIDER_MEDIA_ATTACHMENTS_PER_MESSAGE` /
+   `PROVIDER_MEDIA_BYTES_PER_MESSAGE`). The upload profile's admission caps were removed on
+   2026-12-11, so a >4 MiB download is no longer rejected at the wire; the provider grouping still
+   splits it into numbered parts.
    `src/attachments.rs:11-13` says the download profile belongs to the tool stage; the transport
    must actually use it.
 

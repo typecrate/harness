@@ -138,7 +138,8 @@ impl SessionState {
     }
 
     /// `pendingCountOf` (`api-reads.ts:166-173`): the legacy queue plus every lane backlog - the
-    /// figure `MAX_PENDING_TASKS` bounds and `queue_depth` reports.
+    /// figure `queue_depth` reports. It is no longer compared against an admission cap: the
+    /// pending-task budget was removed by the unrestricted-admission wave.
     #[must_use]
     pub fn pending_count(&self) -> usize {
         self.queue.len()
