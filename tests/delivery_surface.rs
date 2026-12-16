@@ -85,6 +85,10 @@ struct Fixture {
     dist: PathBuf,
     /// The database root, so no test touches the shared default dump.
     database: PathBuf,
+    /// Whether this filesystem can hold a trailing-dot filename (`index.`). NTFS mounted with
+    /// `windows_names` (as on the repo's fuseblk volume) rejects it with `EINVAL`, so capability is
+    /// probed once here instead of treating that platform refusal as a fixture error.
+    trailing_dot: bool,
 }
 
 impl Fixture {
@@ -115,7 +119,18 @@ impl Fixture {
         );
         write(&dist.join("data.json"), DATA_JSON);
         write(&dist.join("app.JS"), UPPER_SCRIPT);
-        write(&dist.join("index."), "trailing-dot");
+        // The trailing-dot file is a platform capability, not a setup failure to mask: only an
+        // `InvalidInput` refusal (the `windows_names` rule forbidding a trailing dot) records that
+        // this filesystem cannot materialize `index.`; every other write error still fails loudly.
+        // The extension rule itself is exercised without the file in the fallback test below.
+        let trailing_dot = match fs::write(dist.join("index."), "trailing-dot") {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => false,
+            Err(error) => panic!(
+                "could not write `{}`: {error}",
+                dist.join("index.").display()
+            ),
+        };
         fs::write(dist.join("module.wasm"), WASM_BYTES).expect("a binary fixture is writable");
         // A file INSIDE the mirror at a mount-shaped path: the dispatcher must still win there.
         fs::create_dir_all(dist.join("v1").join("harness"))
@@ -132,6 +147,7 @@ impl Fixture {
             dist,
             database: dir.join("database"),
             dir,
+            trailing_dot,
         }
     }
 
@@ -644,11 +660,18 @@ async fn an_unknown_asset_404s_and_an_unknown_route_falls_back_to_the_document()
     // answers `.`, and the reference treats that as having one).
     let dotted = Raw::send(client().get(served.url("/index."))).await;
 
-    assert_eq!(dotted.status, StatusCode::OK);
-    assert_eq!(
-        dotted.header("content-type").as_deref(),
-        Some("application/octet-stream")
-    );
+    if fixture.trailing_dot {
+        assert_eq!(dotted.status, StatusCode::OK);
+        assert_eq!(
+            dotted.header("content-type").as_deref(),
+            Some("application/octet-stream")
+        );
+    } else {
+        // The filesystem cannot hold `index.` (`windows_names` NTFS), but the SPA-fallback decision
+        // does not need the file: with `.` counted as an extension the mirror declines and the
+        // listener answers its terminal plain 404 instead of serving `index.html`.
+        dotted.assert_plain_not_found();
+    }
 
     served.stop().await;
 }

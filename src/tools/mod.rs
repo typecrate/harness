@@ -1218,9 +1218,9 @@ fn validated_question(value: &Value, index: Option<usize>) -> Result<ActionQuest
 /// THE NOTE IS CAPPED HERE because a failure is delivered through
 /// [`crate::tools::result::failed_outcome`]'s ordinary [`MODEL_TOOL_RESULT_BUDGET_BYTES`] envelope
 /// - only the SUCCESS batch result gets `ACTION_BATCH_RESULT_BUDGET_BYTES` - and an over-budget
-/// prose message is head/tail CUT by that envelope. Answers are dropped from the END of the
-/// input-ordered list until the wrapped sentence fits, and an explicit marker states how many were
-/// omitted; the document that remains is never sliced, so it still parses.
+///   prose message is head/tail CUT by that envelope. Answers are dropped from the END of the
+///   input-ordered list until the wrapped sentence fits, and an explicit marker states how many were
+///   omitted; the document that remains is never sliced, so it still parses.
 async fn dispatch_action_batch(
     host: &dyn crate::ports::ActionHost,
     questions: Vec<ActionQuestion>,
