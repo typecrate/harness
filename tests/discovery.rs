@@ -971,8 +971,20 @@ async fn a_restart_restores_the_capped_set_and_prunes_what_no_longer_resolves() 
 
     assert_eq!(
         discovered,
-        vec!["timeNow".to_owned()],
-        "core, vanished and withheld names lose their slots; the survivor keeps its order"
+        {
+            // R3 (2026-12-20): the pruned survivor keeps its leading slot, and the restore's
+            // auto-seed UNION appends every live seeded name the record never mentioned - the seed
+            // in registration order minus the withheld `shell` and the already-named `timeNow`.
+            let mut expected: Vec<String> = vec!["timeNow".to_owned()];
+            expected.extend(
+                SEED.iter()
+                    .filter(|name| **name != "timeNow" && **name != "shell")
+                    .map(|name| (*name).to_owned()),
+            );
+            expected
+        },
+        "core, vanished and withheld names lose their slots; the survivor keeps its order and the \
+         union seed appends the rest"
     );
     assert!(withheld.contains("shell"));
     let declared: Vec<String> = {
@@ -988,6 +1000,196 @@ async fn a_restart_restores_the_capped_set_and_prunes_what_no_longer_resolves() 
     assert!(
         declared.iter().any(|name| name == "timeNow"),
         "the surviving slot is a searchable name and is declared: {declared:?}"
+    );
+}
+
+/// R3 (2026-12-20) AC2: the persisted capped set is a SNAPSHOT of what was enabled when the
+/// document was written, so a session restored from a record that never named a live tool must
+/// still come back with it ENABLED. Restore re-runs the create/reset seed as a UNION: the
+/// persisted enabled order keeps its leading slots and every newly seeded name is appended after
+/// it, in registration order, trimmed from the end at the cap.
+#[tokio::test]
+async fn a_restore_seeds_live_tools_the_persisted_record_never_named() {
+    let fixture = Fixture::new("restore-autoseed");
+    let id = fixture.session().await;
+
+    // Hand-edit the document the way an OLD snapshot reads: the record names two tools and nothing
+    // else the live registry now serves, and no name is withheld.
+    let mut document = persistence::read_harness_database(&fixture.directory)
+        .expect("the document reads")
+        .expect("one session is on disk");
+    {
+        let session = document
+            .sessions
+            .iter_mut()
+            .find(|session| session.id == id)
+            .expect("the fixture session");
+        session.core["discovery"]["enabled"] = json!(["timeNow", "textCount"]);
+    }
+    persistence::write_harness_database(&fixture.directory, &document, &Store::write_owner())
+        .expect("the edited document writes");
+
+    let reopened = fixture.reopen();
+    let (discovered, tools) = {
+        let inner = reopened.lock();
+        let state = inner.session(&id).expect("the restored session");
+
+        (state.discovered_tools.clone(), reopened.tools_for(state))
+    };
+
+    // The persisted order survives first; the seed's registration order is appended minus the two
+    // the record already named.
+    let mut expected: Vec<String> = vec!["timeNow".to_owned(), "textCount".to_owned()];
+    expected.extend(
+        SEED.iter()
+            .filter(|name| **name != "timeNow" && **name != "textCount")
+            .map(|name| (*name).to_owned()),
+    );
+    assert_eq!(
+        discovered, expected,
+        "union order: persisted first, seeded appended"
+    );
+
+    // The newly seeded name is on the CALL AXIS, not merely catalogued: `shell` never appears in
+    // the record, yet the restored session may call it and is offered its declaration.
+    assert!(
+        tools.contains(&"shell".to_owned()),
+        "the union seed puts the unnamed live tool on the call axis: {tools:?}"
+    );
+    let declarations: Vec<String> = {
+        let inner = reopened.lock();
+        let state = inner.session(&id).expect("the restored session");
+
+        reopened
+            .declarations_for(state)
+            .into_iter()
+            .map(|declaration| declaration.name)
+            .collect()
+    };
+    assert!(
+        declarations.contains(&"shell".to_owned()),
+        "the union seed declares the unnamed live tool: {declarations:?}"
+    );
+}
+
+/// R3 (2026-12-20) AC3: the restore union seed grants ONLY live registrations - the withheld
+/// conversation switch, the deployment deny list, the missing-capability rows and the unconfigured
+/// environment row all stay out even when the persisted record names nothing at all.
+#[tokio::test]
+async fn a_restore_seed_honors_withheld_denied_absent_and_unconfigured_names() {
+    let fixture = Fixture::new("restore-autoseed-gates");
+    let id = fixture.session().await;
+
+    // Withhold `shell` for the conversation and deny `timeNow` on the deployment, then persist an
+    // EMPTY capped set so the union seed is the only grant on offer.
+    fixture.switch(&id, "shell", false);
+    let _ = typecrate_harness::tools::settings::set_enabled(&fixture.directory, "timeNow", false);
+    fixture.save();
+
+    let mut document = persistence::read_harness_database(&fixture.directory)
+        .expect("the document reads")
+        .expect("one session is on disk");
+    {
+        let session = document
+            .sessions
+            .iter_mut()
+            .find(|session| session.id == id)
+            .expect("the fixture session");
+        session.core["discovery"]["enabled"] = json!([]);
+    }
+    persistence::write_harness_database(&fixture.directory, &document, &Store::write_owner())
+        .expect("the edited document writes");
+
+    let reopened = fixture.reopen();
+    let (discovered, withheld) = {
+        let inner = reopened.lock();
+        let state = inner.session(&id).expect("the restored session");
+
+        (state.discovered_tools.clone(), state.disabled_tools.clone())
+    };
+
+    assert!(
+        withheld.contains("shell"),
+        "the conversation switch survives the restore: {withheld:?}"
+    );
+    assert_eq!(
+        discovered,
+        SEED.iter()
+            .filter(|name| **name != "shell" && **name != "timeNow")
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<String>>(),
+        "the seed skips the withheld and the denied names"
+    );
+
+    let declarations: Vec<String> = {
+        let inner = reopened.lock();
+        let state = inner.session(&id).expect("the restored session");
+
+        reopened
+            .declarations_for(state)
+            .into_iter()
+            .map(|declaration| declaration.name)
+            .collect()
+    };
+
+    for gated in ["shell", "timeNow", "search"] {
+        assert!(
+            !declarations.contains(&gated.to_owned()),
+            "withheld, denied and unconfigured names stay undeclared: {declarations:?}"
+        );
+    }
+
+    // The R2 re-sync's catalogued-only rows are ABSENT registrations: the seed never promises them,
+    // whatever the record says.
+    for absent in ["canvas", "knowledge", "screenshot", "browser"] {
+        assert!(
+            !discovered.contains(&absent.to_owned()),
+            "{absent} is a missing-capability row and no seed may promise it: {discovered:?}"
+        );
+        assert!(
+            !declarations.contains(&absent.to_owned()),
+            "{absent} is never declared: {declarations:?}"
+        );
+    }
+}
+
+/// R3 (2026-12-20) cap edge: a persisted capped set already AT `MAX_ENABLED_TOOLS` keeps its
+/// leading names, and the restore union's seed append is trimmed from the END - the `textSummarize`
+/// the twentieth create evicted does NOT come back through the seed, so nothing new is enabled.
+#[tokio::test]
+async fn a_restore_at_the_cap_trims_the_seeds_append_from_the_end() {
+    let fixture = Fixture::new("restore-cap");
+    let id = fixture.session().await;
+
+    // Twenty creates push the bound past the seed's oldest row: the persisted set is the twenty
+    // created names newest-first plus the twelve seed names `textSummarize` no longer holds.
+    for index in 0..20 {
+        fixture.register(&id, &format!("toolCap{index:02}"), None);
+    }
+    fixture.save();
+
+    let reopened = fixture.reopen();
+    let discovered = {
+        let inner = reopened.lock();
+        let state = inner.session(&id).expect("the restored session");
+
+        state.discovered_tools.clone()
+    };
+
+    let mut expected: Vec<String> = (0..20)
+        .rev()
+        .map(|index| format!("toolCap{index:02}"))
+        .collect();
+    expected.extend(
+        SEED.iter()
+            .filter(|name| **name != "textSummarize")
+            .map(|name| (*name).to_owned()),
+    );
+
+    assert_eq!(
+        discovered, expected,
+        "a persisted list AT the cap keeps its leading 32; the union seed's appended name is \
+         trimmed from the END, so nothing new is enabled"
     );
 }
 
@@ -1814,8 +2016,12 @@ async fn a_restore_prunes_unknown_and_no_longer_live_tool_membership() {
 
     assert_eq!(
         discovered,
-        Vec::<String>::new(),
-        "a withheld, core, unconfigured and unknown name all lose their slots"
+        SEED.iter()
+            .filter(|name| **name != "syntax")
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<String>>(),
+        "withheld, core, unconfigured and unknown names lose their slots (R3: the union seed then \
+         grants every live name the two surviving switches do not deny)"
     );
     assert_eq!(
         withheld,
@@ -1881,8 +2087,9 @@ async fn an_old_boolean_discovery_member_restores_without_inventing_slots() {
 
     assert_eq!(
         discovered,
-        Vec::<String>::new(),
-        "a boolean records no named discovery"
+        SEED.to_vec(),
+        "a boolean records no named discovery, and the R3 union seed grants the full toolbox the \
+         one withheld core name (`read`, visibility core) does not touch"
     );
     assert_eq!(
         withheld,

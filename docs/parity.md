@@ -129,8 +129,10 @@ and the persisted document all read that state, so they cannot disagree.
 * **Server posture.** A new session runs the reference's `enableAllTools: true` seed
   (`seedSwitchableTools`): every executable searchable row in registration order (catalogue order,
   then created order), minus the deployment deny list and the conversation's switch, capped at 32.
-  A reset forgets the conversation switch and re-runs that seed. A restore does NOT seed: it restores
-  the persisted set, then prunes what no longer resolves.
+  A reset forgets the conversation switch and re-runs that seed. A restore runs the SAME seed as a
+  UNION (R3, 2026-12-20): the persisted set is pruned first, then every live seeded name the record
+  never mentioned is appended after it, trimmed from the end at the cap - so a tool that became live
+  after the document was written is enabled in every restored session.
 * **The conversation switch.** The session PATCH `{enabled}` is accepted for EVERY registered name,
   core included, with no `protected` refusal and no idle gate. For a searchable name it moves the slot and
   the withheld set together; for a core/slotless name it moves only the withheld set. Repeating a
@@ -179,9 +181,11 @@ re-enabling revives it with no rebuild.
 `core.disabledTools` remains the older spelling of the same switch and is still written (sorted), so a
 v1 reader that predates discovery round-trips the decisions it recorded. Restore READS BOTH and
 unions them. A missing `discovery` member, or the boolean `enabled` an earlier build persisted,
-restores as "no discovery recorded" (empty set); a create then seeds, while a restored session stays
-empty until it discovers. Restore drops duplicate, core, vanished, removed-created and withheld
-entries and trims to 32, preserving the leading (newest) entries. `core.agentTools` stays persisted
+restores as "no discovery recorded" (empty set); a create then seeds, and since R3 (2026-12-20) a
+restore runs the same union seed after its prune, so a pre-feature snapshot comes back with the full
+toolbox. Restore drops duplicate, core, vanished, removed-created and withheld
+entries and trims to 32, preserving the leading (newest) entries, then appends the seeded names the
+record never named (trimming from the end at the cap). `core.agentTools` stays persisted
 but is no longer read by the discovery state: the reference's discovery state is session-wide.
 
 ### Deliberate deltas

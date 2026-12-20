@@ -92,11 +92,19 @@ pub const WEBFETCH_UNCONFIGURED_HINT: &str = "Web fetch is not enabled on this s
 /// The catalogue rows this build lists but cannot execute, each with the capability the
 /// model is missing (`knowledge.md` "Catalogued-only tools").
 ///
-/// They are ALL session-scoped: every one of them mutates or reads the live registry, a
-/// per-session record store, the agent roster, or another conversation - none of which
-/// the tool-runtime seam reaches. A created tool's body is the same story (`T3` registers
+/// The first fourteen are ALL session-scoped: every one of them mutates or reads the live
+/// registry, a per-session record store, the agent roster, or another conversation - none of
+/// which the tool-runtime seam reaches. A created tool's body is the same story (`T3` registers
 /// declarations, it cannot compile a body).
-const MISSING_CAPABILITY: [(&str, &str); 14] = [
+///
+/// R2 (2026-12-20) added the nine rows the catalogue re-sync brought in: `knowledge` and
+/// `sleep` (joined the manifest on 2026-11-27) and the seven browser/canvas rows the
+/// underload harness grew 2026-11-28/29/30 (`screenshot`, `browser`, `userClick`, `userType`,
+/// `canvas`, `userDraw`, `userView`). None has a Rust runtime here - the browser sessions, the
+/// retained canvas scenes and the run-waking timer are all ports this build has not made - so
+/// each is registered ABSENT exactly like the fourteen: never seeded, never declared, and the
+/// LISTED rows carry the same refusal sentence `dispatch` answers with.
+const MISSING_CAPABILITY: [(&str, &str); 23] = [
     (
         "toolRegistry",
         "compiling and registering a tool from editable source (the runtime compiler)",
@@ -135,6 +143,18 @@ const MISSING_CAPABILITY: [(&str, &str); 14] = [
         "threadList",
         "the session's conversation roster (the thread runtime)",
     ),
+    ("knowledge", "the cross-session knowledge article store"),
+    ("sleep", "the run-waking timer (the sleep runtime)"),
+    (
+        "screenshot",
+        "the headless browser renderer (page snapshots)",
+    ),
+    ("browser", "the live browser session runtime"),
+    ("userClick", "the live browser page's input runtime"),
+    ("userType", "the live browser page's input runtime"),
+    ("canvas", "the retained canvas drawing runtime"),
+    ("userDraw", "the live canvas's draw runtime"),
+    ("userView", "the live canvas's render runtime"),
 ];
 
 /// The capability one catalogued-only row is missing, or `None` when this build can execute the name.
@@ -1485,14 +1505,13 @@ mod tests {
         });
         let summaries = registry.summaries();
 
-        // The LISTED set is the TS page: 36 rows minus the four `listed: false` rows THIS table
-        // carries (`toolCancel`, `threadSend`, `threadRead`, `threadList` at
-        // `tool-manifest.ts:1446, 2265, 2379, 2410`). TS withholds FIVE runtime names with that
-        // flag - the fifth is `threadDelete` (`tool-manifest.ts:2219`) - and this build mirrors
-        // four because `threadDelete` has no row here at all (no `Entry`, no `UNLISTED` member, no
+        // The LISTED set is the TS page: 45 rows minus the four `listed: false` rows THIS table
+        // carries (`toolCancel`, `threadSend`, `threadRead`, `threadList`). TS withholds FIVE
+        // runtime names with that flag - the fifth is `threadDelete` - and this build mirrors four
+        // because `threadDelete` has no row here at all (no `Entry`, no `UNLISTED` member, no
         // execution arm), so the counts differ by that one unported name rather than by drift.
         assert_eq!(summaries.len(), ENTRIES.len() - UNLISTED_EXPECTED.len());
-        assert_eq!(ENTRIES.len(), 36);
+        assert_eq!(ENTRIES.len(), 45);
         assert_eq!(summaries[0].name, "toolRegistry");
         assert_eq!(summaries[0].group, "Core tools");
 

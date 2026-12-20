@@ -1950,10 +1950,10 @@ async fn the_tool_read_carries_the_catalogue_the_filters_and_the_gate() {
 
     assert_eq!(
         summaries.len(),
-        32,
-        "the LISTED catalogue: 36 generated rows minus the four `listed: false` rows this table \
-         carries (`tool-manifest.ts:1446, 2265, 2379, 2410`) - TS withholds FIVE runtime names \
-         with that flag, the fifth being `threadDelete` (`:2219`), which has no row here at all"
+        41,
+        "the LISTED catalogue: 45 generated rows minus the four `listed: false` rows this table \
+         carries - TS withholds FIVE runtime names with that flag, the fifth being `threadDelete`, \
+         which has no row here at all"
     );
 
     // T7b: the four unlisted ROWS are absent from the page and from the identified read, exactly
@@ -2003,10 +2003,10 @@ async fn the_tool_read_carries_the_catalogue_the_filters_and_the_gate() {
         "`GET /tools` is the deployment catalogue, in catalogue order and unsorted, and every row \
          carries its switch"
     );
-    assert_eq!(page.body["limit"], 32);
+    assert_eq!(page.body["limit"], 41);
     assert_eq!(page.body["next_cursor"], Value::Null);
 
-    // The default page is 25 of 32 rows, so it must advertise the next one.
+    // The default page is 25 of 41 rows, so it must advertise the next one.
     let first = Reply::send(client().get(server.url("/v1/harness/tools"))).await;
 
     assert_eq!(first.body["limit"], 25);
@@ -2029,7 +2029,7 @@ async fn the_tool_read_carries_the_catalogue_the_filters_and_the_gate() {
             .map(|row| row.name.clone())
             .collect::<Vec<_>>()
     );
-    assert_eq!(second.body["limit"], 7);
+    assert_eq!(second.body["limit"], 16);
     assert_eq!(
         second.body["next_cursor"],
         Value::Null,

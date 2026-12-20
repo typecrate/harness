@@ -3331,9 +3331,10 @@ pub fn restore_agent_tools(core: &Value) -> BTreeMap<String, Vec<String>> {
 ///
 /// TOLERANT BY DESIGN: a v1 document written before this field was an ARRAY stored the boolean flag
 /// this port used to carry (and every document older still omits the member). Neither ever named an
-/// enabled tool, so both restore as "no discovery recorded"; a create then SEEDS and a restore leaves
-/// the set empty until the conversation discovers something, which is the reference's own rule for a
-/// pre-feature snapshot. A non-string member is dropped rather than failing the session.
+/// enabled tool, so both restore as "no discovery recorded". A create then SEEDS, and since R3
+/// (2026-12-20) a RESTORE runs the same union seed after its prune pass (`restore_session`), so a
+/// pre-feature snapshot comes back with the full toolbox rather than staying empty until the
+/// conversation discovers something. A non-string member is dropped rather than failing the session.
 #[must_use]
 pub fn restore_discovered_tools(core: &Value) -> Vec<String> {
     let Some(entries) = core
@@ -3671,6 +3672,34 @@ impl Store {
         // missing-capability row or a now-unconfigured provider from a live one (T18-F8), and it is
         // also the ONE place `sync_created_enabled` re-derives the persisted mirrors.
         self.prune_restored_tool_state(&mut state);
+
+        // R3 (2026-12-20) RESTORE AUTO-SEED: the persisted set is a snapshot of what was enabled when
+        // the document was written, so a tool that became live AFTERwards - a new catalogue row this
+        // build registers, a created tool re-enabled by its owner - would stay unreachable in every
+        // session restored from an old file. The union therefore re-runs the SAME full-toolbox seed a
+        // create/reset runs (`seed_discovered_tools`): the persisted enabled order is preserved first
+        // and every newly seeded name is appended after it, trimmed from the END at the cap. The seed
+        // itself already honors every gate this pass must not reopen: the conversation's withheld
+        // names, the deployment deny list (`globally_enabled`), the live-registration rule (a
+        // missing-capability row and an unconfigured environment row are never seeded), and created
+        // tools the switches deny. `sync_created_enabled` re-derives the created mirrors once more,
+        // because an appended created name flips its persisted `enabled` fact.
+        let seeded = self.seed_discovered_tools(&state);
+        let mut appended = false;
+
+        for name in seeded {
+            if !state.discovered_tools.contains(&name) {
+                state.discovered_tools.push(name);
+                appended = true;
+            }
+        }
+
+        if appended {
+            state
+                .discovered_tools
+                .truncate(crate::tools::discovery::MAX_ENABLED_TOOLS);
+            state.sync_created_enabled();
+        }
 
         // A session restored while its record still says `running` has no run: the repair above turned the
         // turn into an error row, and the session mirrors its turns (`sessions.ts:3016`).

@@ -726,7 +726,7 @@ blocking `std::process` would park the turn's task while a build runs.
 
 ### The catalogue is generated, not typed
 
-`catalogue.rs` is written by `Temp/typecrate-harness/t4/generate-catalogue.mjs` from
+`catalogue.rs` is written by `Temp/typecrate-harness/t4/generate-catalogue.ts` from
 `packages/underload/harness/src/engine/core/tool-manifest.ts` (the AST scan of
 `src/tools/**/*.tool.ts`; that is where the manifest sits since the upstream engine split of
 2026-11-21, and it is `src/core/tool-manifest.ts` in every reference written before that date)
@@ -734,26 +734,27 @@ plus the `metadata` literals of `src/server/tools/shared/*.tool.ts`. Regenerate 
 hand-copied description or schema drifts silently, and `/tools` is a document the model quotes back —
 except that generator is not a checked-in artifact, so the table is HAND-MIRRORED row by row against
 the TypeScript bytes, and every wave that does it gets a dated note below.
-36 rows in `GET /tools` order (core, presets, app tools, then `search`/`fetch`), never sorted by
-name. They are the TypeScript inventory minus one name: TS has **37** distinct tool rows (the 32 in
-`tool-manifest.ts` — 22 runtime + 10 preset — plus the five `server/tools/shared` literals;
-RE-COUNTED on 2026-11-27, the manifest now answers **34** package rows, because `knowledge` and
-`sleep` joined it, so the reference has 39 names and this table still carries 36 — `knowledge`,
-`sleep` AND `threadDelete` are all unported here, and the two new names are listed in the TS
-roster, so that gap is a port-owner question like `threadDelete`'s, not this wave's to answer), and its
-`/tools` page composes **32** of them: `createCoreToolEntries()` answers 15 (the runtime rows the
-manifest advertises) and `createToolCatalogue()` 17 (the ten presets, the five shared app rows,
-`search`, `fetch`), joined at `api.ts:1050-1051`. This table carries those 37 minus `threadDelete`,
-and withholds four by name, so BOTH surfaces answer 32 LISTED rows — pinned by
-`tests/tools.rs:189-195` and by the gateway at `packages/typecrate/services/tests/harness_gateway.rs:586-612`.
+45 rows in `GET /tools` order (core, presets, app tools, then `search`/`fetch`), never sorted by
+name. They are the TypeScript inventory minus one name: TS has **46** distinct tool rows (the 41 in
+`tool-manifest.ts` plus the five `server/tools/shared` literals; RE-COUNTED on 2026-12-20 —
+`knowledge` and `sleep` joined the manifest on 2026-11-27 and the seven browser/canvas rows
+(`screenshot`, `browser`, `userClick`, `userType`, `canvas`, `userDraw`, `userView`) on
+2026-11-28/29/30, and the R2 re-sync of 2026-12-20 ported all nine as catalogued-only rows), and
+the reference's own `/tools` page composition was last counted 2026-11-14 (`createCoreToolEntries()`
+15 + `createToolCatalogue()` 17 = 32, joined at `api.ts:1050-1051`) and is not re-run here — only
+the reference build can count it. This table carries those 46 minus `threadDelete`, and withholds
+four by name, so its surfaces answer **41** LISTED rows — pinned by
+`tests/tools.rs::the_catalogue_lists_every_group_in_the_published_order`, and by the gateway pin at
+`packages/typecrate/services/tests/harness_gateway.rs:626-670`, which reads **41** as of this
+change — that pin moved with the re-sync (its own comment says a harness-side row moves the
+number) and its suite passes.
 The deviations from the TS table are stated in the generated header, and the two that matter for a
 diff are: TS withholds FIVE runtime rows from `/tools` — `toolCancel`, `threadDelete`, `threadSend`,
-`threadRead`, `threadList` (`tool-manifest.ts:1875, 2650, 2696, 2810, 2841` — each row's
-`listed: false` line on the 2026-11-27 TypeScript tree; the numbers before that date pointed at the
-pre-split `src/core/tool-manifest.ts`) — while `search`/`fetch`
+`threadRead`, `threadList` (each row's `listed: false` line on the current TypeScript tree; the
+numbers before 2026-11-27 pointed at the pre-split `src/core/tool-manifest.ts`) — while `search`/`fetch`
 carry the same flag yet stay listed because the server appends them through their own factories, and
 the `listed: false` on the 10 preset rows is a GROUP rule the server does not apply; here the four
-withheld names are `catalogue::UNLISTED` (`const UNLISTED: [&str; 4]`, `catalogue.rs:575`). The fifth withheld name,
+withheld names are `catalogue::UNLISTED` (`const UNLISTED: [&str; 4]`, `catalogue.rs:750`). The fifth withheld name,
 `threadDelete`, is the only name-level difference between the two tables, and it is NOT restated
 here: `README.md`'s "Tool catalogue" parity row (`README.md:223`) is the one place this crate states
 what it does with that name and why keeping it unported is an open port-owner decision.
@@ -761,6 +762,37 @@ what it does with that name and why keeping it unported is an open port-owner de
 table's. `execution` is `{scope: session_required | global, manual: true}` per the stage contract;
 TS spells the session scope `session_only`, which is the same gate under the contract's enum.
 `testFlaky` (the example harness) is not part of the shared catalogue and is not listed.
+
+### Dated 2026-12-20: R2 catalogue re-sync (nine rows) and R3 restore auto-seed
+
+**R2 — the catalogue re-sync.** `ENTRIES` went from `[Entry; 36]` to `[Entry; 45]`: the nine rows
+the 2026-11-27 mirror lacked were copied byte-for-byte off the CURRENT
+`packages/underload/harness/src/engine/core/tool-manifest.ts` — `knowledge` (order 95), `sleep`
+(145), `screenshot` (255), `browser` (256), `userClick` (257), `userType` (258), `canvas` (259),
+`userDraw` (260) and `userView` (261) — each slotted at its manifest `order` inside the Core block,
+so the published order stays "never sorted by name". None of the nine EXECUTES here (the browser
+sessions, the retained canvas scenes, the knowledge store and the run-waking timer are all unported
+runtimes): all nine joined `src/tools/mod.rs`'s `MISSING_CAPABILITY`, which is now 23 names, so each
+registers `Absent` — never seeded, never declared, `is_declared_with` false, and the LISTED rows
+carry the identical refusal sentence `dispatch` answers with. `tests/tools.rs`'s catalogue test pins
+the whole 41-name listed order, the new rows' group/visibility/tags and the enlarged
+missing-capability hint set; `tests/http_host.rs` pins the 41-row page. `threadDelete` stays
+unported (the port-owner decision) and `testFlaky` stays excluded. The reference-side factory counts
+in `README.md`'s parity row remain the 2026-11-14 measurement; the cross-package gateway pin
+(`packages/typecrate/services/tests/harness_gateway.rs`) was updated to the 41 LISTED rows as part
+of this change, and its `harness_gateway` suite passes.
+
+**R3 — restore auto-seed.** `restore_session` (`src/store/mod.rs`) now runs the create/reset
+full-toolbox seed as a UNION after its prune pass: the persisted enabled order keeps its leading
+slots and every live seeded name the record never mentioned is appended after it, trimmed from the
+END at `MAX_ENABLED_TOOLS`. A tool that became live after a document was written is therefore
+enabled in every session restored from it — the record's silence no longer hides a live tool. The
+seed itself carries every gate: withheld names, the deployment deny list, `Absent` rows, unconfigured
+environment rows (`search` keyless, `fetch` off) and denied created tools are all skipped, and
+`sync_created_enabled` re-derives the created mirrors after the append. `tests/discovery.rs` pins
+both halves: `a_restore_seeds_live_tools_the_persisted_record_never_named` (union order and the call
+axis) and `a_restore_seed_honors_withheld_denied_absent_and_unconfigured_names` (the gates), and the
+three pre-existing prune-only restore tests were re-pinned to the union outcome.
 
 ### Dated 2026-11-15: four rows were hand-edited, and they now describe behaviour this crate lacks
 
@@ -775,7 +807,7 @@ prose mirror true: `agentResult`, `delegate`, `threadSend` (description AND `par
 `threadList`. PROSE ONLY - no row added or removed, and the pinned shape is unchanged
 (`ENTRIES: [Entry; 36]` at `catalogue.rs:103`, `const UNLISTED: [&str; 4]` at `:563`, 36 `name:`
 rows, 32 LISTED at the gateway). The edit was HAND-WRITTEN because the generator the section above
-names (`Temp/typecrate-harness/t4/generate-catalogue.mjs`) is not a checked-in artifact, so
+names (`Temp/typecrate-harness/t4/generate-catalogue.ts`) is not a checked-in artifact, so
 regeneration is not an available route (the same fact issue 0035 records).
 
 **What this crate still does NOT model, stated so nobody reads the rows as a spec of this runtime:**
@@ -2907,8 +2939,10 @@ THE SEED IS THE SERVER POSTURE (`Store::seed_discovered_tools`, `src/store/tools
 session starts with every executable searchable registration in registration order (catalogue order,
 then created order), minus the deployment deny and the conversation switch, capped at 32. This is the
 reference's `enableAllTools: true`; it is why a fresh toolbox row reads `origin: discovered`. A reset
-forgets the switch and re-runs the seed (`src/store/session.rs:578-584`). A restore does NOT seed: it
-restores the persisted order, then prunes (`SessionState::prune_discovered`).
+forgets the switch and re-runs the seed (`src/store/session.rs:578-584`). A restore seeds too, as a
+UNION (R3, 2026-12-20): it restores the persisted order, prunes (`SessionState::prune_discovered`),
+then appends every live seeded name the record never mentioned, trimmed from the end at the cap -
+see the dated 2026-12-20 section above.
 
 THE SWITCH KERNEL (`apply_tool_switch`, `src/store/tools.rs:1004-1063`): PATCH `enabled` is accepted
 for EVERY registered name, core included, with NO `protected` 403 and NO idle gate. A searchable name
@@ -2966,8 +3000,9 @@ PERSISTENCE is additive to the v1 envelope (`SessionState::durable_record`,
 Restore reads `core.discovery.enabled` as an ordered string array and unions
 `core.discovery.withheld` with `core.disabledTools` (`restore_discovered_tools` /
 `restore_withheld_tools`, `src/store/mod.rs:3021-3069`). A missing member, or the pre-T14 boolean
-`enabled`, restores as empty ("no discovery recorded"); a create then seeds and a restored session
-stays empty until it discovers, the reference's own pre-feature rule. `prune_discovered`
+`enabled`, restores as empty ("no discovery recorded"); a create then seeds, and since R3 (2026-12-20)
+a restore runs the same union seed after its prune, so a pre-feature snapshot comes back with the
+full toolbox. `prune_discovered`
 (`src/store/mod.rs:1996-2018`) then drops duplicates, core/pending-only names, vanished and
 removed-created registrations and withheld names, and trims to 32 preserving the newest leading
 entries. `sync_created_enabled` re-derives each created tool's persisted `enabled` mirror from the one

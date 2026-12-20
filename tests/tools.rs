@@ -345,15 +345,64 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
 
     assert_eq!(
         rows.len(),
-        32,
-        "every LISTED runtime, preset, harness and web row: the 36 generated rows minus the four \
-         `listed: false` rows this table carries (`tool-manifest.ts:1446, 2265, 2379, 2410`) - TS \
-         withholds FIVE runtime names with that flag, the fifth being `threadDelete` (`:2219`), \
-         which has no row here at all"
+        41,
+        "every LISTED runtime, preset, harness and web row: the 45 generated rows minus the four \
+         `listed: false` rows this table carries - TS withholds FIVE runtime names with that flag, \
+         the fifth being `threadDelete`, which has no row here at all"
     );
-    assert_eq!(names.len(), 32);
+    assert_eq!(names.len(), 41);
     assert_eq!(rows[0].name, "toolRegistry");
     assert_eq!(names[0], "toolRegistry");
+
+    // R2 (2026-12-20): the WHOLE listed table in published order - the nine re-synced rows slotted
+    // at their manifest `order` (knowledge 95, sleep 145, screenshot 255, browser 256, userClick
+    // 257, userType 258, canvas 259, userDraw 260, userView 261) and the four withheld names gone.
+    assert_eq!(
+        names,
+        vec![
+            "toolRegistry",
+            "toolRequest",
+            "toolList",
+            "toolManage",
+            "toolCreate",
+            "records",
+            "tasks",
+            "profiles",
+            "chapters",
+            "locations",
+            "knowledge",
+            "agentManage",
+            "agentResult",
+            "delegate",
+            "threadFork",
+            "actionRequest",
+            "sleep",
+            "screenshot",
+            "browser",
+            "userClick",
+            "userType",
+            "canvas",
+            "userDraw",
+            "userView",
+            "syntax",
+            "read",
+            "write",
+            "edit",
+            "files",
+            "glob",
+            "grep",
+            "shell",
+            "gitDiff",
+            "download",
+            "timeNow",
+            "textCount",
+            "diceRoll",
+            "noteSearch",
+            "textSummarize",
+            "search",
+            "fetch",
+        ]
+    );
 
     // T7b: the unlisted runtime names are absent from the listing. The first four ARE rows in
     // `ENTRIES` and are withheld by `catalogue::UNLISTED`; `threadDelete` is the fifth name the
@@ -389,16 +438,33 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
     assert_eq!(group_of("search"), "Web search");
     assert_eq!(group_of("fetch"), "Web fetch");
 
-    // Session binding follows the SERVER rule (`harnesses/core.ts:87`).
+    // Session binding follows the SERVER rule (`harnesses/core.ts:87`). The R2 re-sync's two
+    // non-session core rows are the exception the manifest itself states: `sleep` declares no
+    // `sessionBound` and `screenshot` declares `sessionBound: false` (the render needs no session),
+    // so every OTHER core row is session-bound.
     assert!(
         rows.iter()
             .filter(|row| row.group == "Core tools")
+            .filter(|row| row.name != "sleep" && row.name != "screenshot")
             .all(|row| row.session_bound)
     );
     assert!(
         rows.iter()
             .filter(|row| matches!(row.group.as_str(), "Package presets" | "Harness tools"))
             .all(|row| !row.session_bound)
+    );
+    assert!(
+        !rows
+            .iter()
+            .find(|row| row.name == "sleep")
+            .expect("the sleep row")
+            .session_bound
+            && !rows
+                .iter()
+                .find(|row| row.name == "screenshot")
+                .expect("the screenshot row")
+                .session_bound,
+        "the two manifest rows that declare no live session mirror it"
     );
 
     // A4: every core row states `available`, and the HINT is now the honest half. An executable core
@@ -480,10 +546,19 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
             "profiles",
             "chapters",
             "locations",
+            "knowledge",
             "agentManage",
             "agentResult",
             "delegate",
             "threadFork",
+            "sleep",
+            "screenshot",
+            "browser",
+            "userClick",
+            "userType",
+            "canvas",
+            "userDraw",
+            "userView",
         ],
         "the catalogued-only rows in listing order - and only they - advertise the missing capability"
     );
@@ -534,6 +609,36 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
         vec!["files", "grep", "search", "content", "regex", "filesystem"]
     );
     assert_eq!(tags("shell"), vec!["shell", "command", "process"]);
+
+    // R2 (2026-12-20): every re-synced row is a Core-group SEARCHABLE row, and the two capability
+    // families state their manifest tags (the pins `knowledge.md`'s catalogue section describes).
+    for name in [
+        "knowledge",
+        "sleep",
+        "screenshot",
+        "browser",
+        "userClick",
+        "userType",
+        "canvas",
+        "userDraw",
+        "userView",
+    ] {
+        assert_eq!(group_of(name), "Core tools", "{name} is a runtime row");
+        assert_eq!(visibility(name), ToolVisibility::Searchable, "{name}");
+    }
+
+    assert_eq!(
+        tags("canvas"),
+        vec![
+            "canvas", "draw", "paint", "sketch", "diagram", "surface", "instance", "open", "visual"
+        ]
+    );
+    assert_eq!(
+        tags("sleep"),
+        vec![
+            "sleep", "wait", "delay", "timer", "pause", "seconds", "time"
+        ]
+    );
 }
 
 /// A4: the row a client reads and the call the client makes must tell ONE story.
