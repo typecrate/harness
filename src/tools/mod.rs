@@ -34,25 +34,50 @@
 //! THE LIVE INVENTORY IS WHAT THIS BUILD REGISTERS (T15-F3). [`registration_of`] answers
 //! `Live`/`Unconfigured`/`Absent`, and `ToolRuntime::is_registered` carries that gate to the
 //! server seed and the `toolRequest` pool. A `MISSING_CAPABILITY` name is ABSENT (the management
-//! inventory omits it and a call answers "not registered"); the keyless `search` row and a disabled
-//! `fetch` row are UNCONFIGURED (kept, with their availability state and `enabled: false`).
+//! inventory omits it and a call answers "not registered"); a disabled `fetch` row (or a synthetic
+//! `Options` with no browser/canvas posture) is UNCONFIGURED (kept with `enabled: false`).
+//! `search` is Live and core by default; a missing provider key is an invocation-time error.
 //!
 //! PATHS ARE UNSANDBOXED ON PURPOSE: the TS tools run with the server process's
 //! permissions, and a workspace agent legitimately reads an absolute path outside the
 //! session's `cwd`. What IS refused is what no filesystem accepts: an empty path and a
 //! NUL byte.
 
+pub mod agent_manage;
+pub mod agent_result;
+pub mod browser;
+pub mod browser_tool;
+pub mod canvas;
 pub mod catalogue;
+pub mod chapters;
 pub mod command;
+pub mod delegate;
 pub mod discovery;
 pub mod files;
+pub mod fit;
 pub mod inspect;
+pub mod knowledge;
+pub mod locations;
 pub mod manage;
+pub mod profiles;
+pub mod records;
 pub mod result;
+pub mod screenshot;
 pub mod settings;
+pub mod sleep;
 pub mod ssrf;
+pub mod surface;
 pub mod syntax;
+pub mod tasks;
 pub mod text;
+pub mod thread_delete;
+pub mod thread_fork;
+pub mod thread_list;
+pub mod thread_read;
+pub mod thread_regex;
+pub mod thread_send;
+pub mod user_click;
+pub mod user_type;
 pub mod validate;
 pub mod web;
 
@@ -82,17 +107,132 @@ pub const CORE_TOOL_SESSION_HINT: &str =
     "Runs inside a session harness: send a sessionId with the call.";
 /// `harnesses/websearch.ts:33` `WEBSEARCH_ENVIRONMENT` (names, never values).
 pub const WEBSEARCH_ENVIRONMENT: [&str; 3] = web::SEARCH_ENVIRONMENT;
-/// `harnesses/websearch.ts:38` `WEBSEARCH_UNCONFIGURED_HINT`.
+/// The enabled search row's invocation-time answer when no provider key exists.
 pub const WEBSEARCH_UNCONFIGURED_HINT: &str = web::WEBSEARCH_UNCONFIGURED_HINT;
 /// `harnesses/webfetch.ts:40` `WEBFETCH_ENVIRONMENT`.
 pub const WEBFETCH_ENVIRONMENT: [&str; 2] = ["EXA_API_KEY", "LINKUP_API_KEY"];
 /// `harnesses/webfetch.ts:44` `WEBFETCH_UNCONFIGURED_HINT`.
 pub const WEBFETCH_UNCONFIGURED_HINT: &str = "Web fetch is not enabled on this server. Set `webfetch: true` (optionally with EXA_API_KEY or LINKUP_API_KEY for a hosted provider) and restart the harness server; the native provider needs no key.";
+/// The dependency hint used when a caller supplies no browser posture. The `screenshot` row's hint
+/// AND its dispatch refusal are this one string.
+pub const BROWSER_UNCONFIGURED_HINT: &str = screenshot::BROWSER_UNCONFIGURED_HINT;
+
+/// The four catalogue rows whose registration and availability are the DEPLOYMENT's canvas
+/// posture (`activation: 'canvas'` in the TS registration literals): the three rows of the
+/// canvas family (W11/T22). ONE list, so the registration gate and the availability
+/// branch can never disagree about which rows the posture decides.
+pub const CANVAS_ROWS: [&str; 3] = ["canvas", "userDraw", "userView"];
+
+/// The canvas family's unconfigured hint (the A4 discipline: the row's hint AND the
+/// dispatch refusal are one string), adapted to the Rust env surface.
+pub const CANVAS_UNCONFIGURED_HINT: &str = canvas::CANVAS_UNCONFIGURED_HINT;
+/// The canvas family's enabled hint.
+pub const CANVAS_ENABLED_HINT: &str = canvas::CANVAS_ENABLED_HINT;
+/// `userView`'s engine-posture hint: the look door's availability composes the canvas posture
+/// with the renderer's launch target (see [`canvas_engine_configured`]).
+pub const CANVAS_VIEW_UNCONFIGURED_HINT: &str = canvas::CANVAS_VIEW_UNCONFIGURED_HINT;
+
+/// The four catalogue rows whose registration and availability are the DEPLOYMENT's browser
+/// posture (`activation: 'browser'` in the TS registration literals): `screenshot` (W3) and
+/// the three instance rows (W4). ONE list, so the registration gate and the availability
+/// branch can never disagree about which rows the posture decides.
+pub const BROWSER_ROWS: [&str; 4] = ["screenshot", "browser", "userClick", "userType"];
+
+/// `toolCancel.tool.ts:13` `TOOL_CANCEL_NAME` — the one spelling of the control, shared
+/// by the launch-round intercept (`src/turn.rs`) and the declaration window.
+pub const TOOL_CANCEL_NAME: &str = "toolCancel";
+
+/// The baseline entry's own throw (`toolCancel.tool.ts:88-92`): the registry-level door
+/// carries it verbatim, because the control belongs to the OWNING RUN's launch round
+/// (`src/turn.rs`'s intercept) and a manual/registry call has no run to release from.
+pub const TOOL_CANCEL_BASELINE_THROW: &str = "toolCancel requires the harness run that owns the pending call; call it from a model tool call.";
+
+/// The model-facing DECLARATION of `toolCancel` for the pending-only window (W5b-ii):
+/// the catalogue row's canonical text plus the reserved `async` switch advertised on the
+/// copy ONLY (`offerDeclarations`, `harness.ts:8027-8043` — the switch is INERT on this
+/// row: the control answers inline and never schedules). `None` when the catalogue row
+/// is gone or its schema will not parse, which cannot happen on a generated table.
+#[must_use]
+pub fn pending_cancel_declaration() -> Option<(String, Option<Value>)> {
+    let entry = catalogue::find("toolCancel")?;
+    let mut parameters = serde_json::from_str::<Value>(entry.parameters_json).ok()?;
+
+    // `withToolAsyncSwitch` (`core/tool.ts`): the reserved per-call key is added to the
+    // model-facing copy and never to `definition.parameters` — a second property there
+    // would break the single-property rule. The row does not declare `async` itself, so
+    // the insert is unconditional in practice; `entry` guards a hand-edited table.
+    if let Some(properties) = parameters
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        properties
+            .entry("async".to_owned())
+            .or_insert_with(|| json!({ "type": "boolean" }));
+    }
+
+    Some((entry.description.to_owned(), Some(parameters)))
+}
+
+/// THE DECLARED BACKGROUND MODE OF EACH CATALOGUE NAME (W5b-i side-table).
+///
+/// TS carries the mode ON the definition (`tool({ mode })`, `effectiveToolMode`,
+/// `harness.ts:2268-2269`); this crate's generated [`catalogue::Entry`] rows carry no mode
+/// field and the catalogue/contract files are frozen for this wave, so the mode lives HERE:
+/// a name-to-mode side-table the turn loop's mode precedence (step 2,
+/// `harness.ts:13424-13427`) reads through [`declared_tool_mode`]. An explicit per-call
+/// `async` switch (step 1) still beats everything, and `DEFAULT_TOOL_MODE` ('sync') is the
+/// answer for every name the table does not list.
+///
+/// EVERY EXECUTABLE TOOL IN THIS BUILD IS SYNC, with the TWO declared-async exceptions W7/W7b
+/// flipped: `delegate` registers with mode 'async' (`delegate.tool.ts` `registration` — a
+/// delegation is a whole child run, so the parent must stay free and the completion triggers
+/// its own turn), and `threadFork` joins the table in W7b (`threadFork.tool.ts:133`
+/// `mode: 'async'` — the branch is detached background work whose completion wakes the
+/// requester, and a fork must never hold its origin's batch: the ONE route into the sync
+/// group is an explicit per-call `async: false`, which the launch round's mode precedence
+/// reads before this table). A sync name is its absence, and `declared_tool_mode("sleep")`
+/// answering `false` IS the registration. The table is the only carrier that changes, never
+/// `catalogue.rs` or `contract.rs`.
+///
+/// THE LONE-DELEGATE REFINEMENT reads this same table as its baseline marker (TS's
+/// `rankProjectedDefinitions.has(definition)`, `harness.ts:13432-13440`): a name the side table
+/// lists is a BASELINE row, and the launch round's step-3 refinement may flip a LONE async-resolving
+/// `delegate` call to sync (`src/turn.rs`'s mode precedence). The refinement is delegate-NAMED
+/// (`harness.ts:13436-13440` checks the call's name), so a lone `threadFork` is never flipped —
+/// a branch is the one background shape whose whole point is that the requester keeps running.
+pub(crate) static DECLARED_ASYNC_TOOLS: &[&str] = &["delegate", "threadFork"];
+
+/// Step 2 of the mode precedence: the mode a name's DECLARATION carries, `false` (sync)
+/// for every name this build executes. A name that is not registered answers `false` too —
+/// an unknown name never reaches the scheduler (the launch gate answers it inline), and
+/// the honest default is the crate-wide one.
+#[must_use]
+pub(crate) fn declared_tool_mode(name: &str) -> bool {
+    DECLARED_ASYNC_TOOLS.contains(&name)
+}
+
+/// Whether the name's declared schema OWNS an `async` property (`readCallAsyncSwitch`'s
+/// definition check, `harness.ts:1294`): when it does, the reserved per-call switch yields
+/// to the tool's own argument and the launch loop reads "no switch". Tolerant — an
+/// unparseable schema owns nothing, the same posture as every other schema read here.
+#[must_use]
+pub(crate) fn tool_declares_async_parameter(name: &str) -> bool {
+    let Some(entry) = catalogue::find(name) else {
+        return false;
+    };
+
+    serde_json::from_str::<Value>(entry.parameters_json).is_ok_and(|schema| {
+        schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|properties| properties.contains_key("async"))
+    })
+}
 
 /// The catalogue rows this build lists but cannot execute, each with the capability the
 /// model is missing (`knowledge.md` "Catalogued-only tools").
 ///
-/// The first fourteen are ALL session-scoped: every one of them mutates or reads the live
+/// The first thirteen are ALL session-scoped: every one of them mutates or reads the live
 /// registry, a per-session record store, the agent roster, or another conversation - none of
 /// which the tool-runtime seam reaches. A created tool's body is the same story (`T3` registers
 /// declarations, it cannot compile a body).
@@ -100,11 +240,68 @@ pub const WEBFETCH_UNCONFIGURED_HINT: &str = "Web fetch is not enabled on this s
 /// R2 (2026-12-20) added the nine rows the catalogue re-sync brought in: `knowledge` and
 /// `sleep` (joined the manifest on 2026-11-27) and the seven browser/canvas rows the
 /// underload harness grew 2026-11-28/29/30 (`screenshot`, `browser`, `userClick`, `userType`,
-/// `canvas`, `userDraw`, `userView`). None has a Rust runtime here - the browser sessions, the
-/// retained canvas scenes and the run-waking timer are all ports this build has not made - so
-/// each is registered ABSENT exactly like the fourteen: never seeded, never declared, and the
-/// LISTED rows carry the same refusal sentence `dispatch` answers with.
-const MISSING_CAPABILITY: [(&str, &str); 23] = [
+/// `canvas`, `userDraw`, `userView`). None has a Rust runtime here - the canvas scenes and the
+/// run-waking timer are all ports this build has not made - so each is registered ABSENT
+/// exactly like the fourteen: never seeded, never declared, and the LISTED rows carry the same
+/// refusal sentence `dispatch` answers with.
+///
+/// W3 (2026-12-20) REMOVED `screenshot` from this list: the browser engine landed and the row
+/// is now Live when `Options.browser` is present, Unconfigured (with the browser hint) when it
+/// is not. W4 (2026-12-20) REMOVED the other three browser rows (`browser`, `userClick`,
+/// `userType`) the same way — the instance registry, the interaction verbs and the three doors
+/// landed; the canvas rows (`canvas`, `userDraw`, `userView`) stay Absent until the canvas wave.
+///
+/// W5b-ii (2026-12-20) REMOVED `toolCancel` and `sleep`: the turn-loop scheduler landed
+/// (`src/scheduler.rs`, W5b-i), so the cancellation control now has the board it releases
+/// and the run-waking timer has its runtime. `toolCancel` answers from the owning run's
+/// launch-round intercept (`src/turn.rs`; the registry-level dispatch arm carries the
+/// baseline entry's throw), and `sleep` is the sync-mode door in `src/tools/sleep.rs`.
+///
+/// W6/T14 (2026-12-20) REMOVED `agentManage` and `agentResult`: the invocation ledger landed
+/// (`src/store/session.rs` — the ring, its hooks in the turn loop and its durable
+/// `core.agentResults` half), so both session-bound doors are Live and answer through the
+/// `AgentRuns` seam their catalogue rows are session-bound to.
+///
+/// W7/T15 (2026-12-21) REMOVED `delegate`: the nested-run host landed (`src/tools/delegate.rs` +
+/// `store/turns.rs`'s `SessionDelegationHost`), so the delegation door is Live. It is declared
+/// iff the session's roster declares delegation (the `ToolPolicy::subagents` non-empty, the
+/// `ranks_declare_delegation` posture) and refused with the rank rule's own wording otherwise.
+///
+/// W7b/T16 (2026-12-21) REMOVED `threadFork`: the branch runtime landed (`src/tools/thread_fork.rs`,
+/// `store/turns.rs`'s `begin_branch`/`await_branch` and `src/turn.rs`'s fork control arm), so the
+/// fork door is Live and declared ASYNC (`DECLARED_ASYNC_TOOLS`): the branch is detached background
+/// work, and the ONLY route into a sync batch is an explicit per-call `async: false`.
+///
+/// W8/T17 (2026-12-21) REMOVED `threadRead` and `threadList`: the thread-record vocabulary landed
+/// (`src/store/threads.rs`'s roster/family/address resolver, the record's `stopReason`/`epoch`/
+/// `inactive` fields and the turn loop's terminalization writers), so both read doors are Live and
+/// answer through the `AgentRuns` seam their session-bound rows ride (`src/tools/thread_list.rs`,
+/// `src/tools/thread_read.rs`).
+///
+/// W8b/T18 (2026-12-21) REMOVED `threadSend` AND LANDED `threadDelete` — the write runtime
+/// (`src/store/threads.rs`: the ordered delivery chain, the soft-delete writer, the invocation
+/// hiding and the retire-oldest cap), the two doors (`src/tools/thread_send.rs`,
+/// `src/tools/thread_delete.rs`) and the 46th catalogue row (`threadDelete`, the first legitimate
+/// `catalogue.rs` addition of the migration — `UNLISTED` gains its fifth member). `threadDelete`
+/// was never ON this list before: it was unported entirely, so the removal reads as a straight
+/// drop with the one addition the wave's own row made executable on arrival.
+///
+/// W9a/T19 (2026-12-21) REMOVED `records`, `profiles`, `chapters` AND `locations`: the record
+/// engine landed (`src/store/records.rs` — the whole store per session: the four built-in
+/// collections plus `define`d ones, the ONE id counter, the per-collection change windows,
+/// CAS/`mergeDisjoint`, the byte budgets and the delivery clamp), so the four doors are Live
+/// and answer through the `AgentRuns` seam (`src/tools/{records,profiles,chapters,locations}.rs`).
+/// W10/T21 (2026-12-21) REMOVED `knowledge`: the deployment-scoped knowledge base landed
+/// (`src/store/knowledge.rs` — the engine, the `<root>/harness/knowledge/` file store and the
+/// `Store`-mounted base), so the door is Live and answers through the `AgentRuns` seam
+/// (`src/tools/knowledge.rs`) — the same seam the record family rides. Five remain.
+///
+/// W11/T22 (2026-12-21) REMOVED `canvas`, `userDraw` AND `userView`: the canvas family
+/// landed (`src/tools/canvas/**` — the scene model, the SVG projection, the per-session
+/// registry, the renderer seam and the three doors), so all three rows are Live when
+/// `Options.canvas` is present and Unconfigured (with the env-naming hint) when it is not
+/// — the browser family's gated-row pattern. TWO remain: the staged pair.
+const MISSING_CAPABILITY: [(&str, &str); 2] = [
     (
         "toolRegistry",
         "compiling and registering a tool from editable source (the runtime compiler)",
@@ -113,48 +310,6 @@ const MISSING_CAPABILITY: [(&str, &str); 23] = [
         "toolCreate",
         "authoring a new tool body at runtime (the runtime compiler)",
     ),
-    ("records", "the session record store"),
-    ("profiles", "the session profile record store"),
-    ("chapters", "the session chapter record store"),
-    ("locations", "the session location record store"),
-    (
-        "agentManage",
-        "the live agent roster this session runs against",
-    ),
-    (
-        "agentResult",
-        "the agent result registry a finished run publishes",
-    ),
-    ("delegate", "nested agent runs (the delegation runtime)"),
-    ("threadFork", "conversation forks (the branch runtime)"),
-    (
-        "toolCancel",
-        "the background tool scheduler a cancellation would release",
-    ),
-    (
-        "threadSend",
-        "cross-conversation messaging (the thread runtime)",
-    ),
-    (
-        "threadRead",
-        "another conversation's transcript (the thread runtime)",
-    ),
-    (
-        "threadList",
-        "the session's conversation roster (the thread runtime)",
-    ),
-    ("knowledge", "the cross-session knowledge article store"),
-    ("sleep", "the run-waking timer (the sleep runtime)"),
-    (
-        "screenshot",
-        "the headless browser renderer (page snapshots)",
-    ),
-    ("browser", "the live browser session runtime"),
-    ("userClick", "the live browser page's input runtime"),
-    ("userType", "the live browser page's input runtime"),
-    ("canvas", "the retained canvas drawing runtime"),
-    ("userDraw", "the live canvas's draw runtime"),
-    ("userView", "the live canvas's render runtime"),
 ];
 
 /// The capability one catalogued-only row is missing, or `None` when this build can execute the name.
@@ -195,9 +350,9 @@ pub fn missing_capability_hint(name: &str) -> Option<String> {
 pub enum Registration {
     /// Executable here and configured (or unconditional): underload would have registered it.
     Live,
-    /// Deliberately LISTED but unusable until its provider is configured (`search` without a
-    /// credential, `fetch` when the deployment switched it off). The toolbox keeps the row and
-    /// states its availability; the management inventory keeps it too, but never calls it enabled.
+    /// Deliberately LISTED but unusable until its supplied posture changes (`fetch` when switched
+    /// off, or a synthetic caller-owned `Options` with no browser/canvas posture). The toolbox
+    /// keeps the row and states its availability; management keeps it too but never calls it enabled.
     Unconfigured,
     /// Never registered in this build because the capability is missing (`MISSING_CAPABILITY`).
     /// The live inventory omits it and `toolManage details/source` answer "not registered" - the
@@ -215,18 +370,42 @@ pub fn registration_of(options: &Options, entry: &Entry) -> Registration {
         return Registration::Absent;
     }
 
-    // The two environment rows are REGISTERED only when their provider exists
-    // (`harnesses/index.ts:195-218` only adds them when configured). This build keeps their
-    // catalogue rows visible so the Tools pane can say why, but they are not callable.
-    if entry.group == Group::WebSearch && !options.web_keys.has_search_key() {
-        return Registration::Unconfigured;
-    }
-
+    // Search is registered independently of its optional provider key. A keyless server still
+    // offers the tool; `web::search` reports the missing dependency at invocation time. `fetch`
+    // keeps its explicit deployment switch.
     if entry.group == Group::WebFetch && !options.fetch_enabled {
         return Registration::Unconfigured;
     }
 
+    // THE BROWSER ROWS (W3/W4): production always supplies `Options.browser`; `None` is a
+    // synthetic/library posture or an unusable dependency setting. A missing binary remains an
+    // invocation-time dependency error and does not unregister the row.
+    if BROWSER_ROWS.contains(&entry.name) && options.browser.is_none() {
+        return Registration::Unconfigured;
+    }
+
+    // THE CANVAS ROWS (W11/T22): production always supplies `Options.canvas`; `None` is a
+    // synthetic/library posture or an unusable dependency setting. `userView` availability still
+    // composes that posture with the renderer launch target ([`canvas_engine_configured`]).
+    if CANVAS_ROWS.contains(&entry.name) && options.canvas.is_none() {
+        return Registration::Unconfigured;
+    }
+
     Registration::Live
+}
+
+/// Whether the canvas renderer's engine is launchable from this deployment's posture: a
+/// launch target on the canvas posture (endpoint or executable — a canvas-only
+/// deployment points at a running Chromium), OR the deployment's own browser posture
+/// (the same machine the renderer's spine auto-detects on). Checked SYNCHRONOUSLY — the
+/// engine itself launches nothing until the first `userView` render.
+#[must_use]
+pub fn canvas_engine_configured(options: &Options) -> bool {
+    options
+        .canvas
+        .as_ref()
+        .is_some_and(|canvas| canvas.endpoint.is_some() || canvas.executable.is_some())
+        || options.browser.is_some()
 }
 
 /// The model-facing description of a catalogue row: the canonical metadata text, plus the host's
@@ -288,6 +467,22 @@ pub struct Options {
     /// session's very next declaration without a rebuild (`harness.ts` "THREE consumers, one
     /// predicate").
     pub tool_settings: ToolSettings,
+    /// The browser dependency posture (T10/W2): production constructs it from the remaining
+    /// `HARNESS_BROWSER_*` settings; executable/endpoint are optional. `None` is a synthetic/library
+    /// posture. The tool waves consume it through
+    /// [`crate::tools::browser`]: W3's `screenshot` arm reads it for the capture posture,
+    /// W4's four browser rows gate on it (`BROWSER_ROWS`), and the `ToolRegistry` builds
+    /// its per-session browser host map ([`crate::tools::browser::BrowserHostMap`], W4b)
+    /// from it when present.
+    pub browser: Option<crate::config::BrowserOptions>,
+    /// The canvas dependency posture (T22/W11): production constructs it from the remaining
+    /// `HARNESS_CANVAS_*` settings; launch target is optional. `None` is a synthetic/library
+    /// posture. The three canvas rows gate on
+    /// it (`CANVAS_ROWS`), and the `ToolRegistry` builds its per-session canvas registry
+    /// map ([`crate::tools::canvas::CanvasHostMap`], the W4b precedent) from it when
+    /// present. A canvas-only deployment points the renderer at a running Chromium
+    /// through the posture's `endpoint`/`executable`; the W2 launch spine is reused.
+    pub canvas: Option<crate::config::CanvasOptions>,
 }
 
 impl Default for Options {
@@ -298,6 +493,8 @@ impl Default for Options {
             fetch_enabled: true,
             downloads_root: None,
             tool_settings: ToolSettings::default(),
+            browser: crate::config::BrowserOptions::from_environment(),
+            canvas: crate::config::CanvasOptions::from_environment(),
         }
     }
 }
@@ -309,11 +506,29 @@ pub struct ToolRegistry {
     /// call; pooling is the Rust equivalent of the keep-alive the TS runtime gets from
     /// Node's global agent).
     client: reqwest::Client,
+    /// The browser host map the four browser rows drive (W4/W4b): `Some` exactly when
+    /// `options.browser` is present (or a caller hands a map to
+    /// [`ToolRegistry::with_browser_hosts`]) — the same condition that keeps the four
+    /// browser rows registered. The map owns the deployment-global one-shot pool PLUS one
+    /// instance registry PER SESSION (TS `createBrowserInstanceRegistry` per harness): the
+    /// dispatch arms resolve the CALLING session's registry from `ToolExecCtx.session_id`,
+    /// and the store wires each session's tool contexts to its registry-bound host. `None`
+    /// is the zero-behaviour-change posture: no map, no launcher, nothing constructed. The
+    /// doors are generic over the launcher, so the stub-backed tests drive their bodies
+    /// directly.
+    browser_hosts: Option<Arc<browser::BrowserHostMap>>,
+    /// The per-session canvas registry map (W11/T22, the W4b precedent): `Some` exactly
+    /// when `options.canvas` is present (or a caller hands a map to
+    /// [`ToolRegistry::with_canvas_hosts`]) — the same condition that keeps the three
+    /// canvas rows registered. The dispatch's canvas arms resolve the CALLING session's
+    /// registry from it; the store wires the session-delete disposal hook to it. `None`
+    /// is the zero-behaviour-change posture: no map, nothing constructed.
+    canvas_hosts: Option<Arc<canvas::CanvasHostMap>>,
 }
 
 impl Default for ToolRegistry {
     fn default() -> Self {
-        Self::new_inner(Options::default())
+        Self::new_inner(Options::default(), None, None)
     }
 }
 
@@ -322,7 +537,7 @@ impl ToolRegistry {
     /// websearch/webfetch entry).
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self::new_inner(Options::default()))
+        Arc::new(Self::new_inner(Options::default(), None, None))
     }
 
     /// A registry with the credentials and the `fetch` switch named by the caller - the
@@ -330,19 +545,97 @@ impl ToolRegistry {
     /// environment" is a rule a library cannot enforce by itself.
     #[must_use]
     pub fn with_options(options: Options) -> Arc<Self> {
-        Arc::new(Self::new_inner(options))
+        Arc::new(Self::new_inner(options, None, None))
+    }
+
+    /// A registry whose browser host map is the CALLER'S (W4b's test seam and any host
+    /// that brings its own seams): `Some(map)` replaces the internal production build, so
+    /// the dispatch's instance arms and the store-wired hosts run over scripted launcher/
+    /// engine seams. The registration gate stays [`Options::browser`]'s — a map without
+    /// the posture keeps the four rows Unconfigured, exactly as before.
+    #[must_use]
+    pub fn with_browser_hosts(
+        options: Options,
+        browser_hosts: Option<Arc<browser::BrowserHostMap>>,
+    ) -> Arc<Self> {
+        Arc::new(Self::new_inner(options, browser_hosts, None))
+    }
+
+    /// The browser host map this registry dispatches through (W4b), for the runtime build
+    /// to hand the store (`Store::set_browser_hosts`): ONE map, so the dispatch's per-
+    /// session registry resolution and the store's per-session host wiring are the same
+    /// registries. `None` is the no-browser posture.
+    #[must_use]
+    pub fn browser_hosts(&self) -> Option<&Arc<browser::BrowserHostMap>> {
+        self.browser_hosts.as_ref()
+    }
+
+    /// A registry whose canvas registry map is the CALLER'S (W11's test seam and any host
+    /// that brings its own seams): `Some(map)` replaces the internal production build, so
+    /// the dispatch's canvas arms run over a scripted renderer. The registration gate stays
+    /// [`Options::canvas`]'s — a map without the posture keeps the three rows
+    /// Unconfigured, exactly as before.
+    #[must_use]
+    pub fn with_canvas_hosts(
+        options: Options,
+        canvas_hosts: Option<Arc<canvas::CanvasHostMap>>,
+    ) -> Arc<Self> {
+        Arc::new(Self::new_inner(options, None, canvas_hosts))
+    }
+
+    /// The canvas registry map this registry dispatches through (W11), for the runtime
+    /// build to hand the store (`Store::set_canvas_hosts`) — the session-delete disposal
+    /// hook and the dispatch's canvas arms are the same registries. `None` is the
+    /// no-canvas posture.
+    #[must_use]
+    pub fn canvas_hosts(&self) -> Option<&Arc<canvas::CanvasHostMap>> {
+        self.canvas_hosts.as_ref()
     }
 
     /// The shared construction path: one HTTP client with a connect timeout, so a dead
-    /// provider cannot park a turn indefinitely.
-    fn new_inner(options: Options) -> Self {
+    /// provider cannot park a turn indefinitely. `browser_hosts` is the caller's map
+    /// ([`ToolRegistry::with_browser_hosts`], the W4b test seam); `None` builds the
+    /// production map from `options.browser`. `canvas_hosts` is the W11 analogue.
+    fn new_inner(
+        options: Options,
+        browser_hosts: Option<Arc<browser::BrowserHostMap>>,
+        canvas_hosts: Option<Arc<canvas::CanvasHostMap>>,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()
             .unwrap_or_default();
 
-        Self { options, client }
+        // THE BROWSER HOST MAP (W4/W4b): built from the SAME dependency posture the capture
+        // engine reads. Production always supplies it; construction launches nothing (a Chromium
+        // appears at the first `start`), so the synthetic absent posture pays nothing. THE CAP: `BrowserOptions` carries no `maxInstances` knob (the TS
+        // `BrowserToolConfiguration.maxInstances` default), so the engine's documented
+        // default (4) stands — reported as the wave's config drift.
+        let browser_hosts = browser_hosts.or_else(|| {
+            options
+                .browser
+                .as_ref()
+                .map(|browser| Arc::new(browser::BrowserHostMap::new(browser)))
+        });
+
+        // THE CANVAS REGISTRY MAP (W11/T22): built from the SAME posture the three rows gate on.
+        // Production always supplies it; construction launches nothing — each minted registry
+        // builds its default renderer lazily on its FIRST render — so the synthetic absent posture
+        // pays nothing.
+        let canvas_hosts = canvas_hosts.or_else(|| {
+            options
+                .canvas
+                .as_ref()
+                .map(|canvas| Arc::new(canvas::CanvasHostMap::new(canvas)))
+        });
+
+        Self {
+            options,
+            client,
+            browser_hosts,
+            canvas_hosts,
+        }
     }
 
     /// Whether the model is configured to summarize by delegation; carried so a later
@@ -387,8 +680,8 @@ impl ToolRegistry {
         }
     }
 
-    /// Every name this session may call: the always-declared core set, the two
-    /// environment rows this deployment configured, `delegate` when the harness has
+    /// Every name this session may call: the always-declared core set (including keyless
+    /// `search`), the explicitly enabled browser/canvas grants, `delegate` when the harness has
     /// subagents, and whatever the policy enables, declares, or created
     /// (`src/harness.ts`'s `declared()`, projected through [`ToolPolicy`]).
     #[must_use]
@@ -421,8 +714,8 @@ impl ToolRegistry {
     }
 
     /// The CORE rule alone, with no operator switch and no session membership: the bootstrap pair,
-    /// the core file tools, `delegate` when the roster spans ranks, and the two environment rows when
-    /// this deployment configured them (`toolbox.ts:188-238`).
+    /// the core file tools, keyless `search`, enabled `fetch`, and `delegate` when the roster spans
+    /// ranks (`toolbox.ts:188-238`, with this Rust build's default-on search refinement).
     ///
     /// Split out so the discovery port can answer the reference's `alreadyAvailable` from the same
     /// rule: `visibleCoreTools` does NOT consult the operator's deny list, so a denied core name must
@@ -490,22 +783,44 @@ fn is_core_configured_with(options: &Options, entry: &Entry, subagents: &[String
         return true;
     }
 
-    // `delegate` is declared only where the harness has subagents (`toolbox.ts:228-233`). It is still
-    // a catalogued-only row here (no nested-run runtime), so the capability filter above removes it;
-    // the gate is kept so a later delegation stage inherits the right rule.
+    // `delegate` is declared only where the harness has subagents (`toolbox.ts:228-233`). W7
+    // flipped the row: the nested-run runtime landed (`src/tools/delegate.rs`), so this gate IS
+    // the activation posture — a roster with a strictly-lower-ranked peer declares it (the live
+    // declaration carries the legal-targets enum, re-minted per request at
+    // `store/tools.rs`'s `declarations_for`), and a flat roster keeps it unregistered.
     if entry.name == crate::registry::presets::DELEGATE_TOOL_NAME {
         return !subagents.is_empty();
     }
 
-    // `search` needs a credential and `fetch` needs the deployment opt-in (`toolbox.ts:208`
-    // `CORE_ENVIRONMENT_TOOL_NAMES`: a keyless host is offline-safe).
+    // W8/T17: the thread READ doors are declared like the rest of the core set. TS activates the
+    // group lazily (`activation: 'threads'` — the first createThread registers, and "once
+    // registered they stay"), and in practice every session of this build holds conversations by
+    // the time a model asks (default conversations, delegated children, REST-created threads), so
+    // the per-request read needs no activation table — the brief's stated posture. W8b extended
+    // the rule to the WRITE pair: `threadSend`/`threadDelete` share the group's activation and
+    // visibility, and the runtime this wave landed gates every call on arrival.
+    if entry.name == "threadList"
+        || entry.name == "threadRead"
+        || entry.name == "threadSend"
+        || entry.name == "threadDelete"
+    {
+        return true;
+    }
+
+    // Search is core whether or not an optional provider key is present. The body performs the
+    // credential check at invocation and answers the existing provider instructions.
     if entry.name == "search" {
-        return options.web_keys.has_search_key();
+        return true;
     }
 
     if entry.name == "fetch" {
         return options.fetch_enabled;
     }
+
+    // W3: `screenshot` is SEARCHABLE, not core — unlike `fetch`/`search` it never rides a
+    // request's declarations by itself; the session reaches it through `toolRequest`/the seed.
+    // Its Live/Unconfigured decision is `registration_of`'s; the fallthrough `false` below is
+    // the whole declaration rule it needs.
 
     false
 }
@@ -517,39 +832,99 @@ fn is_core_configured_with(options: &Options, entry: &Entry, subagents: &[String
 #[must_use]
 pub fn availability_of(options: &Options, entry: &Entry) -> Option<ToolAvailability> {
     match entry.group {
-        Group::Core => Some(ToolAvailability {
-            state: ToolAvailabilityState::Available,
-            environment: None,
-            // A4: a name with no implementation says so, instead of borrowing the session-bound
-            // hint of a Core row that DOES run. `missing_capability_hint` is the same function
-            // `dispatch` refuses with, which is what keeps the two answers identical.
-            hint: Some(
-                missing_capability_hint(entry.name)
-                    .unwrap_or_else(|| CORE_TOOL_SESSION_HINT.to_owned()),
-            ),
-        }),
-        Group::WebSearch => Some(if options.web_keys.has_search_key() {
-            ToolAvailability {
+        Group::Core => {
+            // THE BROWSER ROWS (W3/W4): production always supplies the dependency posture and is
+            // Available with the unverified binary caveat. The Unconfigured branch is only a
+            // synthetic caller-owned no-options posture; its hint and dispatch refusal remain one
+            // string (`BROWSER_UNCONFIGURED_HINT`).
+            if BROWSER_ROWS.contains(&entry.name) {
+                // The remaining dependency settings exposed on the wire. The family enable switch
+                // was removed and is deliberately absent here.
+                let environment = Some(
+                    ["HARNESS_BROWSER_EXECUTABLE", "HARNESS_BROWSER_ENDPOINT"]
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect(),
+                );
+
+                return Some(if options.browser.is_some() {
+                    ToolAvailability {
+                        state: ToolAvailabilityState::Available,
+                        environment,
+                        hint: Some(screenshot::BROWSER_ENABLED_HINT.to_owned()),
+                    }
+                } else {
+                    ToolAvailability {
+                        state: ToolAvailabilityState::Unconfigured,
+                        environment,
+                        hint: Some(BROWSER_UNCONFIGURED_HINT.to_owned()),
+                    }
+                });
+            }
+
+            // THE CANVAS ROWS (W11/T22): production always supplies the family posture. Drawing
+            // rows are Available on that posture alone; `userView` ADDITIONALLY needs a launch
+            // target (the canvas posture's own target, or the browser posture). The no-options
+            // branch is synthetic/library-only; drawing needs no browser.
+            if CANVAS_ROWS.contains(&entry.name) {
+                // The remaining dependency settings exposed on the wire. The family enable switch
+                // was removed and is deliberately absent here.
+                let environment = Some(
+                    [
+                        "HARNESS_CANVAS_BROWSER_EXECUTABLE",
+                        "HARNESS_CANVAS_BROWSER_ENDPOINT",
+                    ]
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+                );
+
+                if entry.name == "userView" && !canvas_engine_configured(options) {
+                    return Some(ToolAvailability {
+                        state: ToolAvailabilityState::Unconfigured,
+                        environment,
+                        hint: Some(CANVAS_VIEW_UNCONFIGURED_HINT.to_owned()),
+                    });
+                }
+
+                return Some(if options.canvas.is_some() {
+                    ToolAvailability {
+                        state: ToolAvailabilityState::Available,
+                        environment,
+                        hint: Some(CANVAS_ENABLED_HINT.to_owned()),
+                    }
+                } else {
+                    ToolAvailability {
+                        state: ToolAvailabilityState::Unconfigured,
+                        environment,
+                        hint: Some(CANVAS_UNCONFIGURED_HINT.to_owned()),
+                    }
+                });
+            }
+
+            Some(ToolAvailability {
                 state: ToolAvailabilityState::Available,
-                environment: Some(
-                    WEBSEARCH_ENVIRONMENT
-                        .iter()
-                        .map(|name| (*name).to_owned())
-                        .collect(),
+                environment: None,
+                // A4: a name with no implementation says so, instead of borrowing the session-bound
+                // hint of a Core row that DOES run. `missing_capability_hint` is the same function
+                // `dispatch` refuses with, which is what keeps the two answers identical.
+                hint: Some(
+                    missing_capability_hint(entry.name)
+                        .unwrap_or_else(|| CORE_TOOL_SESSION_HINT.to_owned()),
                 ),
-                hint: None,
-            }
-        } else {
-            ToolAvailability {
-                state: ToolAvailabilityState::Unconfigured,
-                environment: Some(
-                    WEBSEARCH_ENVIRONMENT
-                        .iter()
-                        .map(|name| (*name).to_owned())
-                        .collect(),
-                ),
-                hint: Some(WEBSEARCH_UNCONFIGURED_HINT.to_owned()),
-            }
+            })
+        }
+        // Search is available by default. A missing provider key is an invocation-time
+        // dependency error, not a catalogue state, so the row never advertises "unconfigured".
+        Group::WebSearch => Some(ToolAvailability {
+            state: ToolAvailabilityState::Available,
+            environment: Some(
+                WEBSEARCH_ENVIRONMENT
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+            ),
+            hint: None,
         }),
         Group::WebFetch => Some(if options.fetch_enabled {
             ToolAvailability {
@@ -602,11 +977,11 @@ impl ToolRuntime for ToolRegistry {
             .collect()
     }
 
-    /// Every row the SERVER lists, in the order `GET /tools` emits them. The four rows withheld
-    /// here are the `listed: false` rows this table carries at `tool-manifest.ts:1446, 2265, 2379,
-    /// 2410`, exactly as `tools/descriptors.ts:290-328` withholds TS's five such runtime names from
-    /// `RUNTIME_DESCRIPTORS` - the fifth, `threadDelete` (`:2219`), has no row here at all, see
-    /// `catalogue`'s header. `search`/`fetch` also carry the flag in the manifest and stay listed,
+    /// Every row the SERVER lists, in the order `GET /tools` emits them. The five rows withheld
+    /// here are the `listed: false` rows this table carries at `tool-manifest.ts:1446, 2219, 2265,
+    /// 2379, 2410` (`threadDelete` joined the table in W8b/T18), exactly as
+    /// `tools/descriptors.ts:290-328` withholds TS's five such runtime names from
+    /// `RUNTIME_DESCRIPTORS`. `search`/`fetch` also carry the flag in the manifest and stay listed,
     /// in this build and in TS, whose server re-appends them through their own factories. They stay
     /// resolvable through [`catalogue::find`] for the session toolbox and the execution dispatch.
     fn summaries(&self) -> Vec<ToolSummary> {
@@ -617,9 +992,8 @@ impl ToolRuntime for ToolRegistry {
 
     /// Every row of the generated table, which is what a SESSION toolbox walks: TS's
     /// `sessionToolRowsOf` reads the live harness registry (`api-reads.ts:831-836`), and that
-    /// registry holds the withheld rows as well - FIVE names in TS (`tool-manifest.ts:1446, 2219,
-    /// 2265, 2379, 2410`), four of which exist as rows here, because `threadDelete` was never
-    /// ported.
+    /// registry holds the withheld rows as well — FIVE names in TS (`tool-manifest.ts:1446, 2219,
+    /// 2265, 2379, 2410`), and all five exist as rows here since W8b ported `threadDelete`.
     fn catalogue_summaries(&self) -> Vec<ToolSummary> {
         ENTRIES.iter().map(|entry| self.summary_of(entry)).collect()
     }
@@ -686,6 +1060,11 @@ impl ToolRuntime for ToolRegistry {
         // still in scope, because `toolRequest` answers from it.
         let client = self.client.clone();
         let options = self.options.clone();
+        // The browser host map (W4/W4b), cloned HERE for the same reason: the `'static`
+        // future must not borrow `self` across the await.
+        let browser_hosts = self.browser_hosts.clone();
+        // The canvas registry map (W11/T22), cloned for the same reason.
+        let canvas_hosts = self.canvas_hosts.clone();
 
         Box::pin(async move {
             let started = Instant::now();
@@ -696,10 +1075,27 @@ impl ToolRuntime for ToolRegistry {
             // the context; every other call (including the legacy single question) keeps the
             // global 32 KiB budget, which is not moved.
             let action_batch = name == "actionRequest" && ctx.arguments.get("questions").is_some();
-            let outcome = dispatch(&client, &options, ctx).await;
+            let outcome = dispatch(
+                &client,
+                &options,
+                browser_hosts.as_ref(),
+                canvas_hosts.as_ref(),
+                ctx,
+            )
+            .await;
 
             match outcome {
                 Ok(value) => {
+                    // THE P0 DELIVERY GATE (spec `2026-11-28-screenshot-tool.md` §2): a tool that
+                    // attaches media past the download profile (20 MiB per attachment, 4 per call,
+                    // 80 MiB total) fails the call with the reference's own sentence, exactly where
+                    // the TS `toolMedia` throw lands in `deliverTask` - the summary never reaches
+                    // the model, and the wrapped refusal is what it reads. Every other result -
+                    // including every attachment-less tool - commits unchanged.
+                    if let Some(message) = result::tool_media_cap_refusal(&value) {
+                        return result::failed_outcome(&name, &message, started);
+                    }
+
                     let budget = if action_batch {
                         crate::contract::ACTION_BATCH_RESULT_BUDGET_BYTES
                     } else {
@@ -730,16 +1126,34 @@ fn parse_schema(entry: &Entry) -> Option<Value> {
 }
 
 /// The one call path: validate, resolve, dispatch, and classify every failure.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch(
     client: &reqwest::Client,
     options: &Options,
+    hosts: Option<&Arc<browser::BrowserHostMap>>,
+    canvas_hosts: Option<&Arc<canvas::CanvasHostMap>>,
     ctx: ToolExecCtx,
 ) -> Result<Value, ToolFailure> {
     let rejected = |message: String| Err(ToolFailure::Rejected(message));
 
     // ARGUMENTS: the runtime hands over parsed JSON; a non-object is a shape failure the
-    // model can fix, and the schema is the thing to point at.
-    if !(ctx.arguments.is_object() || ctx.arguments.is_null()) {
+    // model can fix, and the schema is the thing to point at. THE TWO CARVE-OUTS:
+    // `screenshot` keeps the `fetch` bare-string ergonomic (TS `index.ts:690-695` treats a
+    // bare URL as `{url}`), `sleep` keeps its single-property bare-NUMBER unwrap
+    // (`sleep.tool.ts:237-278`'s dual read: the model path's resolved arguments ARE the
+    // bare number, so a number argument reaches its door, which wraps nothing), and W8b's
+    // `threadDelete` keeps the SAME single-property bare-STRING unwrap its reference states
+    // (`threadDelete.tool.ts:154-163`: `resolveToolParameters` unwraps a one-property tool's
+    // arguments to the bare value on BOTH the model path and the direct `executeTool` path).
+    let bare_string_source =
+        (ctx.name == "screenshot" || ctx.name == "threadDelete") && ctx.arguments.is_string();
+    let bare_number_source = ctx.name == "sleep" && ctx.arguments.is_number();
+
+    if !(ctx.arguments.is_object()
+        || ctx.arguments.is_null()
+        || bare_string_source
+        || bare_number_source)
+    {
         return rejected(format!(
             "Tool \"{}\" received arguments that are not a JSON object ({}).",
             ctx.name,
@@ -830,11 +1244,26 @@ async fn dispatch(
         }
     }
 
+    // THE SINGLE-PROPERTY UNWRAP (W5b-ii): `sleep` declares EXACTLY ONE property, and the
+    // reference's `resolveToolParameters` unwraps the model path's arguments to the bare
+    // value BEFORE the required/schema checks — so the bare-number carve-out above wraps
+    // back into the wrapper the gates and the body read (`sleep.tool.ts:237-278`'s dual
+    // read accepts both). W8b's `threadDelete` is the second single-property row: the same
+    // unwrap wraps the bare id back into `{thread}` for the gates and the body
+    // (`threadDelete.tool.ts:154-163`). Every other entry keeps the parsed JSON verbatim.
+    let arguments = if bare_number_source {
+        json!({ "seconds": &ctx.arguments })
+    } else if ctx.name == "threadDelete" && ctx.arguments.is_string() {
+        json!({ "thread": &ctx.arguments })
+    } else {
+        ctx.arguments.clone()
+    };
+
     // A top-level required-property check, which is the schema rule that actually fires
     // in practice (a full JSON-Schema validator is not a dependency of this crate). It runs AFTER
     // the gates so a model that guesses a withheld/evicted name reads the gate's sentence rather
     // than a schema complaint about a call it was never allowed to make.
-    if let Some(missing) = missing_required(entry, &ctx.arguments) {
+    if let Some(missing) = missing_required(entry, &arguments) {
         return rejected(format!(
             "Tool \"{}\" received arguments that do not match its schema: missing required property \"{missing}\".",
             ctx.name
@@ -842,8 +1271,10 @@ async fn dispatch(
     }
 
     let cwd: PathBuf = ctx.cwd.clone();
-    let arguments = ctx.arguments.clone();
     let signal = ctx.signal.clone();
+    // The deployment's browser seam (W3), cloned for the `screenshot` arm like every other
+    // host the dispatch reads: the context crosses the await, the body runs after it.
+    let browser_host = ctx.browser.clone();
 
     match ctx.name.as_str() {
         // The file tools.
@@ -874,6 +1305,89 @@ async fn dispatch(
         "diceRoll" => text::dice_roll(&arguments).map_err(ToolFailure::Failed),
         "noteSearch" => text::note_search(&arguments).map_err(ToolFailure::Failed),
         "textSummarize" => text::text_summarize(&arguments).map_err(ToolFailure::Failed),
+
+        // THE RUN-WAKING TIMER (W5b-ii): sync mode, so the call rides the batch gate and
+        // the timer expiring is what re-enters the parked run. The body owns the dual-shape
+        // read, the synchronous validation and the abort-aware wait (`src/tools/sleep.rs`).
+        "sleep" => sleep::run(&arguments, &signal)
+            .await
+            .map_err(ToolFailure::Failed),
+
+        // THE AGENT INSPECTION PAIR (W6/T14): both rows are `session_bound: true` in the
+        // catalogue and answer through the session's LIVE ledger handle (`ctx.agent_runs`,
+        // the `AgentRuns` seam over `store::session`). The declared-schema gate runs first
+        // (the T15-F4 pattern `screenshot`/`manage` keep — these rows advertise bounds the
+        // bodies would otherwise re-derive), and a session-less call answers the baseline
+        // entry's own throw, which each door module owns as its one string.
+        "agentManage" => {
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            agent_manage::run(&ctx)
+        }
+        "agentResult" => {
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            agent_result::run(&ctx, &arguments)
+        }
+
+        // THE DELEGATION DOOR (W7/T15): the declared-schema gate runs first (the T15-F4 pattern
+        // `agentManage`/`agentResult` keep — the row advertises bounds the body would otherwise
+        // re-derive), and the body owns the ordered gates of `delegateFor` plus the child run
+        // through the `DelegationHost` seam (`src/tools/delegate.rs`).
+        "delegate" => {
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            delegate::run(&ctx).await
+        }
+
+        // THE FORK DOOR'S REGISTRY LEVEL (W7b): the MODEL path never reaches this arm — the
+        // turn loop's launch round intercepts `threadFork` and owns the branch from the
+        // OWNING run (`src/turn.rs`'s fork control arm, the control marker's dispatch site).
+        // What lands here is the baseline entry's own throw (`threadFork.tool.ts:141-145`):
+        // a manual or registry-level call has no run whose transcript it could clone. A
+        // replacement inherits nothing.
+        "threadFork" => Err(ToolFailure::Failed(
+            thread_fork::THREAD_FORK_BASELINE_THROW.to_owned(),
+        )),
+
+        // THE THREAD READ DOORS (W8/T17): both rows are `session_bound: true` in the catalogue
+        // and answer through the session's LIVE ledger handle (`ctx.agent_runs` — the same seam
+        // `agentManage`/`agentResult` ride; the store wires it for the RUN path unconditionally,
+        // and `Store::tool_ctx` for the manual one). `threadRead` runs the declared-schema gate
+        // first (the T15-F4 pattern `agentManage`/`agentResult` keep — the row advertises bounds
+        // the body would otherwise re-derive); `threadList` declares `{}` and needs no gate.
+        "threadList" => thread_list::run(&ctx),
+        "threadRead" => {
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            thread_read::run(&ctx, &arguments)
+        }
+
+        // THE THREAD WRITE DOORS (W8b/T18): both rows are `session_bound: true` in the catalogue
+        // and answer through the same LIVE ledger handle (`Store::tool_ctx` wires it for all six
+        // session-bound names from this wave — TS's manual posture RUNS the thread tools through
+        // the live harness reference). The declared-schema gate runs first for both (the T15-F4
+        // pattern): `threadSend` advertises two `minLength: 1` strings, `threadDelete` one — and
+        // the one-property bare-string unwrap above means the gate sees the wrapper shape the
+        // row declares. The bodies own the entry-side argument throws (the reference's).
+        "threadSend" => {
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            thread_send::run(&ctx, &arguments)
+        }
+        "threadDelete" => {
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            thread_delete::run(&ctx, &arguments)
+        }
+
+        // THE PENDING-ONLY CONTROL (W5b-ii): the MODEL path never reaches this arm — the
+        // turn loop's launch round intercepts `toolCancel` and answers it from the owning
+        // run (`src/turn.rs`, the runtime-control marker's dispatch site). What lands here
+        // is the baseline entry's own throw (`toolCancel.tool.ts:88-92`): a manual or
+        // registry-level call has no run to release from, and the reference's standalone
+        // execute says exactly that. A replacement inherits nothing (W7).
+        "toolCancel" => Err(ToolFailure::Failed(TOOL_CANCEL_BASELINE_THROW.to_owned())),
 
         // The inspection pair, answered from the catalogue this registry owns PLUS the session's
         // created-tool ledger (`ports::ToolLedger`). `toolList` returns the paged inventory;
@@ -933,16 +1447,189 @@ async fn dispatch(
             .map_err(ToolFailure::Failed)
         }
 
-        // The session-shared todo list: a pass-through of the host's own JSON answer.
-        "tasks" => {
-            let Some(host) = ctx.task_host.as_ref() else {
-                return Err(ToolFailure::Failed(
-                    "task needs this session's task board, and this run has none.".to_owned(),
-                ));
+        // The browser render (W3): the one row whose availability is the DEPLOYMENT's browser
+        // posture. The declared-schema gate runs first (the T15-F4 pattern `toolList`/`toolManage`
+        // keep); the root `oneOf` exclusivity the generic gate cannot see is the BODY's check.
+        "screenshot" => {
+            let Some(browser) = options.browser.as_ref() else {
+                // The row's hint and this refusal are ONE string (A4): a manual call on a host
+                // without a browser reads the same sentence the Tools pane advertises.
+                return Err(ToolFailure::Failed(BROWSER_UNCONFIGURED_HINT.to_owned()));
             };
 
-            host.execute(arguments).map_err(ToolFailure::Failed)
+            // The bare-string ergonomic the shape gate let through: wrap it into the one source
+            // it names (TS `index.ts:690-695`). Wrapped BEFORE the schema gate so the gate sees
+            // the object the body will parse.
+            let arguments = if arguments.is_string() {
+                json!({ "url": arguments.as_str() })
+            } else {
+                arguments
+            };
+
+            // THE DECLARED SCHEMA IS ENFORCED, NOT CLAMPED (the T15-F4 pattern): types, enums,
+            // bounds and `additionalProperties: false` are the row's advertisement; the root
+            // `oneOf` exclusivity the generic gate cannot see is the BODY's check.
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            screenshot::capture(browser_host.as_ref(), browser, &arguments, &cwd, &signal)
+                .await
+                .map_err(ToolFailure::Failed)
         }
+
+        // THE BROWSER FAMILY (W4/W4b): the three instance rows share `screenshot`'s
+        // registration gate — the declared-schema check runs first (the T15-F4 pattern), and
+        // the body owns the per-action argument tables (`browser`) and the surface resolution
+        // (`userClick`/`userType`). The registry is the CALLING SESSION'S own (TS
+        // `createBrowserInstanceRegistry` per harness): `registry_for` mints it lazily from
+        // `ctx.session_id`, and a session-less call reaches the map's no-session bucket —
+        // the deployment-global posture "behaves as today" (empty, unknown ids failing). A
+        // manual call on a host without a browser reads the one string the Tools pane
+        // advertises.
+        "browser" => {
+            let Some(_browser) = options.browser.as_ref() else {
+                return Err(ToolFailure::Failed(BROWSER_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            let Some(hosts) = hosts else {
+                return Err(ToolFailure::Failed(BROWSER_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            let instances = hosts.registry_for(ctx.session_id.as_deref());
+
+            browser_tool::run(instances.as_ref(), &arguments, &cwd, &signal)
+                .await
+                .map_err(ToolFailure::Failed)
+        }
+        "userClick" => {
+            let Some(_browser) = options.browser.as_ref() else {
+                return Err(ToolFailure::Failed(BROWSER_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            let Some(hosts) = hosts else {
+                return Err(ToolFailure::Failed(BROWSER_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            // THE ROUTER POSTURE (TS `harness.ts` always passes one): the kind table the
+            // surface resolution reads — `canvas-N` earns the userDraw sentence, `game-N`
+            // the reserved one, and a canvas registry arrives with the canvas wave.
+            let router = surface::SurfaceRouter::new();
+
+            let instances = hosts.registry_for(ctx.session_id.as_deref());
+
+            user_click::click(instances.as_ref(), &arguments, Some(&router), &signal)
+                .await
+                .map_err(ToolFailure::Failed)
+        }
+        "userType" => {
+            let Some(_browser) = options.browser.as_ref() else {
+                return Err(ToolFailure::Failed(BROWSER_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            let Some(hosts) = hosts else {
+                return Err(ToolFailure::Failed(BROWSER_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            let router = surface::SurfaceRouter::new();
+
+            let instances = hosts.registry_for(ctx.session_id.as_deref());
+
+            user_type::type_into(instances.as_ref(), &arguments, Some(&router), &signal)
+                .await
+                .map_err(ToolFailure::Failed)
+        }
+
+        // THE CANVAS FAMILY (W11/T22): the three rows share the registration gate — the
+        // declared-schema check runs first (the T15-F4 pattern), and the body owns the
+        // per-action argument tables (`canvas`) and the surface resolution
+        // (`userDraw`/`userView`). The registry is the CALLING SESSION'S own (TS
+        // `createCanvasInstanceRegistry` per harness): `registry_for` mints it lazily from
+        // `ctx.session_id`, and a session-less call reaches the map's no-session bucket
+        // (empty, unknown ids failing). A manual call on a synthetic/library posture that supplies
+        // no canvas options reads the one string the Tools pane advertises.
+        "canvas" => {
+            if options.canvas.is_none() {
+                return Err(ToolFailure::Failed(CANVAS_UNCONFIGURED_HINT.to_owned()));
+            }
+
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            let Some(hosts) = canvas_hosts else {
+                return Err(ToolFailure::Failed(CANVAS_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            let instances = hosts.registry_for(ctx.session_id.as_deref());
+
+            canvas::doors::canvas(instances.as_ref(), &arguments)
+                .await
+                .map_err(ToolFailure::Failed)
+        }
+        "userDraw" => {
+            let Some(_canvas) = options.canvas.as_ref() else {
+                return Err(ToolFailure::Failed(CANVAS_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            let Some(hosts) = canvas_hosts else {
+                return Err(ToolFailure::Failed(CANVAS_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            // THE ROUTER POSTURE (TS `harness.ts` always passes one): the kind table with
+            // the CALLING SESSION'S canvas registry registered — `userDraw` resolves the
+            // surface through it and the kind check owns the refusals.
+            let instances = hosts.registry_for(ctx.session_id.as_deref());
+            let router = surface::SurfaceRouter::with_canvas(Arc::clone(&instances));
+
+            canvas::doors::user_draw(&router, &arguments, &signal)
+                .await
+                .map_err(ToolFailure::Failed)
+        }
+        "userView" => {
+            let Some(canvas) = options.canvas.as_ref() else {
+                return Err(ToolFailure::Failed(CANVAS_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            let Some(hosts) = canvas_hosts else {
+                return Err(ToolFailure::Failed(CANVAS_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            let instances = hosts.registry_for(ctx.session_id.as_deref());
+            let router = surface::SurfaceRouter::with_canvas(Arc::clone(&instances));
+
+            canvas::doors::user_view(&router, &arguments, canvas, &signal)
+                .await
+                .map_err(ToolFailure::Failed)
+        }
+
+        // THE RECORD STORE (W9a/T19 + W9b/T20): the unified door plus its FOUR wrappers, each a
+        // pass-through of the session's record engine through the `AgentRuns` seam. The identity
+        // rides the ctx (Decision L); a session-less call answers each entry's own "requires the
+        // live harness reference" throw inside its door. `tasks` JOINED this family in W9b: its
+        // row used to ride the legacy action-board host (`ctx.task_host`) — the divergence the
+        // catalogue header called the tasks-runtime mismatch — and TS's `tasks` tool is a
+        // record-engine door (`tasks.tool.ts:225` routes through `executeRecords`), so the
+        // mismatch is resolved here. The action half STAYS legacy: `actionRequest` below and the
+        // REST `/task`-family routes still ride `StoreTaskHost`/`StoreActionHost`.
+        "records" => records::run(&ctx, &arguments),
+        "tasks" => tasks::run(&ctx, &arguments),
+        "profiles" => profiles::run(&ctx, &arguments),
+        "chapters" => chapters::run(&ctx, &arguments),
+        "locations" => locations::run(&ctx, &arguments),
+
+        // THE KNOWLEDGE DOOR (W10/T21): the deployment-scoped article base through the SAME
+        // `AgentRuns` handle the record family rides (`src/tools/knowledge.rs`). The arm takes
+        // the door's PROJECTION as the outcome's content — the single-channel mapping the door's
+        // module header states — and the full engine result rides the door's second channel
+        // (`DoorAnswer::machine`), which a future `ToolExecOutcome` result channel would read.
+        "knowledge" => Ok(knowledge::run(&ctx, &arguments)?.projection),
 
         // The owner question: the host records the event and answers it. The call may carry ONE
         // question (legacy form) or a batch of up to MAX_PENDING_ACTIONS independent questions,
@@ -1056,16 +1743,21 @@ fn unknown_tool_message(
 /// the body's own validation, which carries the entry's precise wording.
 ///
 /// The reference's reserved per-call `async` argument (`{"async":true}` = background launch,
-/// `false` = sync, absence = the tool's default) is NOT read by this gate: it checks only
+/// `false` = sync, absence = the tool's declared mode) is NOT read by this gate: it checks only
 /// `required`, so for every entry that reaches `missing_required` the key is accepted and ignored
 /// with no error text. The two MANAGEMENT entries are the exception ABOVE this gate: T21-A1's
 /// `tools::validate::against_entry` strips the reserved key before its declared-schema check (and
 /// rejects a non-boolean), so `additionalProperties:false` never sees it; a property the tool's own
-/// schema declares is not stripped. That split is the honest outcome rather than a shortcut because
-/// a background launch needs the scheduler this crate does not have: every call settles with
-/// `pending: []` (`turn.rs:708`) and `HarnessPendingTool` is never minted (`contract.rs:891-896`).
-/// The key is never added to the advertised schema either, and that decision plus its scope are
-/// recorded in `docs/parity.md` ("Not ported, and not claimed"). Docs only: no behavior change.
+/// schema declares is not stripped (the launch loop reads it through
+/// [`tool_declares_async_parameter`] instead, `harness.ts:1294`).
+///
+/// W5b-i UPDATE: the key is now MEANINGFUL — the turn loop resolves a call's execution mode
+/// from the RAW arguments BEFORE dispatch (step 1 of `harness.ts:13416-13442`'s precedence) and
+/// an `async:true` call joins no sync group; it launches on the scheduler and settles through
+/// the run's delivery channel. The key is therefore consumed upstream of schema validation
+/// exactly as TS reads it (`readCallAsyncSwitch` tolerates a malformed payload; the
+/// authoritative parse here still reports it), and dispatch's own strips stay as they are.
+/// The key is never added to the advertised schema.
 fn missing_required(entry: &Entry, arguments: &Value) -> Option<String> {
     let Ok(schema) = serde_json::from_str::<Value>(entry.parameters_json) else {
         return None;
@@ -1114,13 +1806,14 @@ fn validated_action_request(arguments: &Value) -> Result<ActionRequestForm, Tool
     // THE RESERVED PER-CALL `async` SWITCH (`core/tool.ts`): it is CALL-LEVEL, not an action
     // argument, and the TS shared resolver (`core/schema-validation.ts` `resolveToolParameters`)
     // strips it before the tool's own schema is checked - so `{"async": true}` on an
-    // `actionRequest` is a legal TS call. This runtime has NO background tool-call mode: the
-    // turn loop awaits every call in order (`src/turn.rs:423-431`) and `ToolExecCtx`
-    // (`src/ports.rs:161-190`) carries no mode field, so the switch changes nothing here. It is
-    // accepted and IGNORED, exactly as it was before this validator started enforcing exact
-    // keys; stripping it here keeps a legal spelling from being rejected as an unknown action
-    // argument while every OTHER undeclared key stays a readable rejection. A non-boolean is the
-    // reference's readable type refusal (shared with the management gate).
+    // `actionRequest` is a legal TS call. W5b-i: the switch is now HONOURED upstream — the
+    // turn loop reads it from the raw arguments and launches the call in the background
+    // (`async:true`), or joins its sync group (absent / `false`: `actionRequest` declares
+    // sync). The strip below stays exactly as it was: it keeps the legal spelling from being
+    // rejected as an unknown action argument HERE, while every OTHER undeclared key stays a
+    // readable rejection. A non-boolean is the reference's readable type refusal (shared with
+    // the management gate); the launch loop's tolerant pre-read answers "no switch" for it and
+    // the authoritative report lands here, unchanged.
     let stripped =
         validate::strip_reserved_async("actionRequest", object).map_err(ToolFailure::Rejected)?;
     let object = &stripped;
@@ -1505,13 +2198,12 @@ mod tests {
         });
         let summaries = registry.summaries();
 
-        // The LISTED set is the TS page: 45 rows minus the four `listed: false` rows THIS table
-        // carries (`toolCancel`, `threadSend`, `threadRead`, `threadList`). TS withholds FIVE
-        // runtime names with that flag - the fifth is `threadDelete` - and this build mirrors four
-        // because `threadDelete` has no row here at all (no `Entry`, no `UNLISTED` member, no
-        // execution arm), so the counts differ by that one unported name rather than by drift.
+        // The LISTED set is the TS page: 46 rows minus the five `listed: false` rows THIS table
+        // carries (`toolCancel`, `threadDelete`, `threadSend`, `threadRead`, `threadList`). TS
+        // withholds FIVE runtime names with that flag, and since W8b/T18 this build mirrors ALL
+        // FIVE (`threadDelete` was ported: the row joined `ENTRIES` and `UNLISTED` together).
         assert_eq!(summaries.len(), ENTRIES.len() - UNLISTED_EXPECTED.len());
-        assert_eq!(ENTRIES.len(), 45);
+        assert_eq!(ENTRIES.len(), 46);
         assert_eq!(summaries[0].name, "toolRegistry");
         assert_eq!(summaries[0].group, "Core tools");
 
@@ -1631,13 +2323,19 @@ mod tests {
         assert_eq!(registry.catalogue_summaries().len(), ENTRIES.len());
     }
 
-    /// The four withheld names that exist as rows in this table (`toolCancel`, `threadSend`,
-    /// `threadRead`, `threadList`), restated here so the test names the same set
+    /// The five withheld names that exist as rows in this table (`toolCancel`, `threadDelete`,
+    /// `threadSend`, `threadRead`, `threadList`), restated here so the test names the same set
     /// `catalogue::UNLISTED` does (a drift between the two is a catalogue bug worth failing on).
     /// The manifest marks FIVE runtime names `listed: false` - `tool-manifest.ts:1446, 2219, 2265,
-    /// 2379, 2410` - and this list carries four because the fifth, `threadDelete` (`:2219`), was
-    /// never ported as a row (see `catalogue::UNLISTED`'s doc).
-    const UNLISTED_EXPECTED: [&str; 4] = ["toolCancel", "threadSend", "threadRead", "threadList"];
+    /// 2379, 2410` - and since W8b/T18 this list carries ALL FIVE (`threadDelete` (`:2219`) was
+    /// ported: row, `UNLISTED` member and execution arm together).
+    const UNLISTED_EXPECTED: [&str; 5] = [
+        "toolCancel",
+        "threadDelete",
+        "threadSend",
+        "threadRead",
+        "threadList",
+    ];
 
     #[test]
     fn search_states_its_environment_and_fetch_omits_nothing() {
@@ -1659,7 +2357,7 @@ mod tests {
             .clone()
             .expect("search always states availability");
 
-        assert_eq!(search.state, ToolAvailabilityState::Unconfigured);
+        assert_eq!(search.state, ToolAvailabilityState::Available);
         assert_eq!(
             search.environment,
             Some(vec![
@@ -1668,7 +2366,7 @@ mod tests {
                 "LINKUP_API_KEY".to_owned()
             ])
         );
-        assert_eq!(search.hint.as_deref(), Some(WEBSEARCH_UNCONFIGURED_HINT));
+        assert_eq!(search.hint, None);
 
         let fetch = rows
             .iter()
@@ -1761,17 +2459,17 @@ mod tests {
         assert!(names.contains(&"toolRequest".to_owned()));
         assert!(names.contains(&"tasks".to_owned()));
 
-        // T7b: `delegate` is catalogued-only in this build (no nested-run runtime), so it is NOT
-        // offered even when the harness has subagents. The same rule covers every name in
-        // `MISSING_CAPABILITY`; an explicitly enabled one is the case that used to leak through
-        // `policy.enabled`, and it is what `toolRequest` used to be able to surface.
+        // W7/T15 flipped `delegate`: the nested-run runtime landed, so a subagent roster now BUYS
+        // the declaration (the live projection carries the legal-targets enum). The same rule covers
+        // every name still in `MISSING_CAPABILITY`; an explicitly enabled one is the case that used
+        // to leak through `policy.enabled`, and it is what `toolRequest` used to be able to surface.
         assert!(
-            !names.iter().any(|name| name == "delegate"),
-            "a catalogued-only name is never declared"
+            names.contains(&"delegate".to_owned()),
+            "a delegating roster declares the door"
         );
 
         let enabled_only = ToolPolicy {
-            enabled: vec!["profiles".to_owned(), "threadRead".to_owned()],
+            enabled: vec!["canvas".to_owned(), "threadRead".to_owned()],
             ..ToolPolicy::default()
         };
         let offered: Vec<String> = registry
@@ -1780,15 +2478,36 @@ mod tests {
             .map(|decl| decl.name.clone())
             .collect();
 
+        // The default canvas posture is enabled and executable, so an explicit grant now reaches
+        // it. `threadRead` rides the declaration by the core rule, not by the enabled grant.
         assert!(
-            !offered
-                .iter()
-                .any(|name| name == "profiles" || name == "threadRead"),
-            "an enabled-but-unexecutable tool is offered to neither the model nor toolRequest: {offered:?}"
+            offered.iter().any(|name| name == "canvas"),
+            "the default-on canvas family accepts an explicit grant: {offered:?}"
         );
-        // The genuinely executable core pair is still offered, so the filter removed the two
-        // names and not the whole list.
+        assert!(
+            offered.iter().any(|name| name == "threadRead"),
+            "W8: the flipped read door is declared: {offered:?}"
+        );
         assert!(offered.iter().any(|name| name == "toolRequest"));
+
+        // The registration gate remains observable through a synthetic no-options caller posture.
+        let disabled = ToolRegistry::with_options(Options {
+            web_keys: WebKeys::default(),
+            fetch_enabled: true,
+            browser: None,
+            canvas: None,
+            ..Options::default()
+        });
+        let disabled_offered: Vec<String> = disabled
+            .declarations(&enabled_only)
+            .iter()
+            .map(|decl| decl.name.clone())
+            .collect();
+
+        assert!(
+            !disabled_offered.iter().any(|name| name == "canvas"),
+            "an explicitly unconfigured row is offered to neither model nor toolRequest: {disabled_offered:?}"
+        );
 
         // Catalogue order, not policy order.
         let position = |name: &str| names.iter().position(|row| row == name).expect("declared");
@@ -1827,7 +2546,9 @@ mod tests {
         assert!(message.contains("read"));
         // T21-A4: the empty-policy answer is the ACTUAL declaration set, never the static table.
         assert!(!message.contains("delegate"));
-        assert!(!message.contains("threadRead"));
+        // W8/T17: `threadRead` LEFT the missing-capability list, so the core rule now declares it
+        // and the actual set names it — the pin moved WITH the flip, not around it.
+        assert!(message.contains("threadRead"));
         assert!(!message.contains("records"));
 
         let with_policy = unknown_tool_message(
@@ -1844,16 +2565,14 @@ mod tests {
         assert!(with_policy.contains("read"));
 
         // A model with NOTHING callable gets the reference's `none` arm (`|| 'none'`), not the
-        // whole catalogue.
-        let mut withheld: Vec<String> = options
-            .web_keys
-            .has_search_key()
-            .then(|| "search".to_owned())
+        // whole catalogue. W8/T17: `threadList`/`threadRead` ride the core rule on an EMPTY
+        // policy, so the withheld list must name them too for the arm to stay honest.
+        let mut withheld: Vec<String> = ["search", "toolRequest"]
             .into_iter()
+            .map(str::to_owned)
             .collect();
         withheld.extend(
             [
-                "toolRequest",
                 "tasks",
                 "fetch",
                 "read",
@@ -1861,6 +2580,10 @@ mod tests {
                 "edit",
                 "glob",
                 "grep",
+                "threadList",
+                "threadRead",
+                "threadSend",
+                "threadDelete",
             ]
             .into_iter()
             .map(str::to_owned),

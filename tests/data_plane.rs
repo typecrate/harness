@@ -57,15 +57,6 @@ impl Fixture {
         &self.directory
     }
 
-    /// Writes one file inside the fixture, creating parent directories.
-    fn write(&self, relative: &Path, contents: &str) {
-        let path = self.root().join(relative);
-
-        std::fs::create_dir_all(path.parent().expect("a file has a parent"))
-            .expect("a fixture directory is creatable");
-        std::fs::write(path, contents).expect("a fixture file is writable");
-    }
-
     /// Lists every entry of the harness state directory, sorted, so a staging-file leak is visible.
     fn state_entries(&self) -> Vec<String> {
         let directory = persistence::state_dir(self.root());
@@ -241,18 +232,28 @@ fn state_json_round_trips_with_unknown_fields_and_no_credential() {
         "futureBlock": { "kept": true }
     });
 
-    fixture.write(
-        &Path::new("harness").join("state.json"),
-        &document.to_string(),
-    );
+    // The seed document is the TS-shaped v1 graph; the crate writes it through the v2 shard
+    // boundary (`write_harness_database`), which stamps version 2 and splits every session's
+    // transcripts into their own shards. The v1 file itself is never written here.
+    let seed: persistence::HarnessDatabase =
+        serde_json::from_value(document.clone()).expect("the fixture document decodes");
+
+    persistence::write_harness_database(fixture.root(), &seed, "test-owner")
+        .expect("the v2 commit succeeds");
 
     let loaded = persistence::read_harness_database(fixture.root())
-        .expect("a well-formed document loads")
-        .expect("the file exists");
+        .expect("a well-formed tree loads")
+        .expect("the index exists");
 
     // The typed view agrees with the TS field spellings.
     assert_eq!(loaded.version, persistence::HARNESS_DATABASE_VERSION);
-    assert_eq!(loaded.saved_at, 1_700_000_000_000_u64);
+    // `savedAt` is the WRITER's clock now (the v2 header stamps it at commit, as v1's serializer
+    // always did): the seed document's figure is a floor, not the value.
+    assert!(
+        loaded.saved_at >= 1_700_000_000_000_u64,
+        "the stamp is the commit's clock: {}",
+        loaded.saved_at
+    );
     assert_eq!(loaded.registry.len(), 1);
     assert_eq!(loaded.deleted, Some(vec!["demo".to_string()]));
     assert_eq!(
@@ -307,55 +308,66 @@ fn state_json_round_trips_with_unknown_fields_and_no_credential() {
     assert_eq!(turn.steers.as_ref().unwrap()[0].prompt, "steer me");
 
     // Writing stamps `version`/`savedAt` and keeps everything else, then a second load proves the
-    // document is readable by the same rules it was written with.
+    // tree is readable by the same rules it was written with.
     persistence::write_harness_database(fixture.root(), &loaded, "test-owner")
         .expect("the commit succeeds");
 
     let written = persistence::read_harness_database(fixture.root())
-        .expect("the written document loads")
-        .expect("the file exists");
+        .expect("the written tree loads")
+        .expect("the index exists");
 
     assert_eq!(written.sessions, loaded.sessions);
     assert_eq!(written.registry, loaded.registry);
     assert_eq!(written.deleted, loaded.deleted);
     assert!(written.saved_at >= loaded.saved_at);
 
-    // The UNKNOWN fields are still on disk, which is the whole point of the catch-all.
+    // The RECORD-level unknown fields are still on disk, which is the whole point of the
+    // catch-all: the registry row keeps its note, the session keeps its note, and the turn keeps
+    // its own. The v2 header (`index.json`) holds its FIXED member set - `harnessIndexDocumentOf`
+    // builds it from the known fields - so a document-level unknown key does NOT round-trip
+    // through v2, exactly as the reference drops it.
     let raw: Value = serde_json::from_str(
-        &std::fs::read_to_string(persistence::state_file_path(fixture.root())).expect("written"),
+        &std::fs::read_to_string(persistence::index_file_path(fixture.root())).expect("written"),
     )
     .expect("valid JSON");
 
-    assert_eq!(raw["operatorComment"], "written by the TS server");
-    assert_eq!(raw["futureBlock"]["kept"], true);
-    assert_eq!(raw["registry"][0]["registryNote"], "preset unknown field");
-    assert_eq!(
-        raw["sessions"][0]["sessionNote"],
-        "session-level unknown field"
+    assert!(
+        raw.get("operatorComment").is_none() && raw.get("futureBlock").is_none(),
+        "the v2 header carries its fixed member set; document-level unknown keys do not round-trip"
     );
+    assert_eq!(raw["registry"][0]["registryNote"], "preset unknown field");
+
+    let session_raw: Value = serde_json::from_str(
+        &std::fs::read_to_string(persistence::session_file_path(fixture.root(), "session-1"))
+            .expect("written"),
+    )
+    .expect("valid JSON");
+
+    assert_eq!(session_raw["sessionNote"], "session-level unknown field");
     assert_eq!(
-        raw["sessions"][0]["turns"][0]["turnNote"],
+        session_raw["turns"][0]["turnNote"],
         "turn-level unknown field"
     );
     assert_eq!(
-        raw["sessions"][0]["turnInstructionSources"]["turn-1"][0]["instructions"][0],
+        session_raw["turnInstructionSources"]["turn-1"][0]["instructions"][0],
         "You are the Instruct agent."
     );
-    assert_eq!(
-        raw["sessions"][0]["labelSeeds"],
-        json!({ "turn-1": { "RR": 1 } })
-    );
+    assert_eq!(session_raw["labelSeeds"], json!({ "turn-1": { "RR": 1 } }));
 
-    // SECRETS ARE NEVER WRITTEN (`persistence.ts:20-26`): the whole document carries no key.
-    let text =
-        std::fs::read_to_string(persistence::state_file_path(fixture.root())).expect("readable");
+    // SECRETS ARE NEVER WRITTEN (`persistence.ts:20-26`): the whole tree carries no key.
+    let text = format!(
+        "{}\n{}",
+        std::fs::read_to_string(persistence::index_file_path(fixture.root())).expect("readable"),
+        std::fs::read_to_string(persistence::session_file_path(fixture.root(), "session-1"))
+            .expect("readable")
+    );
     assert!(
         !text.contains("apiKey"),
-        "the document must not name a credential"
+        "the tree must not name a credential"
     );
     assert!(
         !text.contains("api_key"),
-        "the document must not name a credential"
+        "the tree must not name a credential"
     );
 }
 
@@ -363,7 +375,7 @@ fn state_json_round_trips_with_unknown_fields_and_no_credential() {
 #[test]
 fn state_read_reports_the_exact_persistence_messages() {
     let fixture = Fixture::new("read-gate");
-    let file = persistence::state_file_path(fixture.root());
+    let file = persistence::index_file_path(fixture.root());
 
     // Missing file -> "first run" (`persistence.ts:1548`).
     assert_eq!(
@@ -398,14 +410,14 @@ fn state_read_reports_the_exact_persistence_messages() {
             .unwrap_err()
             .message,
         format!(
-            "{}: The harness database has an invalid shape or version: Unsupported harness database version 999; this server reads version 1.",
+            "{}: The harness database has an invalid shape or version: Unsupported harness database version 999; this server reads version 2.",
             file.display()
         )
     );
 
     std::fs::write(
         &file,
-        json!({ "version": 1, "savedAt": 0, "registry": {}, "sessions": [] }).to_string(),
+        json!({ "version": persistence::HARNESS_DATABASE_VERSION, "savedAt": 0, "registry": {}, "sessions": [] }).to_string(),
     )
     .expect("writable");
     assert_eq!(
@@ -420,7 +432,7 @@ fn state_read_reports_the_exact_persistence_messages() {
 
     std::fs::write(
         &file,
-        json!({ "version": 1, "savedAt": 0, "registry": [], "sessions": {} }).to_string(),
+        json!({ "version": persistence::HARNESS_DATABASE_VERSION, "savedAt": 0, "registry": [], "sessions": {} }).to_string(),
     )
     .expect("writable");
     assert!(
@@ -430,15 +442,31 @@ fn state_read_reports_the_exact_persistence_messages() {
             .ends_with("The harness database sessions must be an array.")
     );
 
-    // A persisted credential is REFUSED, not dropped (`persistence.ts:889-893`).
+    // A persisted credential is REFUSED, not dropped (`persistence.ts:889-893`). The session
+    // gates run on the MERGED graph, so the index names the session and its shard carries the
+    // record; the refusal names `index.json`, the file the merged validation ran against.
+    let write_gated = |session: Value| {
+        std::fs::write(
+            &file,
+            json!({
+                "version": persistence::HARNESS_DATABASE_VERSION,
+                "savedAt": 0,
+                "registry": [],
+                "sessions": [{ "id": session["id"], "ordinal": 1 }]
+            })
+            .to_string(),
+        )
+        .expect("writable");
+
+        let dir = persistence::session_dir_path(fixture.root(), session["id"].as_str().unwrap());
+        std::fs::create_dir_all(&dir).expect("writable");
+        std::fs::write(dir.join("session.json"), session.to_string()).expect("writable");
+    };
+
     let mut session = session_value("session-key");
     session["settings"]["apiKey"] = json!("sk-secret");
 
-    std::fs::write(
-        &file,
-        json!({ "version": 1, "savedAt": 0, "registry": [], "sessions": [session] }).to_string(),
-    )
-    .expect("writable");
+    write_gated(session);
     assert!(
         persistence::read_harness_database(fixture.root())
             .unwrap_err()
@@ -446,11 +474,12 @@ fn state_read_reports_the_exact_persistence_messages() {
             .ends_with("sessions[0].settings must not contain an API key.")
     );
 
-    // And so is a global one (`persistence.ts:1195-1197`).
+    // And so is a global one (`persistence.ts:1195-1197`) - a HEADER gate, refused before any
+    // session file is opened.
     std::fs::write(
         &file,
         json!({
-            "version": 1,
+            "version": persistence::HARNESS_DATABASE_VERSION,
             "savedAt": 0,
             "registry": [],
             "sessions": [],
@@ -470,11 +499,7 @@ fn state_read_reports_the_exact_persistence_messages() {
     let mut dangling = session_value("session-queue");
     dangling["queue"] = json!(["turn-404"]);
 
-    std::fs::write(
-        &file,
-        json!({ "version": 1, "savedAt": 0, "registry": [], "sessions": [dangling] }).to_string(),
-    )
-    .expect("writable");
+    write_gated(dangling);
     assert!(
         persistence::read_harness_database(fixture.root())
             .unwrap_err()
@@ -486,11 +511,7 @@ fn state_read_reports_the_exact_persistence_messages() {
     let mut bad_label = session_value("session-label");
     bad_label["turns"][0]["threadLabel"] = json!("T8");
 
-    std::fs::write(
-        &file,
-        json!({ "version": 1, "savedAt": 0, "registry": [], "sessions": [bad_label] }).to_string(),
-    )
-    .expect("writable");
+    write_gated(bad_label);
     assert!(
         persistence::read_harness_database(fixture.root())
             .unwrap_err()
@@ -516,19 +537,23 @@ fn atomic_write_leaves_no_staging_file() {
         persistence::write_harness_database(fixture.root(), &database, "atomic")
             .expect("every commit succeeds");
 
-        // The only file in the namespace is the canonical one - no `.tmp` from any attempt.
-        assert_eq!(fixture.state_entries(), vec!["state.json".to_string()]);
+        // The namespace holds the header and the session tree - no `.tmp` from any attempt.
+        assert_eq!(
+            fixture.state_entries(),
+            vec!["index.json".to_string(), "sessions".to_string()]
+        );
     }
 
-    // The document is valid JSON, and the writer stamped both envelope fields.
+    // The header is valid JSON, and the writer stamped both envelope fields.
     let raw: Value = serde_json::from_str(
-        &std::fs::read_to_string(persistence::state_file_path(fixture.root())).expect("readable"),
+        &std::fs::read_to_string(persistence::index_file_path(fixture.root())).expect("readable"),
     )
     .expect("the canonical file is complete JSON");
 
     assert_eq!(raw["version"], persistence::HARNESS_DATABASE_VERSION);
     assert!(raw["savedAt"].is_number());
     assert_eq!(raw["sessions"][0]["id"], "session-atomic");
+    assert_eq!(raw["sessions"][0]["ordinal"], 1);
 
     // The agents overlay commits through the same primitive, with its own staging prefix.
     let records = vec![persistence::HarnessAgentRecord {
@@ -539,7 +564,14 @@ fn atomic_write_leaves_no_staging_file() {
 
     persistence::write_harness_agent_records(fixture.root(), &records)
         .expect("the overlay commits");
-    assert_eq!(fixture.state_entries(), vec!["agents.json", "state.json"]);
+    assert_eq!(
+        fixture.state_entries(),
+        vec![
+            "agents.json".to_string(),
+            "index.json".to_string(),
+            "sessions".to_string()
+        ]
+    );
 
     let parsed =
         persistence::read_harness_agent_records(fixture.root()).expect("the overlay reads");
@@ -563,6 +595,18 @@ fn atomic_write_leaves_no_staging_file() {
             .expect("the TS shape parses");
     assert_eq!(from_array[0].name, "workspace");
     assert_eq!(from_array[0].retired, Some(true));
+
+    // The `{ version, records }` envelope an earlier build of this crate wrote is a FOREIGN
+    // document to the reference's reader, and this port mirrors the refusal
+    // (`persistence.ts:3630-3632`): the same stance `state.json` takes.
+    let envelope = persistence::parse_harness_agent_records(
+        r#"{"version":1,"records":[{"name":"workspace"}]}"#,
+    )
+    .unwrap_err();
+    assert_eq!(
+        envelope.message,
+        "The harness agent overlay must be an array of agent records."
+    );
 
     // An absent overlay is "no decisions", never an error.
     let fresh = Fixture::new("agents-absent");
@@ -861,6 +905,7 @@ fn journal_appends_reads_and_reports_problems() {
                 record(1, 2, "two"),
                 record(2, 3, "three")
             ],
+            rollbacks: Vec::new(),
             header: Some(JournalHeaderRecord {
                 session_id: "session-j".to_owned(),
                 created_at,
@@ -1065,7 +1110,7 @@ fn journal_appends_reads_and_reports_problems() {
     // record, `type`/`v` LAST. Keeping records 0 and 2 is gap-PRESERVING - a compaction does not
     // renumber events it did not change - and the reader has to say so afterwards.
     journal
-        .rewrite(&[record(0, 1, "one"), record(2, 3, "three")])
+        .rewrite(&[record(0, 1, "one").into(), record(2, 3, "three").into()])
         .expect("rewrite succeeds");
 
     let rewritten = std::fs::read_to_string(journal.path()).expect("readable");
@@ -1160,6 +1205,7 @@ fn journal_appends_reads_and_reports_problems() {
         journal.read(),
         JournalReadResult {
             events: Vec::new(),
+            rollbacks: Vec::new(),
             header: Some(JournalHeaderRecord {
                 session_id: "session-j".to_owned(),
                 created_at: truncated_at,
@@ -1189,6 +1235,7 @@ fn journal_appends_reads_and_reports_problems() {
         journal.read(),
         JournalReadResult {
             events: Vec::new(),
+            rollbacks: Vec::new(),
             header: None,
             problems: Vec::new(),
             empty: true,
@@ -1318,7 +1365,10 @@ fn journal_write_path_matches_the_typescript_bytes() {
     // REWRITE (`observations.rewrite.bytes`): the kept records (indices 0 and 2 - the fixture keeps
     // no middle record) in the REWRITE key order under a fresh header, with no renumbering.
     journal
-        .rewrite(&[fixture_records[0].clone(), fixture_records[2].clone()])
+        .rewrite(&[
+            fixture_records[0].clone().into(),
+            fixture_records[2].clone().into(),
+        ])
         .expect("rewrite succeeds");
 
     let rewritten = std::fs::read_to_string(journal.path()).expect("readable");
@@ -1395,6 +1445,7 @@ fn journal_write_path_matches_the_typescript_bytes() {
         journal.read(),
         JournalReadResult {
             events: Vec::new(),
+            rollbacks: Vec::new(),
             header: None,
             problems: Vec::new(),
             empty: true,
@@ -3787,6 +3838,7 @@ fn tool_detail_execution_gate_and_card_membership_serialize_exactly() {
             session_id: "s1".to_string(),
             declared: true,
             enabled: true,
+            switchable: true,
             origin: contract::SessionToolOrigin::Catalogue,
             r#protected: true,
             source_available: false,

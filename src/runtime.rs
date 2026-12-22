@@ -487,6 +487,16 @@ fn build_runtime(
     // process touching `state.json`, which is the Rust shape of TS's startup abort.
     validate_supported_execution(&config)?;
 
+    // THE STRICT BROWSER DEPENDENCY LOAD: validate the remaining executable/endpoint/performance
+    // settings and aggregate every bad value into one startup refusal. There is no family enable
+    // variable. A missing Chromium is not a startup error; it surfaces on the first browser call.
+    let _browser_options = config::load_browser_config(&environment::harness_runtime_env())?;
+
+    // THE STRICT CANVAS DEPENDENCY LOAD: validate the remaining scene/launch-posture settings.
+    // There is no family enable variable. Missing binaries and endpoints are invocation-time
+    // dependencies, while unusable configured values abort startup with the aggregated refusal.
+    let _canvas_options = config::load_canvas_config(&environment::harness_runtime_env())?;
+
     // The BOOT document, kept aside because it is the reset target `PATCH /config` nulls point at
     // (`api.ts:789-793 shipped` + `:1384-1385`, which resets to `defaults`, i.e. the environment's
     // values - NOT to whatever a saved `globalSettings` later moved them to), and because
@@ -595,6 +605,26 @@ fn build_runtime(
         Arc::clone(&hub),
         Some(task_host),
     ));
+
+    // The browser host map (W3/W4b): ONE per store, built by the tool registry only when the
+    // strict load resolved a posture — the deployment-global one-shot capture pool PLUS the
+    // PER-SESSION instance registries (TS `createBrowserInstanceRegistry` per harness). The
+    // store hands each session's tool-context builders its OWN registry-bound host
+    // (`browser_host_for`), so the `screenshot` `browserId` arm and the three instance rows
+    // run over the calling session's registry in production wiring; the `screenshot` row
+    // registers Live in exactly this condition.
+    if let Some(browser_hosts) = tools.browser_hosts() {
+        store.set_browser_hosts(Arc::clone(browser_hosts));
+    }
+
+    // The canvas registry map (W11/T22): ONE per store, built by the tool registry only
+    // when the strict canvas load resolved a posture. The store's session-delete hook
+    // disposes each session's scenes through it (the reset path deliberately does not —
+    // the TS asymmetry), and the dispatch's canvas arms resolve the calling session's
+    // registry from the same map.
+    if let Some(canvas_hosts) = tools.canvas_hosts() {
+        store.set_canvas_hosts(Arc::clone(canvas_hosts));
+    }
 
     // `Store::open` can only derive the runtime knobs from the trio it is handed, so the loaded
     // `ServerConfig` goes in now: `runtime_execution` on a session resource is

@@ -253,9 +253,15 @@ impl Store {
     }
 
     /// The CORE names this session's agents have in context on every request: the frozen
-    /// definition's `coreTools`, filtered by the LIVE registration gate (a conditional row whose
-    /// provider is gone is not callable), minus the conversation's switches, plus created core
-    /// registrations.
+    /// definition's `coreTools` UNION the deployment's live configured core rows, filtered by the
+    /// same live-registration gate declarations use and by the conversation's switches, plus
+    /// created core registrations.
+    ///
+    /// The union is necessary because the frozen definition is deliberately historical: thread
+    /// tools became live Core declarations after sessions frozen them, and their names were absent
+    /// from the older `definition.core_tools`. Recomputing the whole set from configuration would
+    /// instead let a deployment change rewrite provenance, so `definition_core_names` stays the
+    /// frozen `declared` answer and only this call-axis membership grows.
     ///
     /// This is the discovery answer's `alreadyAvailable` and the call axis's core half. It is not
     /// read through `runtime.is_declared` because that predicate also applies the operator's deny
@@ -263,15 +269,24 @@ impl Store {
     /// denied CORE name under `forbidden` instead of silently dropping it.
     #[must_use]
     pub fn core_declared_names(&self, state: &SessionState) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .definition_core_names(state)
-            .into_iter()
-            .filter(|name| !state.disabled_tools.contains(name))
-            .filter(|name| {
-                crate::tools::catalogue::find(name)
-                    .is_some_and(|_| self.runtime.is_registered(name))
-            })
-            .collect();
+        let definition = self.definition_of(state);
+        let configured = self.runtime.configured_core_names(&definition.subagents());
+        let mut names: Vec<String> = self.definition_core_names(state);
+
+        for name in configured {
+            if !names.iter().any(|seen| seen == &name) {
+                names.push(name);
+            }
+        }
+
+        // Registration and the conversation's switch compose exactly as `is_declared_with` does:
+        // an unregistered / conditional row cannot enter the live set, and withheld is the only
+        // per-session gate removed here. The operator deny remains a declaration-layer fact, just
+        // as it is for every frozen core name.
+        names.retain(|name| {
+            crate::tools::catalogue::find(name).is_some_and(|_| self.runtime.is_registered(name))
+                && !state.disabled_tools.contains(name)
+        });
 
         // A created tool registered at `visibility: "core"` is a core DECLARATION too, even though
         // the frozen definition never names it: the reference's `visibleCoreTools` reads the live
@@ -342,7 +357,60 @@ impl Store {
             });
         }
 
+        // THE LIVE DELEGATION DECLARATION (W7, `agentDelegateMetadata`, `delegate.tool.ts:287-343`):
+        // the installed catalogue row names a FREE-FORM agent string; the model-facing projection
+        // carries the caller's LEGAL TARGETS as the `agent` enum and the allowlist description
+        // that names them. Re-minted PER REQUEST here (the pendingOnly-window precedent below: a
+        // per-request read, no rebuild), from the policy's subagents list — the entry-relative
+        // strictly-lower-ranked members (`registry/descriptor.rs::subagents`), which is the only
+        // roster read a declaration site has. An empty list never reaches this projection (the
+        // core gate hides the row), so the no-targets literal stays the catalogue row itself.
+        if !policy.subagents.is_empty() {
+            for decl in &mut declarations {
+                if decl.name == crate::tools::delegate::DELEGATE_TOOL_NAME {
+                    *decl = crate::tools::delegate::projected_declaration(decl, &policy.subagents);
+                }
+            }
+        }
+
+        // THE PENDING-ONLY WINDOW (W5b-ii, `offerDeclarations`, `harness.ts:8027-8043`):
+        // `toolCancel` is declared ONLY while this actor has work in flight — a per-request
+        // read of the board, no rebuild — and a WITHHELD name is not declared even a
+        // pending-only control (the session switch outranks every grant below). The
+        // reserved `async` switch rides the row's advertised copy (inert: the control
+        // answers inline and never schedules), and the row is NEVER in the standing set:
+        // `is_declared` stays false for it, so `declared_names` and the seed omit it.
+        if !state
+            .disabled_tools
+            .contains(crate::tools::TOOL_CANCEL_NAME)
+            && self.board_has_pending_for_session(state)
+            && let Some((description, parameters)) = crate::tools::pending_cancel_declaration()
+        {
+            declarations.push(ToolDecl {
+                name: crate::tools::TOOL_CANCEL_NAME.to_owned(),
+                description,
+                parameters,
+            });
+        }
+
         declarations
+    }
+
+    /// The window's board read (W5b-ii): does any of this session's ACTIVE runs have
+    /// pending work on the store's board? The actor key is the run's scheduler identity
+    /// (`thread:<id>` for a conversation, the turn id for a threadless run — the same
+    /// spelling `turn.rs` registers under), and `declarations_for` is a per-request read
+    /// with no run identity of its own, so every active run's board is consulted.
+    fn board_has_pending_for_session(&self, state: &SessionState) -> bool {
+        state.active.iter().any(|run| {
+            let key = if run.thread_id.is_empty() {
+                run.turn_id.clone()
+            } else {
+                format!("thread:{}", run.thread_id)
+            };
+
+            !self.scheduler.board.pending(Some(&key)).is_empty()
+        })
     }
 
     /// The registration/enablement state a runtime call is made with (`ports::ToolPolicy`).
@@ -397,8 +465,10 @@ impl Store {
     /// `GET /sessions/:id/tools` (`api.ts:820-860`): the catalogue rows, filtered and paged, with the
     /// created tools appended.
     ///
-    /// ONE STATE, FOUR FIGURES (`api-reads.ts:1250-1351`): `declared` is the CORE view, `enabled` is
-    /// the call axis (`tools_for`), `origin` is keyed on the capped set, and `protected` is the live
+    /// ONE STATE, FIVE FIGURES (`api-reads.ts:1250-1351` plus the live registration axis):
+    /// `declared` is the frozen CORE view, `enabled` is the call axis (`tools_for`) PLUS the
+    /// pending-only `toolCancel` exception (see the row loop's comment), `switchable` is
+    /// the PATCH gate, `origin` is keyed on the capped set, and `protected` is the live
     /// registration's `visibility: "core"`. None is derived from another.
     #[must_use]
     pub fn session_tool_rows(
@@ -424,18 +494,28 @@ impl Store {
         let mut rows: Vec<SessionToolSummary> = Vec::new();
 
         // Catalogue rows, in catalogue order (`api-reads.ts:830-860`). Every row, including the
-        // four the GLOBAL page withholds, is considered here - but `toolCancel` is NOT registered in
-        // this build: it is a pending-only background-cancellation control, and this runtime has no
-        // background tool scheduler or pending list to make it actionable. F6: a non-live
-        // conditional control must not be faked as a `core/protected` row; its REST detail, PATCH
-        // and DELETE therefore answer the shared unknown-name 404 through this omission. The other
-        // catalogued-only names remain listed as inventory, which T14 deliberately chose.
+        // four the GLOBAL page withholds, is considered here. `toolCancel` joined this set in
+        // W5b-ii: the scheduler landed and the control registers, so the session toolbox carries
+        // its row (declared false — not the frozen definition's; ENABLED unless the switch says
+        // otherwise — the pending-only exception below; protected — its visibility is core). The
+        // T18-F6 omission stood only while the name was `Registration::Absent`.
         for summary in self.runtime.catalogue_summaries() {
-            if summary.name == "toolCancel" {
-                continue;
-            }
             let is_declared = core_names.contains(&summary.name);
-            let is_enabled = enabled.contains(&summary.name);
+            // THE CALL AXIS plus THE PENDING-ONLY EXCEPTION (R4/T10). The enabled SET states the
+            // reference's two kernel halves (`api-reads.ts:1337`: `!withheld && (!holdsSlot ||
+            // inCappedSet)`) for every name it carries. `toolCancel` is the ONE catalogue row the
+            // set cannot state: it is pending-only, so it is never in the frozen `coreTools` nor
+            // in the searchable seed, yet it is a registered slotless control the model is offered
+            // while the window is open — "on unless this conversation switched it off". The
+            // fallback therefore NAMES THIS ROW ALONE. T10 rejected the general slotless formula:
+            // it also flips unconfigured `fetch` and a flat roster's `delegate` on, and the
+            // reference has NO row for either in those postures (its rows map the LIVE registry),
+            // so those Rust inventory rows keep the registration-gated call-axis figure.
+            // `toolCreate`/`toolRegistry` stay off (Absent); a slot-holder's figure is the
+            // capped-set membership alone.
+            let is_enabled = enabled.contains(&summary.name)
+                || (summary.name == crate::tools::TOOL_CANCEL_NAME
+                    && !state.is_withheld(&summary.name));
             let origin = state.tool_origin_of(&summary.name);
             let created = state.created_tools.get(&summary.name);
             let mut row = read::session_tool_row_shell(
@@ -443,6 +523,9 @@ impl Store {
                 state.id(),
                 is_declared,
                 is_enabled,
+                // The EXACT predicate behind `set_session_tool_enabled`'s registration gate, so a
+                // row cannot look switchable here while its PATCH answers Unknown tool 404.
+                state.is_registered_name(&summary.name),
                 origin,
                 // `api-reads.ts:1347`: the kernel's own `remove` rule - the LIVE registration's
                 // visibility is core - not the frozen definition's membership and not the switch.
@@ -481,6 +564,9 @@ impl Store {
                 state.id(),
                 false,
                 enabled.contains(&tool.name),
+                // A created revision is always a live session registration, even though this build
+                // cannot compile its body.
+                state.is_registered_name(&tool.name),
                 SessionToolOrigin::Created,
                 is_protected(self, state, &tool.name),
                 true,
@@ -1045,6 +1131,29 @@ impl Store {
             name: name.to_owned(),
             arguments,
             call_id: call_id.to_owned(),
+            // THE CALLER IDENTITY OF A MANUAL CALL (W6): no conversation addresses it, so the
+            // session's entry agent is the honest default — the same figure a threadless run
+            // reports — with the thread empty (the store's "no conversation" spelling) and the
+            // run depth at the top level.
+            agent: {
+                let entry = state.primary_agent();
+
+                crate::ports::AgentIdentity {
+                    name: entry.clone(),
+                    rank: read::session_agent_rank(
+                        &entry,
+                        state.session_agents.get(&entry),
+                        &state.definition(),
+                    ),
+                    model: state.model(),
+                    // A manual call runs at the top level: no ancestry.
+                    lineage: Vec::new(),
+                    // A manual call is never a branch run (W7b).
+                    branch: None,
+                }
+            },
+            thread_id: String::new(),
+            run_depth: 0,
             session_id: Some(state.id().to_owned()),
             cwd: self.cwd(),
             signal: tokio_util::sync::CancellationToken::new(),
@@ -1061,6 +1170,9 @@ impl Store {
                 .task_host
                 .clone()
                 .map(|host| host as std::sync::Arc<dyn crate::ports::TaskHost>),
+            // The session's browser host (W4b), read lock-free: a REST manual call runs the
+            // same `screenshot` body a model call does, over THIS session's registry.
+            browser: self.browser_host_for(state.id()),
             // Snapshot the created-tool ledger HERE, while the caller's lock is still held, and
             // ONLY for the two entries that read it: a snapshot clones every created tool's body,
             // which a `read`/`shell` call would pay for nothing. The tool body runs after the lock
@@ -1085,6 +1197,55 @@ impl Store {
             // otherwise clone the store for nothing. `toolRequest` is session-bound, so a global
             // manual call never reaches here (`api/tools.rs` sets `None`).
             discovery: (name == "toolRequest").then(|| self.session_discovery(state)),
+            // The ledger read seam (W6), built for the two session-bound agent doors and the
+            // four thread doors — the same "one entry, one seam" economy the discovery line
+            // above states. The thread tools ride it from W8b onward: TS's manual-execution
+            // posture RUNS all four through the live harness reference (`AUTHORITY_RUNTIME_METHODS`
+            // routes threadSend/threadList/threadDelete to the canonical harness and threadRead
+            // reads through it, `server/workers/capability.ts:432-455`), so the REST door here
+            // wires the handle for the same six names instead of answering their no-harness
+            // throws. A global manual call (`api/tools.rs`) never reaches here. W9a adds the
+            // FOUR record doors to the same rule: TS's `records`/`profiles`/`chapters`/
+            // `locations` entries route every call through `context.harness.runtime.executeRecords`
+            // (`records.tool.ts:396-399` and siblings), so a REST manual call runs them through
+            // the live engine exactly like a model call. W9b adds `tasks` to the same rule: its
+            // entry routes identically (`tasks.tool.ts:225`), and the door joined the record
+            // family — a manual call that answered the no-harness throw here would be the
+            // mismatch's last trace.
+            agent_runs: (name == "agentManage"
+                || name == "agentResult"
+                || name == "threadList"
+                || name == "threadRead"
+                || name == "threadSend"
+                || name == "threadDelete"
+                || name == "records"
+                || name == "tasks"
+                || name == "profiles"
+                || name == "chapters"
+                || name == "locations"
+                // W10: `knowledge` joins the same rule — TS's entry routes every call through the
+                // live harness seam (`knowledge.tool.ts:970`, `context.harness.knowledge`), so a
+                // REST manual call runs it through the deployment base exactly like a model call.
+                || name == "knowledge")
+                .then(|| {
+                    std::sync::Arc::new(crate::store::session::SessionAgentRuns::new(
+                        self,
+                        state.id(),
+                    )) as std::sync::Arc<dyn crate::ports::AgentRuns>
+                }),
+            // THE NESTED-RUN HOST (W7), built for the `delegate` door only: a manual delegation
+            // call runs its child through this session's machinery exactly like a model call. A
+            // global manual call (`api/tools.rs`) never reaches here.
+            delegation: (name == crate::tools::delegate::DELEGATE_TOOL_NAME).then(|| {
+                std::sync::Arc::new(crate::store::turns::SessionDelegationHost::new(
+                    self,
+                    state.id(),
+                )) as std::sync::Arc<dyn crate::ports::DelegationHost>
+            }),
+            // THE RUN SCOPE (W7): a manual call owns no run scope, so the trace the `delegate`
+            // door would install keys on an empty scope — nothing is addressed later, exactly
+            // like a host `runtime.delegate` with neither scope nor call id (`harness.ts:7256-7262`).
+            run_scope: String::new(),
         }
     }
 
@@ -1264,6 +1425,29 @@ impl SessionDiscovery {
             .filter_map(|name| self.core_row(state, &name))
             .collect()
     }
+
+    /// T28's board read (W5b-ii): pending work for this session's actors BEYOND the
+    /// calling `toolRequest` call itself. The caller's own entry is the one named
+    /// `toolRequest` under its actor key (a lane is single-flight, so that is at most
+    /// one); dropping it and requiring the rest keeps a self-pending call from making
+    /// `toolCancel` look actionable on every discovery query.
+    fn pending_cancel_actionable(&self, state: &SessionState) -> bool {
+        state.active.iter().any(|run| {
+            let key = if run.thread_id.is_empty() {
+                run.turn_id.clone()
+            } else {
+                format!("thread:{}", run.thread_id)
+            };
+
+            let mut entries = self.store.scheduler.board.pending(Some(&key));
+
+            if let Some(position) = entries.iter().position(|entry| entry.name == "toolRequest") {
+                entries.remove(position);
+            }
+
+            !entries.is_empty()
+        })
+    }
 }
 
 impl ToolDiscovery for SessionDiscovery {
@@ -1292,7 +1476,27 @@ impl ToolDiscovery for SessionDiscovery {
                 .session(&self.session_id)
                 .ok_or_else(|| session_discovery_missing(&self.session_id))?;
             let pool = self.searchable_pool(state);
-            let declared = self.core_pool(state);
+            let mut declared = self.core_pool(state);
+
+            // T28's window (W5b-ii, `declaredForDiscovery`, `harness.ts:3153-3199`): the
+            // standing core view PLUS `toolCancel` while the control is genuinely
+            // actionable for this actor — the exact condition `offerDeclarations` uses
+            // (board non-empty, name not withheld). A withheld name is lost from BOTH
+            // views: reporting a control as callable while the launch gate refuses it is
+            // the lie T28 exists to prevent. The CALLING `toolRequest` call is pending
+            // while it runs, so counting it would answer every discovery query with a
+            // false yes: the window drops the one entry named `toolRequest` (the caller's
+            // own — a lane is single-flight, so at most one such entry is this actor's)
+            // and requires the rest to be non-empty.
+            if !state
+                .disabled_tools
+                .contains(crate::tools::TOOL_CANCEL_NAME)
+                && self.pending_cancel_actionable(state)
+                && let Some(row) = self.core_row(state, crate::tools::TOOL_CANCEL_NAME)
+            {
+                declared.push(row);
+            }
+
             let mut active = state.discovered_tools.clone();
             let runtime = std::sync::Arc::clone(&store.runtime);
             let denied = |name: &str| !runtime.globally_enabled(name);

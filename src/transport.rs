@@ -17,10 +17,34 @@
 //!     the model has not stopped generating (`openai.ts:22-25`);
 //!   * a body that closes without the `[DONE]` sentinel AND without a `finish_reason` never
 //!     reported a completed generation. It is a FAILED request, not an empty answer, and the
-//!     caller retries it (`openai.ts:820-830`, the R1 truncation guard);
+//!     caller retries it (`openai.ts:820-830`, the R1 truncation guard) — with the ONE
+//!     exemption the 2026-11-19 liveness fix added: a body whose every tool call's arguments
+//!     parse to a plain JSON object IS a completed tool round (`completeToolRound`,
+//!     `openai.ts:2512-2513`), so the guard spares it and the round launches like any other;
 //!   * the error TEXT is part of the contract, because it is what the retry event, the turn
 //!     row and the model all display: [`TransportError`]'s `Display` reproduces TypeScript's
 //!     sentences verbatim.
+//!
+//! TOOL-CALL COMPOSITION LIVENESS (the 2026-11-19 fixes, `docs/tasks/
+//! 2026-11-19-tool-call-composition-visibility.md`; TS authority
+//! `packages/underload/harness/src/engine/transport/openai.ts`):
+//!   * DE-MULTIPLEXING (`slotForFragment`, `openai.ts:1038-1062`): a numeric `index` is
+//!     authoritative; without one, a known `id` names its slot; an UNSEEN `id` OPENS the slot
+//!     one past the highest in use; without either, the fragment follows the slot the provider
+//!     was streaming (`open_index`), which is 0 exactly when it never sent an index.
+//!   * NAME ECHO GUARD (`mergeToolCallDelta`, `openai.ts:1077-1132`, F2 revision): name
+//!     fragments APPEND, and the ONLY drop is a fragment byte-identical to the slot's whole
+//!     accumulated name. No argument-length clause — `deleg` + `ate` must concatenate.
+//!   * MINTED IDS (`finishToolCalls`, `openai.ts:1189-1215`): an id-less call is flushed as
+//!     `harness-call-<slot>` (collision-bumped), never `''`, so parallel anonymous calls stay
+//!     pairable on replay: both transcript sides (`tool_calls[].id` and `tool_call_id`) read
+//!     the same string because both are built from the ONE [`ToolCall`] this module mints.
+//!
+//! R5 (throttled `progress` frames, `openai.ts:1159-1184`) is N/A HERE: [`StreamEvent`] has
+//! no progress kind and this transport has no channel toward the projector (`crate::projector`
+//! consumes committed rows, not stream frames), so there is nothing to route a composition
+//! heartbeat into. It is display-plane only; the terminal frame remains the only place a
+//! complete tool call appears.
 //!
 //! NO RETRIES AND NO TIMEOUTS LIVE HERE. TypeScript puts the retry loop in
 //! `core/agent.ts`, and [`crate::turn`] is that loop; this module only obeys the
@@ -44,6 +68,14 @@ pub const VIDEO_HOST: &str = "openrouter.ai";
 pub const MALFORMED_FRAME_ECHO_CHARS: usize = 200;
 /// The `[DONE]` sentinel that ends a provider stream.
 pub const DONE_SENTINEL: &str = "[DONE]";
+/// The prefix of the id the transport MINTS for a tool call the provider sent without one
+/// (`openai.ts:1153`). `id: ''` used to be flushed as-is, and replay pairs a `tool` result
+/// with its call BY ID: several id-less parallel calls all answered `''` and became
+/// unpairable. The minted id is the ONE string on the assistant message (`tool_calls[].id`,
+/// the `wire_messages` arm) and on the matching result (`tool_call_id`, the `Tool` arm), both
+/// built from the single [`ToolCall`] this module returns. Pins:
+/// `tests/transport_tool_call_liveness.rs`.
+pub const SYNTHETIC_TOOL_CALL_ID_PREFIX: &str = "harness-call-";
 
 /// One streamed delta the caller should show or account for.
 ///
@@ -362,7 +394,27 @@ impl OpenAiClient {
             )));
         }
 
-        if !accumulator.sentinel && accumulator.finish_reason.is_none() {
+        // Flush the accumulator BEFORE the truncation guard, because the guard has to know
+        // whether the tool round it is looking at is finished (`openai.ts:2487-2489`).
+        let tool_calls = finish_tool_calls(&accumulator.pending);
+
+        // A tool round counts as COMPLETE when every accumulated call carries arguments that
+        // parse to a JSON OBJECT — the same test the outbound wire applies
+        // ([`is_plain_json_object`]), so a block that would have to be repaired on the way
+        // out is never accepted as finished here. A call whose provider streamed
+        // `arguments: ''` (or nothing) does NOT count: `''` is not a JSON object and the
+        // transport cannot tell "no arguments" from "cut before the first argument byte", so
+        // that shape keeps the conservative retry it always kept (`openai.ts:2491-2498`).
+        let complete_tool_round = !tool_calls.is_empty()
+            && tool_calls
+                .iter()
+                .all(|call| is_plain_json_object(&call.arguments));
+
+        // The R1 guard, with the liveness exemption (`openai.ts:2515-2539`): a body that
+        // closed without `[DONE]` and without a finish_reason is a FAILED request EXCEPT
+        // when the tool round above is complete — that generation IS finished, it just never
+        // said so, and discarding it walked the generic re-generation ladder.
+        if !accumulator.sentinel && accumulator.finish_reason.is_none() && !complete_tool_round {
             return Err(TransportError::Truncated);
         }
 
@@ -372,27 +424,23 @@ impl OpenAiClient {
             text,
             reasoning,
             pending,
+            slots_by_id: _,
+            open_index: _,
             usage,
             finish_reason,
             sentinel: _,
         } = accumulator;
 
         // A provider that reports tool calls without a finish_reason still requested tools;
-        // treat that as a tool turn (`openai.ts:834-836`).
+        // treat that as a tool turn (`openai.ts:834-836`). The minted flush answers for
+        // exactly the slots `pending` holds, so the emptiness test is the same either way.
         let stop_reason =
             finish_reason.or_else(|| (!pending.is_empty()).then(|| "tool_calls".to_owned()));
 
         Ok(StreamResult {
             text,
             reasoning,
-            tool_calls: pending
-                .values()
-                .map(|call| ToolCall {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    arguments: call.arguments.clone(),
-                })
-                .collect(),
+            tool_calls,
             usage,
             stop_reason,
         })
@@ -411,6 +459,15 @@ struct Accumulator {
     reasoning: String,
     /// `delta.tool_calls[]` merged by stream index (`openai.ts:655-684`).
     pending: BTreeMap<i64, PendingCall>,
+    /// Which id opened which slot (`openai.ts` `stream.slotsById`): the de-multiplexing's
+    /// "known id" table. A slot exists exactly when the provider opened a call; slots are
+    /// never removed, so the map only grows.
+    slots_by_id: BTreeMap<String, i64>,
+    /// The slot the provider is CURRENTLY streaming (`openai.ts` `stream.openIndex`). It is
+    /// 0 exactly when the provider never sent an index — the single-call shape the old
+    /// `unwrap_or(0)` was written for — and it can never land a late index-less fragment in a
+    /// slot the provider has already moved on from.
+    open_index: i64,
     usage: Option<HarnessUsage>,
     finish_reason: Option<String>,
     /// Whether the `[DONE]` sentinel was actually seen.
@@ -508,14 +565,60 @@ impl Accumulator {
         Ok(())
     }
 
-    /// Merges one `delta.tool_calls[]` fragment into its index slot
-    /// (`openai.ts:663-684`).
+    /// Which slot one `delta.tool_calls[]` fragment belongs to — the whole de-multiplexing
+    /// rule (`slotForFragment`, `openai.ts:1038-1062`), pinned both directions by
+    /// `tests/transport_tool_call_liveness.rs`:
+    ///
+    ///   1. a NUMERIC `index` is authoritative — the provider is naming the slot;
+    ///   2. no `index`, but an `id` this stream already uses → that slot;
+    ///   3. no `index`, and an `id` this stream has NEVER used → the fragment is OPENING a
+    ///      second call (a gateway that sends ids but no indexes is still describing parallel
+    ///      calls). It gets a fresh slot one past the highest in use, which keeps flush order
+    ///      equal to the order the provider introduced them in;
+    ///   4. no `index`, no `id` → `open_index`, the slot currently being streamed.
+    ///
+    /// It MUTATES `open_index`: answering "which slot?" is also the moment the accumulator
+    /// learns which slot the provider is on.
+    fn slot_for_fragment(&mut self, fragment: &Map<String, Value>) -> i64 {
+        if let Some(index) = fragment.get("index").and_then(Value::as_i64) {
+            self.open_index = index;
+
+            return index;
+        }
+
+        let Some(id) = fragment
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return self.open_index;
+        };
+
+        if let Some(slot) = self.slots_by_id.get(id) {
+            return *slot;
+        }
+
+        // One past the highest slot in use; `0` when the map is still empty. The fold is TS's
+        // `let next = 0; for (key of keys) next = Math.max(next, key + 1)`.
+        let next = self
+            .pending
+            .keys()
+            .fold(0i64, |highest, key| highest.max(key + 1));
+
+        self.open_index = next;
+
+        next
+    }
+
+    /// Merges one `delta.tool_calls[]` fragment into its slot
+    /// (`mergeToolCallDelta`, `openai.ts:1064-1141`). The provider sends `id` and
+    /// `function.name` once and `function.arguments` in pieces.
     fn merge_tool_call(&mut self, fragment: &Value) {
         let Some(map) = fragment.as_object() else {
             return;
         };
 
-        let index = map.get("index").and_then(Value::as_i64).unwrap_or(0);
+        let index = self.slot_for_fragment(map);
         let mut entry = self.pending.get(&index).cloned().unwrap_or_default();
 
         if let Some(id) = map
@@ -524,14 +627,32 @@ impl Accumulator {
             .filter(|id| !id.is_empty())
         {
             entry.id = id.to_owned();
+            self.slots_by_id.insert(id.to_owned(), index);
         }
 
+        // NAME FRAGMENTS — the splitting rule, pinned both directions by
+        // `tests/transport_tool_call_liveness.rs` (TS: `openai.ts:1077-1132`). A non-empty
+        // `function.name` fragment is APPENDED — always — UNLESS it is byte-identical to the
+        // name the slot already holds, which makes it an ECHO of the whole name rather than a
+        // piece of it. WHY: OpenAI streams a name in PIECES before the first argument byte
+        // (`{"name":"de"}` then `{"name":"legate"}`), so those pieces MUST concatenate;
+        // several relays instead REPEAT the whole name on EVERY delta of the block, and an
+        // unconditional append turned `delegate` into `delegatedelegate` — one unresolvable
+        // call fails the WHOLE multi-call block.
+        //
+        // `entry.name == name` is the ONLY drop (F2 revision: the earlier version ALSO
+        // dropped every name once the slot had taken an argument byte; that clause was
+        // strictly broader and regressed a shape the OpenAI schema permits — a name piece
+        // arriving AFTER the first argument byte: `deleg` → args → `ate` must flush
+        // `delegate`). The trade-off it keeps: a name legitimately streamed as two
+        // byte-identical pieces (`'a'` + `'a'` → `'a'`) is lost, which no provider does.
         let function = map.get("function");
 
         if let Some(name) = function
             .and_then(|function| function.get("name"))
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
+            && name != entry.name
         {
             entry.name.push_str(name);
         }
@@ -545,6 +666,59 @@ impl Accumulator {
 
         self.pending.insert(index, entry);
     }
+}
+
+/// Flushes the accumulator in stream-index order — the order the model emitted the calls
+/// in — minting an id for every slot the provider left anonymous (`finishToolCalls`,
+/// `openai.ts:1189-1215`). Deterministic: the fragments fully determine the ids, so the
+/// pins stay exact. A minted id never duplicates an id the provider DID send in the same
+/// block, nor another minted one: the bump counter walks `harness-call-<slot>-1`, `-2`, …
+fn finish_tool_calls(pending: &BTreeMap<i64, PendingCall>) -> Vec<ToolCall> {
+    let mut taken: Vec<String> = Vec::new();
+
+    for call in pending.values() {
+        if !call.id.is_empty() {
+            taken.push(call.id.clone());
+        }
+    }
+
+    pending
+        .iter()
+        .map(|(index, call)| {
+            if !call.id.is_empty() {
+                return ToolCall {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                };
+            }
+
+            let mut id = format!("{SYNTHETIC_TOOL_CALL_ID_PREFIX}{index}");
+            let mut bump = 1usize;
+
+            while taken.contains(&id) {
+                id = format!("{SYNTHETIC_TOOL_CALL_ID_PREFIX}{index}-{bump}");
+                bump += 1;
+            }
+
+            taken.push(id.clone());
+
+            ToolCall {
+                id,
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The outbound-wire completeness test (`isPlainJsonObject`, `openai.ts:329-341`): the raw
+/// text parses to a plain JSON OBJECT and nothing else. `null`, arrays, scalars, `''` and
+/// anything unparseable are all `false`, so a round that would have to be repaired on the
+/// way out (by [`wire_arguments`]) is never declared finished here.
+#[must_use]
+fn is_plain_json_object(raw: &str) -> bool {
+    matches!(serde_json::from_str::<Value>(raw), Ok(Value::Object(_)))
 }
 
 /// Extracts the payload of one SSE line, or `None` for anything that is not a data frame
@@ -648,15 +822,64 @@ pub fn wire_tool(decl: &ToolDecl) -> Value {
     })
 }
 
-/// Which attachment profile one list is read under (`openai.ts:76-92`).
+/// Which attachment profile one list is read under (`openai.ts:150-166`).
 ///
 /// `file_parts` is the real difference: an UPLOADED `file` has no documented part and is an
 /// explicit error, while a tool-attached `file` is sent as the same file part a PDF uses,
-/// because the user asked for downloaded files generally.
+/// because the user asked for downloaded files generally. `limits` is the profile's
+/// provider-message shaping (`openai.ts:152`): the two figures `groupToolMedia` splits a
+/// block by, and - through [`MediaLimits::cap_refusal`] - the caps the wire re-validates
+/// the list against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AttachmentPolicy {
     allow_video: bool,
     send_file_parts: bool,
+    limits: MediaLimits,
+}
+
+/// The profile's provider-message figures - the count/totalBytes legs of
+/// `HarnessAttachmentLimits` (`attachments.ts:62-93`), consumed by `groupToolMedia`
+/// (`openai.ts:579-605`). The per-attachment gate is deliberately NOT carried here: its
+/// constant lives with the download profile in `crate::tools::result`, and
+/// [`MediaLimits::cap_refusal`] consults that module's gate instead of restating it.
+///
+/// UPLOAD states the historical gate names with values no comparison can refuse (TS's
+/// `Number.MAX_SAFE_INTEGER`; the Rust maxima are the same statement), because the
+/// unrestricted-admission wave removed every upload byte/count cap - user-submitted media
+/// stays unbounded at the wire. DOWNLOAD is the trusted profile tool-fetched media keeps:
+/// 4 entries / 80 MiB per group (`openai.ts:162-166` `toolMediaPolicy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MediaLimits {
+    count: usize,
+    total_bytes: u64,
+}
+
+impl MediaLimits {
+    /// The upload profile: unbounded, so neither grouping nor the cap gate ever fires.
+    const UPLOAD: Self = Self {
+        count: usize::MAX,
+        total_bytes: u64::MAX,
+    };
+
+    /// The download profile: the crate's own constants (`crate::tools::result`), never
+    /// duplicated or relocated here.
+    const DOWNLOAD: Self = Self {
+        count: crate::tools::result::MAX_DOWNLOAD_ATTACHMENTS,
+        total_bytes: crate::tools::result::MAX_DOWNLOAD_TOTAL_ATTACHMENT_BYTES,
+    };
+
+    /// The profile's cap gate. The DOWNLOAD profile's three gates (count, per-entry decoded
+    /// bytes, total) are `crate::tools::result::download_media_refusal`'s - the reference's
+    /// gate order and wording - because those constants live there. The UPLOAD profile
+    /// admits any count and any size, so its gate never refuses.
+    #[must_use]
+    fn cap_refusal(&self, attachments: &[HarnessAttachment]) -> Option<String> {
+        if *self == Self::DOWNLOAD {
+            crate::tools::result::download_media_refusal(attachments)
+        } else {
+            None
+        }
+    }
 }
 
 /// The `data:` URL form of one attachment (`openai.ts:95-96`).
@@ -772,6 +995,16 @@ fn wire_user_content(
     // hand-built transcript may never have gone through the store (`openai.ts:189-191`).
     let validated = validate_attachments(attachments)
         .map_err(|error| TransportError::UnsupportedAttachment(error.message))?;
+
+    // THE PROFILE'S CAP GATE (`openai.ts:622-638`: every synthetic media message is
+    // re-validated under its OWN profile - the download profile's caps for tool media,
+    // the unbounded upload profile for composer bytes). It runs AFTER the grammar
+    // validator on purpose: the cap arithmetic measures `data`, and the validator is what
+    // proves the text canonical and `size` equal to its decoded length, so no gate ever
+    // measures a string it has not read.
+    if let Some(message) = policy.limits.cap_refusal(&validated) {
+        return Err(TransportError::UnsupportedAttachment(message));
+    }
 
     let mut positioned: Vec<(usize, usize)> = Vec::with_capacity(validated.len());
 
@@ -899,22 +1132,22 @@ fn prepare_tool_media<'a>(pending: &[PendingMedia<'a>]) -> Vec<(HarnessAttachmen
     prepared
 }
 
-/// `groupToolMedia` (`openai.ts:394-420`): split one block into the groups ONE provider
-/// message may carry, bounded by the profile's count and total bytes.
+/// `groupToolMedia` (`openai.ts:579-605`): split one block into the groups ONE provider
+/// message may carry, bounded by the PROFILE's count and total bytes - the bounds are the
+/// profile's, never invented numbers (`openai.ts:570-578`), so the tool-media policy hands
+/// in the download profile's figures (`crate::tools::result`: 4 entries / 80 MiB). Five
+/// parallel 20 MiB downloads therefore become 4 + 1, and a block whose bytes pass the
+/// profile total splits the same way.
 ///
-/// These two figures are PROVIDER-MESSAGE shaping, not request admission: the contract's
+/// These figures are PROVIDER-MESSAGE shaping, not request admission: the contract's
 /// `attachments_per_turn` / `total_attachment_bytes` admission gates were removed by the
-/// unrestricted-admission wave, but a provider request still groups media the way TS's
-/// `groupToolMedia` does (four files or eight MiB per assistant message), so they stay local
-/// constants rather than boot-document limits.
-const PROVIDER_MEDIA_ATTACHMENTS_PER_MESSAGE: usize = 4;
-const PROVIDER_MEDIA_BYTES_PER_MESSAGE: u64 = 8 * 1024 * 1024;
-
+/// unrestricted-admission wave.
 fn group_tool_media(
     prepared: Vec<(HarnessAttachment, String)>,
+    limits: MediaLimits,
 ) -> Vec<Vec<(HarnessAttachment, String)>> {
-    let count_limit = PROVIDER_MEDIA_ATTACHMENTS_PER_MESSAGE;
-    let bytes_limit = PROVIDER_MEDIA_BYTES_PER_MESSAGE;
+    let count_limit = limits.count;
+    let bytes_limit = limits.total_bytes;
     let mut groups: Vec<Vec<(HarnessAttachment, String)>> = Vec::new();
     let mut current: Vec<(HarnessAttachment, String)> = Vec::new();
     let mut bytes = 0u64;
@@ -998,13 +1231,18 @@ pub fn wire_messages(
     messages: &[HarnessMessage],
     allow_video: bool,
 ) -> Result<Vec<Value>, TransportError> {
+    // Two explicit profiles (`openai.ts:156-166`): composer bytes keep the unbounded
+    // upload contract, tool-attached bytes the download contract - the caps AND the
+    // grouping figures both ride the policy.
     let upload = AttachmentPolicy {
         allow_video,
         send_file_parts: false,
+        limits: MediaLimits::UPLOAD,
     };
     let media = AttachmentPolicy {
         allow_video,
         send_file_parts: true,
+        limits: MediaLimits::DOWNLOAD,
     };
 
     let mut wire: Vec<Value> = Vec::with_capacity(messages.len());
@@ -1020,7 +1258,7 @@ pub fn wire_messages(
         }
 
         let prepared = prepare_tool_media(pending);
-        let groups = group_tool_media(prepared);
+        let groups = group_tool_media(prepared, media.limits);
         let total = groups.len();
 
         for (index, group) in groups.into_iter().enumerate() {
@@ -1100,11 +1338,12 @@ pub fn wire_messages(
                         entry.insert("content".to_owned(), json!(content));
 
                         // THE THINKING ECHO (`wireMessage`, `openai.ts:295-338`, trimmer uplift T8).
-                        // The POLICY is not here: the projection already ran it. An entry whose
-                        // thinking was withheld has NO `reasoning` key in the copy the transport
-                        // is handed (`core/agent.ts` `withoutWithheldReasoning`, run by
-                        // `harness.ts` `projectTranscript`), and no request object carries the
-                        // `reasoningIncluded` flag — so the whole transport rule is "echo what is
+                        // The POLICY is not here: the projection ran it upstream - `turn.rs`
+                        // `request_messages` builds every request through `request_copy_of`
+                        // (`withIncluded` + `withoutWithheldReasoning`, `core/agent.ts:476-526`),
+                        // so an entry whose thinking was withheld has NO `reasoning` in the copy
+                        // the transport is handed, and no request object carries the
+                        // `reasoningIncluded` flag — the whole transport rule is "echo what is
                         // present": a projected entry with a NON-EMPTY `reasoning` string is, by
                         // construction, thinking the policy left eligible (the open turn under
                         // the default `turn` tier, everything under `off`, nothing under `all`,

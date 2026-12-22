@@ -50,6 +50,7 @@ use typecrate_harness::contract;
 use typecrate_harness::environment;
 use typecrate_harness::events;
 use typecrate_harness::paging;
+use typecrate_harness::persistence;
 use typecrate_harness::ports::ToolRuntime as _;
 use typecrate_harness::registry::HarnessRegistry;
 use typecrate_harness::runtime;
@@ -124,9 +125,12 @@ impl Root {
         Self { path }
     }
 
-    /// `<root>/harness/state.json` (`persistence::state_file_path`).
+    /// `<root>/harness/index.json` - the v2 document header, the file whose absence means
+    /// "first run" (`persistence::index_file_path`).
     fn state_file(&self) -> PathBuf {
-        self.path.join("harness").join("state.json")
+        self.path
+            .join("harness")
+            .join(typecrate_harness::persistence::HARNESS_INDEX_FILE)
     }
 
     /// `<root>/harness/agents.json` (`persistence::agent_file_path`).
@@ -134,18 +138,35 @@ impl Root {
         self.path.join("harness").join("agents.json")
     }
 
-    /// The durable document, read from DISK. A test that asserts durability reads the file rather
-    /// than making another round trip, because the point is that the bytes landed.
+    /// The durable tree read from DISK as ONE merged document (index header fields + every
+    /// `session.json` record with its transcripts re-attached). A test that asserts durability
+    /// reads the tree rather than making another round trip, because the point is that the bytes
+    /// landed.
     fn state(&self) -> Value {
-        let text = self.state_text();
-
-        serde_json::from_str(&text).expect("state.json is JSON")
+        read_fixture_document(&self.path)
     }
 
-    /// The raw document text, which is what "no secret anywhere in the file" is asserted against.
+    /// The tree's raw text - the index first, then every session shard - which is what "no secret
+    /// anywhere in the tree" is asserted against.
     fn state_text(&self) -> String {
-        fs::read_to_string(self.state_file())
-            .unwrap_or_else(|error| panic!("`{}` must exist: {error}", self.state_file().display()))
+        let mut text = fs::read_to_string(self.state_file()).unwrap_or_else(|error| {
+            panic!("`{}` must exist: {error}", self.state_file().display())
+        });
+
+        let sessions = self.path.join("harness").join("sessions");
+
+        if let Ok(entries) = fs::read_dir(&sessions) {
+            for entry in entries.flatten() {
+                let file = entry.path().join("session.json");
+
+                if let Ok(shard) = fs::read_to_string(&file) {
+                    text.push('\n');
+                    text.push_str(&shard);
+                }
+            }
+        }
+
+        text
     }
 
     fn agent_records(&self) -> Value {
@@ -793,7 +814,8 @@ async fn a_config_patch_moves_the_defaults_and_survives_a_restart() {
         state["globalSettings"],
         json!({ "baseURL": "http://provider.test/v1", "model": "provider/model-x" })
     );
-    assert_eq!(state["version"], 1);
+    // The v2 header stamps the shard-split version (`persistence.ts:223`), not the v1 figure.
+    assert_eq!(state["version"], persistence::HARNESS_DATABASE_VERSION);
     assert_eq!(state["sessions"], json!([]));
     assert_eq!(
         root.saved_registry_names(),
@@ -1951,16 +1973,21 @@ async fn the_tool_read_carries_the_catalogue_the_filters_and_the_gate() {
     assert_eq!(
         summaries.len(),
         41,
-        "the LISTED catalogue: 45 generated rows minus the four `listed: false` rows this table \
-         carries - TS withholds FIVE runtime names with that flag, the fifth being `threadDelete`, \
-         which has no row here at all"
+        "the LISTED catalogue: 46 generated rows minus the five `listed: false` rows this table \
+         carries - TS withholds FIVE runtime names with that flag, and W8b/T18 ported \
+         `threadDelete`, so the table now mirrors all five"
     );
 
-    // T7b: the four unlisted ROWS are absent from the page and from the identified read, exactly
+    // T7b: the five unlisted ROWS are absent from the page and from the identified read, exactly
     // as `tools/descriptors.ts:290-328` withholds them from `RUNTIME_DESCRIPTORS`. `threadDelete`
-    // is the fifth withheld name in TS and is not exercised here, because it is absent from this
-    // table entirely rather than withheld by it (`catalogue::UNLISTED`'s doc).
-    for withheld in ["toolCancel", "threadSend", "threadRead", "threadList"] {
+    // joined the set in W8b/T18 (the row was ported; the listing withholds it like the four).
+    for withheld in [
+        "toolCancel",
+        "threadDelete",
+        "threadSend",
+        "threadRead",
+        "threadList",
+    ] {
         assert!(
             !summaries.iter().any(|row| row.name == withheld),
             "{withheld} is `listed: false`"
@@ -2066,15 +2093,12 @@ async fn the_tool_read_carries_the_catalogue_the_filters_and_the_gate() {
     assert_eq!(unconfigured.status, StatusCode::OK);
 
     // The filter compares `entry?.availability?.state ?? 'available'` (`api.ts:1826`), so a row with
-    // NO availability block counts as `available` and never lands on this page; a row that carries a
-    // block must say `unconfigured`, and `/tools` names environment VARIABLES only, never their
-    // values (`knowledge.md` T4).
+    // NO availability block counts as `available` and never lands on this page. The default server
+    // posture enables browser, canvas, and search, so this page is deliberately empty; synthetic
+    // no-posture rows are pinned through controlled `Options` in the unit and tool tests.
     let unconfigured_rows = unconfigured.body["items"].as_array().expect("items");
 
-    assert!(
-        !unconfigured_rows.is_empty(),
-        "an unconfigured deployment has web rows to report"
-    );
+    assert_eq!(unconfigured_rows, &Vec::<Value>::new());
 
     for row in unconfigured_rows {
         assert_eq!(row["availability"]["state"], "unconfigured");
@@ -3267,7 +3291,7 @@ async fn a_failed_host_write_restores_the_previous_view_before_a_session_commit(
         .expect("the create names the session")
         .to_owned();
 
-    let document_before = root.state_text();
+    let index_before = fs::read_to_string(root.state_file()).expect("the committed index is text");
 
     // THE CANDIDATE HOST VIEW: a tombstone, an agent retirement and a moved provider model.
     let settings = runtime.effective_settings();
@@ -3342,7 +3366,7 @@ async fn a_failed_host_write_restores_the_previous_view_before_a_session_commit(
     // session commit run. It must publish the OLD host view plus the new session - never the failed
     // candidate.
     fs::remove_dir(&state_file).expect("the failure target is removable");
-    fs::write(&state_file, document_before).expect("the previous document is restored");
+    fs::write(&state_file, index_before).expect("the previous index is restored");
 
     let second = runtime
         .store
@@ -3395,4 +3419,72 @@ async fn a_failed_host_write_restores_the_previous_view_before_a_session_commit(
     assert_eq!(ids.len(), 2);
     assert!(ids.contains(&first_id.as_str()));
     assert!(ids.contains(&second_id.as_str()));
+}
+
+// ---------------------------------------------------------------------------
+// The v2 fixture seam
+// ---------------------------------------------------------------------------
+
+/// The tree read back as ONE merged document: `index.json` with `sessions` replaced by each
+/// `session.json` record, every transcript re-attached from its thread shard (the raw stored
+/// value, marker and all), in index order - the same graph `read_harness_database` reassembles.
+fn read_fixture_document(directory: &Path) -> Value {
+    let index_text = std::fs::read_to_string(persistence::index_file_path(directory))
+        .expect("the checkpoint index is readable");
+    let mut merged: Value =
+        serde_json::from_str(&index_text).expect("the checkpoint index is JSON");
+
+    let rows = merged["sessions"].as_array().cloned().unwrap_or_default();
+
+    let sessions: Vec<Value> = rows
+        .iter()
+        .map(|entry| {
+            let file =
+                persistence::session_file_path(directory, entry["id"].as_str().unwrap_or_default());
+            let text = std::fs::read_to_string(&file)
+                .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+            let mut record: Value =
+                serde_json::from_str(&text).expect("the session record is JSON");
+
+            // Re-attach the transcripts the way the reader does.
+            if let Some(threads) = record
+                .get_mut("core")
+                .and_then(|core| core.get_mut("threads"))
+                .and_then(Value::as_array_mut)
+            {
+                for row in threads.iter_mut() {
+                    let Some(thread_id) = row.get("id").and_then(Value::as_str).map(str::to_string)
+                    else {
+                        continue;
+                    };
+
+                    if !persistence::thread_id_is_grammar_ok(&thread_id) {
+                        continue;
+                    }
+
+                    let shard = persistence::thread_file_path(
+                        directory,
+                        entry["id"].as_str().unwrap_or_default(),
+                        &thread_id,
+                    );
+
+                    if let Ok(text) = std::fs::read_to_string(&shard)
+                        && let Ok(envelope) = serde_json::from_str::<Value>(&text)
+                        && let Some(messages) =
+                            envelope.as_object().and_then(|row| row.get("messages"))
+                    {
+                        row.as_object_mut()
+                            .expect("a thread row is an object")
+                            .insert("messages".to_string(), messages.clone());
+                    }
+                }
+            }
+
+            record
+        })
+        .collect();
+
+    merged["sessions"] = Value::Array(sessions);
+
+    merged
 }

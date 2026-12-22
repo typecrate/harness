@@ -63,9 +63,49 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A keyless deployment: `search` is unconfigured and `fetch` is on, which is the shipped
-    /// server posture (`harnesses/webfetch.ts`, keyless `websearch`).
+    /// A synthetic no-browser/canvas-options fixture. Search remains Live and core even without a
+    /// provider key; the absent rows keep the legacy 22-row searchable seed stable for these pins.
     fn new(name: &str) -> Self {
+        let directory = Self::directory(name);
+        let tools = ToolRegistry::with_options(Options {
+            web_keys: WebKeys::default(),
+            fetch_enabled: true,
+            downloads_root: None,
+            tool_settings: ToolSettings::at(directory.clone()),
+            browser: None,
+            canvas: None,
+        });
+
+        Self::with_tools(directory, tools)
+    }
+
+    /// The controlled production posture with both removed switch variables present: loaders must
+    /// ignore their values and build the dependency options while search has no provider key.
+    fn new_default(name: &str) -> Self {
+        let directory = Self::directory(name);
+        let env = std::collections::BTreeMap::from([
+            ("HARNESS_BROWSER".to_owned(), "0".to_owned()),
+            ("HARNESS_CANVAS".to_owned(), "malformed".to_owned()),
+        ]);
+        let browser = typecrate_harness::config::load_browser_config(&env)
+            .expect("the environment parses")
+            .expect("browser dependency posture exists");
+        let canvas = typecrate_harness::config::load_canvas_config(&env)
+            .expect("the environment parses")
+            .expect("canvas dependency posture exists");
+        let tools = ToolRegistry::with_options(Options {
+            web_keys: WebKeys::default(),
+            fetch_enabled: true,
+            downloads_root: None,
+            tool_settings: ToolSettings::at(directory.clone()),
+            browser: Some(browser),
+            canvas: Some(canvas),
+        });
+
+        Self::with_tools(directory, tools)
+    }
+
+    fn directory(name: &str) -> PathBuf {
         let sequence = FIXTURE.fetch_add(1, Ordering::Relaxed);
         let directory = typecrate_harness::package_root::repo_root()
             .join("Temp")
@@ -74,18 +114,15 @@ impl Fixture {
 
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).expect("a fixture directory is creatable");
+        directory
+    }
 
+    fn with_tools(directory: PathBuf, tools: Arc<ToolRegistry>) -> Self {
         let settings = HarnessRuntimeSettings {
             base_url: "http://discovery.invalid/v1".to_owned(),
             api_key: String::new(),
             model: "discovery/model".to_owned(),
         };
-        let tools = ToolRegistry::with_options(Options {
-            web_keys: WebKeys::default(),
-            fetch_enabled: true,
-            downloads_root: None,
-            tool_settings: ToolSettings::at(directory.clone()),
-        });
         let store = Store::open(
             StoreConfig::at(&directory),
             settings.clone(),
@@ -124,6 +161,8 @@ impl Fixture {
             fetch_enabled,
             downloads_root: None,
             tool_settings: ToolSettings::at(self.directory.clone()),
+            browser: None,
+            canvas: None,
         });
 
         Store::open(
@@ -294,12 +333,29 @@ impl Drop for Fixture {
     }
 }
 
-/// The thirteen names a keyless deployment can switch at birth, in registration order:
-/// `SEEDED_NAMES` minus the catalogued-only runtime rows and the core/slotless ones.
-const SEED: [&str; 13] = [
+/// The twenty-two names a keyless deployment can switch at birth, in registration order:
+/// `SEEDED_NAMES` minus the catalogued-only runtime rows and the core/slotless ones. W6/T14
+/// added `agentManage` and `agentResult` (the ledger doors left `MISSING_CAPABILITY`, so the
+/// full-toolbox seed — every LIVE searchable registration — now names them).
+// The seeded searchable set in catalogue order. W7b/T16 appended `threadFork` (the branch
+// runtime landed — the row left `MISSING_CAPABILITY`), so the seed was 17 rows; W9a/T19 added
+// `records`, `profiles`, `chapters` and `locations` (the record engine landed — all four
+// searchable rows left `MISSING_CAPABILITY`), so the seed was 21; W10/T21 added `knowledge`
+// (the article base landed — the row left `MISSING_CAPABILITY`), so the seed is 22 now.
+// (`tasks` stays out: its row is CORE-visibility, and the seed is the SEARCHABLE rows.)
+const SEED: [&str; 22] = [
     "toolList",
     "toolManage",
+    "records",
+    "profiles",
+    "chapters",
+    "locations",
+    "knowledge",
+    "agentManage",
+    "agentResult",
+    "threadFork",
     "actionRequest",
+    "sleep",
     "syntax",
     "files",
     "shell",
@@ -312,11 +368,47 @@ const SEED: [&str; 13] = [
     "textSummarize",
 ];
 
-/// The CORE declarations a keyless `instruct` session has (`CORE_TOOL_NAMES`,
-/// `CORE_PRESET_TOOL_NAMES`, and the keyless `fetch` row).
-const CORE: [&str; 8] = [
+/// The same full-toolbox seed under the controlled no-environment posture: the four browser and
+/// three canvas rows join the supplied-posture list, for 29 rows below the 32-row cap.
+const DEFAULT_SEED: [&str; 29] = [
+    "toolList",
+    "toolManage",
+    "records",
+    "profiles",
+    "chapters",
+    "locations",
+    "knowledge",
+    "agentManage",
+    "agentResult",
+    "threadFork",
+    "actionRequest",
+    "sleep",
+    "screenshot",
+    "browser",
+    "userClick",
+    "userType",
+    "canvas",
+    "userDraw",
+    "userView",
+    "syntax",
+    "files",
+    "shell",
+    "gitDiff",
+    "download",
+    "timeNow",
+    "textCount",
+    "diceRoll",
+    "noteSearch",
+    "textSummarize",
+];
+
+/// The CORE declarations this synthetic browser/canvas no-options session has: the core preset pair,
+/// the core file tools, and both environment rows that remain registered (`search` without a key,
+/// `fetch` when enabled).
+const CORE: [&str; 9] = [
     "toolRequest",
     "tasks",
+    "search",
     "fetch",
     "read",
     "write",
@@ -343,11 +435,19 @@ async fn a_new_session_seeds_every_executable_searchable_row_in_registration_ord
     // never declared (`MISSING_CAPABILITY`).
     let declarations = fixture.declarations(&id);
 
-    assert_eq!(declarations.len(), CORE.len() + SEED.len());
+    // W7/T15: `delegate` LEFT the catalogued-only list — the nested-run runtime landed, and this
+    // session's roster (`instruct` at Rank A, the other real roles at Rank B) DECLARES delegation,
+    // so the core view now carries the door alongside the frozen definition's core names.
+    // W8/T17: `threadList` and `threadRead` LEFT the catalogued-only list too (the thread-record
+    // vocabulary landed), and the thread trio's read doors ride the core declaration rule — the
+    // core view grows by those two. W8b/T18: `threadSend` and `threadDelete` joined them (the
+    // write runtime landed), so the core view grows by two more — the seed itself is the
+    // SEARCHABLE rows and neither write door is searchable, so `SEED` is untouched.
+    assert_eq!(declarations.len(), CORE.len() + SEED.len() + 1 + 2 + 2);
     for name in CORE.iter().chain(SEED.iter()) {
         assert!(declarations.iter().any(|row| row == name), "{name}");
     }
-    assert!(!declarations.iter().any(|row| row == "delegate"));
+    assert!(declarations.iter().any(|row| row == "delegate"));
 
     // A seeded row is `discovered`; a core row is `catalogue` (declared, no slot); a
     // catalogued-only row is neither enabled nor declared.
@@ -361,12 +461,19 @@ async fn a_new_session_seeds_every_executable_searchable_row_in_registration_ord
     );
     assert_eq!(
         fixture.row(&id, "records"),
-        (false, false, SessionToolOrigin::Catalogue, false)
+        // W9a/T19: `records` LEFT `MISSING_CAPABILITY` (the record engine landed), so its row is
+        // a SEEDED searchable row now — the same quartet `shell` carries.
+        (false, true, SessionToolOrigin::Discovered, false)
     );
-    // T18-F6: `toolCancel` is a pending-only background control this build never registers (it is
-    // in `MISSING_CAPABILITY`). A non-live conditional must not be invented as a core/protected row:
-    // the toolbox omits it entirely, which is also what makes its REST detail/PATCH/DELETE answer the
-    // shared unknown-name 404. The reference registers it only while a cancellable tool is pending.
+    // W5b-ii + R4/T10: `toolCancel` IS registered now (the scheduler landed), so the session toolbox
+    // carries its row — a pending-only control with no standing DECLARATION grant: declared false
+    // (not the frozen definition's), ENABLED (the pending-only EXCEPTION in `session_tool_rows`:
+    // the enabled set cannot state this row — pending-only provenance keeps it out of the frozen
+    // `coreTools` and the seed — but a registered slotless control is on unless this conversation
+    // switched it off, `api-reads.ts:1337`), origin catalogue, and PROTECTED (the live
+    // registration's visibility is core, the kernel's own `remove` rule). The declaration WINDOW
+    // (board non-empty) is the only thing that ever OFFERS it to a model, and that window is
+    // pinned in `tests/tool_cancel_sleep.rs`.
     let rows: Vec<String> = {
         let inner = fixture.store.lock();
         let state = inner.session(&id).expect("the session");
@@ -380,9 +487,28 @@ async fn a_new_session_seeds_every_executable_searchable_row_in_registration_ord
             .collect()
     };
     assert!(
-        !rows.iter().any(|name| name == "toolCancel"),
-        "toolCancel has no live registration in this build: {rows:?}"
+        rows.iter().any(|name| name == "toolCancel"),
+        "the registered control has a session toolbox row: {rows:?}"
     );
+    assert_eq!(
+        fixture.row(&id, "toolCancel"),
+        (false, true, SessionToolOrigin::Catalogue, true)
+    );
+}
+
+#[tokio::test]
+async fn the_default_environment_seeds_all_browser_and_canvas_rows() {
+    let fixture = Fixture::new_default("default-seed");
+    let id = fixture.session().await;
+    let discovered = {
+        let inner = fixture.store.lock();
+        let state = inner.session(&id).expect("the session");
+
+        state.discovered_tools.clone()
+    };
+
+    assert_eq!(discovered, DEFAULT_SEED);
+    assert_eq!(discovered.len(), 29);
 }
 
 #[tokio::test]
@@ -448,13 +574,22 @@ async fn discovery_answers_the_union_by_strongest_criterion_and_reports_already_
     assert_eq!(regex["enabled"], json!(["toolList", "toolManage"]));
     assert_eq!(regex["omitted"], json!(0));
 
-    // `delegate` is a CORE-visibility manifest row this build cannot execute, so it is neither a
-    // catalogue match nor an already-available declaration: `unmatchedNames` is the honest field.
+    // W7/T15: `delegate` is a CORE-visibility row this build EXECUTES now (the nested-run runtime
+    // landed), and this session's roster declares delegation — so the exact-name probe answers it
+    // under `alreadyAvailable` (no cap slot, no unmatched name) exactly like the other core rows.
     let delegate = fixture.request(&id, json!({ "names": ["delegate"] }));
 
     assert_eq!(delegate["matched"], json!(0));
-    assert_eq!(delegate["unmatchedNames"], json!(["delegate"]));
-    assert!(delegate.get("alreadyAvailable").is_none());
+    assert!(
+        delegate.get("unmatchedNames").is_none(),
+        "a declared core name is never unmatched: {delegate}"
+    );
+
+    let already = delegate["alreadyAvailable"]
+        .as_array()
+        .expect("the core declaration is already available");
+    assert_eq!(already.len(), 1);
+    assert_eq!(already[0]["name"], json!("delegate"));
     assert!(delegate["availableTags"].is_array());
 }
 
@@ -563,8 +698,11 @@ async fn the_capped_set_keeps_newest_first_and_evicts_the_oldest_at_the_bound() 
     assert_eq!(full[0], "toolCap19", "creation is newest-first");
     assert_eq!(
         full[discovery::MAX_ENABLED_TOOLS - 1],
-        "noteSearch",
-        "the twentieth create evicted the oldest SEEDED row (textSummarize)"
+        "sleep",
+        "the twentieth create evicted the ten oldest SEEDED rows - W6/T14 put `agentManage` and \
+         `agentResult` into the seed, W7b/T16 put `threadFork` there, W9a/T19 put `records`, \
+         `profiles`, `chapters` and `locations` there and W10/T21 put `knowledge` there, so the \
+         bound now drops one more row than W9a's pin did"
     );
     assert!(!full.contains(&"textSummarize".to_owned()));
 
@@ -616,7 +754,8 @@ async fn a_runs_tool_ledger_re_reads_the_session_on_every_call() {
     assert!(first.policy.enabled.contains(&"shell".to_owned()));
     assert!(first.policy.withheld.is_empty());
     assert!(first_declarations.contains(&"shell".to_owned()));
-    assert!(!first_declarations.contains(&"delegate".to_owned()));
+    // W7/T15: the delegating roster declares the door (the live projection carries its enum).
+    assert!(first_declarations.contains(&"delegate".to_owned()));
 
     // An OPERATOR switch lands while the run is live: the next read must see it, and the snapshot
     // already taken must stay a copy of the state it described. A CORE name takes the same switch.
@@ -1132,16 +1271,17 @@ async fn a_restore_seed_honors_withheld_denied_absent_and_unconfigured_names() {
             .collect()
     };
 
-    for gated in ["shell", "timeNow", "search"] {
+    for gated in ["shell", "timeNow", "browser"] {
         assert!(
             !declarations.contains(&gated.to_owned()),
-            "withheld, denied and unconfigured names stay undeclared: {declarations:?}"
+            "withheld, denied and explicitly unconfigured names stay undeclared: {declarations:?}"
         );
     }
 
     // The R2 re-sync's catalogued-only rows are ABSENT registrations: the seed never promises them,
-    // whatever the record says.
-    for absent in ["canvas", "knowledge", "screenshot", "browser"] {
+    // whatever the record says. W10/T21 moved `knowledge` out of this list (the article base
+    // landed — it is a SEEDED searchable row now).
+    for absent in ["canvas", "screenshot", "browser"] {
         assert!(
             !discovered.contains(&absent.to_owned()),
             "{absent} is a missing-capability row and no seed may promise it: {discovered:?}"
@@ -1154,15 +1294,17 @@ async fn a_restore_seed_honors_withheld_denied_absent_and_unconfigured_names() {
 }
 
 /// R3 (2026-12-20) cap edge: a persisted capped set already AT `MAX_ENABLED_TOOLS` keeps its
-/// leading names, and the restore union's seed append is trimmed from the END - the `textSummarize`
-/// the twentieth create evicted does NOT come back through the seed, so nothing new is enabled.
+/// leading names, and the restore union's seed append is trimmed from the END - the seed names
+/// the creates evicted (`textCount`/`diceRoll`/`noteSearch`/`textSummarize` since W6/T14 added
+/// `agentManage`/`agentResult` to the seed) do NOT come back through the seed, so nothing new is
+/// enabled.
 #[tokio::test]
 async fn a_restore_at_the_cap_trims_the_seeds_append_from_the_end() {
     let fixture = Fixture::new("restore-cap");
     let id = fixture.session().await;
 
-    // Twenty creates push the bound past the seed's oldest row: the persisted set is the twenty
-    // created names newest-first plus the twelve seed names `textSummarize` no longer holds.
+    // Twenty creates push the bound past the seed's oldest rows: the persisted set is the twenty
+    // created names newest-first plus the twelve seed names the five oldest no longer hold.
     for index in 0..20 {
         fixture.register(&id, &format!("toolCap{index:02}"), None);
     }
@@ -1182,7 +1324,26 @@ async fn a_restore_at_the_cap_trims_the_seeds_append_from_the_end() {
         .collect();
     expected.extend(
         SEED.iter()
-            .filter(|name| **name != "textSummarize")
+            .filter(|name| {
+                **name != "textSummarize"
+                    && **name != "noteSearch"
+                    && **name != "diceRoll"
+                    && **name != "textCount"
+                    // W7b/T16: the seed grew to 17 rows, so the END trim now also takes
+                    // `timeNow` (20 creates + 12 seed names = the 32-slot cap exactly).
+                    && **name != "timeNow"
+                    // W9a/T19: the seed grew to 21 rows, so the END trim takes four more -
+                    // `files`, `shell`, `gitDiff` and `download` (20 creates + the first
+                    // twelve seed names = the 32-slot cap exactly).
+                    && **name != "files"
+                    && **name != "shell"
+                    && **name != "gitDiff"
+                    && **name != "download"
+                    // W10/T21: the seed grew to 22 rows (`knowledge`), so the END trim takes
+                    // one more - `syntax` (20 creates + the first twelve seed names = the
+                    // 32-slot cap exactly).
+                    && **name != "syntax"
+            })
             .map(|name| (*name).to_owned()),
     );
 
@@ -1332,6 +1493,10 @@ async fn tool_request_without_a_session_is_the_session_required_refusal() {
 
     // A GLOBAL manual call carries no discovery seam (the route refuses the session-bound row first).
     let ctx = ToolExecCtx {
+        agent: Default::default(),
+        thread_id: String::new(),
+        run_depth: 0,
+        agent_runs: None,
         name: "toolRequest".to_owned(),
         arguments: json!({ "tags": ["files"] }),
         call_id: "call-global".to_owned(),
@@ -1342,8 +1507,11 @@ async fn tool_request_without_a_session_is_the_session_required_refusal() {
         origin: ToolCallOrigin::Manual,
         action_host: None,
         task_host: None,
+        browser: None,
         ledger: None,
         discovery: None,
+        delegation: None,
+        run_scope: String::new(),
     };
     let outcome = fixture.tools.execute(ctx).await;
 
@@ -1805,7 +1973,8 @@ async fn a_core_row_separates_frozen_membership_from_the_current_offer() {
 /// T18-F6: the operator `/tools` command lists the FULL live registry, sorted - a withheld name, a
 /// name evicted from the cap, a deployment-disabled name, a created revision and an unconfigured
 /// conditional row all stay visible. Only `Registration::Absent` names (the missing capabilities such
-/// as `delegate`/`toolCancel`) are omitted, because this build never registers them.
+/// as `delegate`/`threadRead`) are omitted, because this build never registers them. (`toolCancel`
+/// LEFT this omitted set in W5b-ii: the scheduler landed and the control registers.)
 #[tokio::test]
 async fn the_tools_command_lists_the_whole_live_registry_sorted() {
     use typecrate_harness::store::commands;
@@ -1866,11 +2035,18 @@ async fn the_tools_command_lists_the_whole_live_registry_sorted() {
     assert!(listed.contains(&"toolWordCount".to_owned()));
     assert!(
         listed.contains(&"search".to_owned()),
-        "an unconfigured conditional row is a deliberate listing (T17)"
+        "keyless search remains a live core listing"
     );
-    assert!(!listed.contains(&"delegate".to_owned()));
-    assert!(!listed.contains(&"toolCancel".to_owned()));
-    assert!(!listed.contains(&"threadRead".to_owned()));
+    // W7/T15: the delegation runtime landed, so the live-registry inventory lists the door.
+    assert!(listed.contains(&"delegate".to_owned()));
+    assert!(
+        listed.contains(&"toolCancel".to_owned()),
+        "W5b-ii: the control registers, so the live-registry inventory lists it"
+    );
+    // W8/T17: the thread READ doors LEFT the missing-capability list, so the live-registry
+    // inventory lists them (the inventory is the registration set, and both rows register).
+    assert!(listed.contains(&"threadRead".to_owned()));
+    assert!(listed.contains(&"threadList".to_owned()));
 
     // The exact-name card reads the live registry even for a name the grant no longer offers.
     let card = {
@@ -1975,8 +2151,8 @@ async fn a_restore_prunes_unknown_and_no_longer_live_tool_membership() {
     fixture.switch(&id, "syntax", false);
 
     // Hand-edit the document the way a merged/older snapshot can: unknown names and a currently
-    // UNCONFIGURED conditional (`search` has no key in this fixture) sit in both lists, a CORE name
-    // sits in the capped set, and the created mirror claims an enabled revision its switch denies.
+    // UNCONFIGURED conditional (the synthetic fixture supplies no browser options) sit in both lists,
+    // a CORE name sits in the capped set, and the created mirror claims a denied enabled revision.
     let mut document = persistence::read_harness_database(&fixture.directory)
         .expect("the document reads")
         .expect("the session is durable");
@@ -1987,9 +2163,9 @@ async fn a_restore_prunes_unknown_and_no_longer_live_tool_membership() {
             .find(|session| session.id == id)
             .expect("the fixture session");
         session.core["discovery"]["enabled"] =
-            json!(["toolWordCount", "goneTool", "search", "syntax", "read"]);
+            json!(["toolWordCount", "goneTool", "browser", "syntax", "read"]);
         session.core["discovery"]["withheld"] =
-            json!(["toolWordCount", "syntax", "goneTool", "search"]);
+            json!(["toolWordCount", "syntax", "goneTool", "browser"]);
         session.core["disabledTools"] = json!(["goneTool"]);
         session.core["createdTools"][0]["enabled"] = json!(true);
     }
@@ -2050,7 +2226,8 @@ async fn a_restore_prunes_unknown_and_no_longer_live_tool_membership() {
     assert!(!declarations.contains(&"toolWordCount".to_owned()));
     assert!(!declarations.contains(&"syntax".to_owned()));
     assert!(!declarations.contains(&"goneTool".to_owned()));
-    assert!(!declarations.contains(&"search".to_owned()));
+    assert!(!declarations.contains(&"browser".to_owned()));
+    assert!(declarations.contains(&"search".to_owned()));
 }
 
 /// T18-F12 (pre-v1 compatibility): an old document's boolean `discovery.enabled` states no capped

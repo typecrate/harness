@@ -63,7 +63,7 @@ use std::panic::AssertUnwindSafe;
 use crate::persistence::SessionTurn;
 use crate::ports::TurnInput;
 use crate::store::{
-    self, ActiveRun, SessionState, SessionStore, StoreInner, TurnState,
+    self, ActiveRun, SessionState, SessionStore, StoreInner, TurnState, read,
     session::ACTION_RUN_ENDED_MESSAGE, session::CANCELLED_RUN_MESSAGE, session::receipt,
     session::require_session, session::require_session_mut, session::validate_input, turn_key,
 };
@@ -299,6 +299,129 @@ impl SessionStore {
             session_revision,
             now,
         ))
+    }
+
+    /// The FIRE-AND-FORGET start of W8b's `threadSend` dormant branch (`harness.ts:9187-9197`:
+    /// `void runAgent(target.agent, content, ...).catch(() => undefined)`).
+    ///
+    /// This IS the submit path's machinery at its construction level: a queued turn whose prompt is
+    /// the attributed content, addressed at the TARGET's own lane (single-flight holds — the lane's
+    /// `pumping` flag is the one the pump takes, so a start never overlaps the target's own run),
+    /// persisted before the frames publish, and the pump is started (or joined) under the SAME
+    /// guard. The CALLER never awaits the turn: the receipt answers before the target's first
+    /// model request exists, exactly like TS's `runAgent` fired-and-forgotten.
+    ///
+    /// Unlike [`Self::submit_queued`] there are no references, no attachments and no thread
+    /// resolution to run (the target was resolved and gated by the caller), and a save refusal
+    /// UNWINDS the turn instead of rolling a projected snapshot back — the three additions below
+    /// (turn row, order entry, lane-queue entry) are this call's whole footprint.
+    pub(crate) fn enqueue_thread_message_turn(
+        &self,
+        inner: &mut StoreInner,
+        session_id: &str,
+        thread_id: &str,
+        prompt: &str,
+    ) -> Result<String, String> {
+        let now = now_millis();
+
+        // The turn construction + the durable write. The state borrow ends before `save` (the
+        // submit path's own order, `sessions.ts:5965-6000`), and a refusal RE-BORROWS to unwind
+        // the three additions and report — `save` reads the guard while no session borrow lives.
+        let turn_id = {
+            let state =
+                require_session_mut(inner, session_id).map_err(|error| error.to_string())?;
+            let label = self.ensure_thread_label(state, thread_id);
+
+            let index = state.turn_seq;
+            state.turn_seq += 1;
+
+            let turn_id = ids::new_turn_id();
+            let turn = build_queued_turn(
+                &turn_id,
+                index,
+                prompt,
+                Some(thread_id),
+                Some(&label),
+                &[],
+                &[],
+                now,
+            );
+
+            // A fresh turn starts an empty fold and is settled at `queued` — the same pair the
+            // submit path settles it with, so a listener that receives the frame reads one row.
+            let seed = state.projector_seed(&turn);
+            let mut turn_state = TurnState::seeded(self, turn, seed);
+            turn_state.projector.settle("queued", now);
+
+            state.turn_order.push(turn_id.clone());
+            state.turns.insert(turn_id.clone(), turn_state);
+
+            // EVERY thread-capable submit runs in its thread's own lane (`sessions.ts:5947-5953`),
+            // so the started run claims through the target's OWN pump — the single-flight
+            // invariant: the lane's `pumping` flag is the one the pump takes.
+            Self::lane_of(state, thread_id).queue.push(turn_id.clone());
+
+            state.record.updated_at = now;
+
+            turn_id
+        };
+
+        // Persist the accepted backlog BEFORE the frames publish (`sessions.ts:5965-6000`): a
+        // queued prompt is user work a restart must preserve. A refusal unwinds this call's whole
+        // footprint — the turn row, the order entry and the lane-queue entry — so a retry cannot
+        // duplicate any of them.
+        if let Err(error) = self.save(inner) {
+            if let Ok(state) = require_session_mut(inner, session_id) {
+                state.turns.remove(&turn_id);
+                state.turn_order.retain(|existing| existing != &turn_id);
+
+                if let Some(lane) = state.lanes.get_mut(thread_id) {
+                    lane.queue.retain(|existing| existing != &turn_id);
+                }
+            }
+
+            return Err(error.to_string());
+        }
+
+        // The queued turn's row, read under the same guard the frames publish from (the receipt
+        // carries no queue position — `threadSend`'s receipt is the delivery triple, not a
+        // submission receipt).
+        let state = require_session_mut(inner, session_id).map_err(|error| error.to_string())?;
+        let turn_row = state
+            .turns
+            .get(&turn_id)
+            .map(TurnState::row)
+            .unwrap_or(Value::Null);
+        let session_patch = json!({ "session": read::session_state_patch_of(state, &self.hub) });
+
+        store::publish(
+            &self.hub,
+            "turn.upsert",
+            &turn_resources(session_id, &turn_id),
+            Some(session_id),
+            Some(thread_id),
+            Some(&turn_id),
+            json!({ "turn": turn_row }),
+            Vec::new(),
+        );
+
+        store::publish(
+            &self.hub,
+            "session.updated",
+            &[
+                ("session".to_string(), Some(session_id.to_string())),
+                ("queue".to_string(), Some(session_id.to_string())),
+            ],
+            Some(session_id),
+            Some(thread_id),
+            Some(&turn_id),
+            session_patch,
+            Vec::new(),
+        );
+
+        self.spawn_pump(inner, session_id, thread_id);
+
+        Ok(turn_id)
     }
 
     /// The command submit path (`sessions.ts:6047-6101` `dispatch` + `:6111-6337`
@@ -604,10 +727,16 @@ impl SessionStore {
     /// `SessionError(429, ...)` (`sessions.ts:10318-10338`), and it is the one thread refusal the tasks
     /// route's declared 429 covers. See [`crate::store::threads::thread_cap_submit_error`].
     pub(crate) fn open_host_thread(&self, state: &mut SessionState) -> Result<String, ApiError> {
-        if state.threads.len() >= crate::store::threads::MAX_THREADS {
-            return Err(crate::store::threads::thread_cap_submit_error(
-                state.threads.len(),
-            ));
+        // The bound counts LIVE rows only (`engine/harness.ts:8047-8050` filters `inactive !==
+        // true`): a soft-deleted row holds no slot, which is exactly what `threadDelete` frees.
+        let live = state
+            .threads
+            .values()
+            .filter(|thread| thread.inactive != Some(true))
+            .count();
+
+        if live >= crate::store::threads::MAX_THREADS {
+            return Err(crate::store::threads::thread_cap_submit_error(live));
         }
 
         let agent = state.primary_agent();
@@ -727,6 +856,12 @@ impl SessionStore {
                 token,
             } = plan.key;
             let executor = Arc::clone(&store.executor);
+
+            // The session's plugin bus (W5b-i): the run loop's per-call `tool.before`/
+            // `tool.after` and `async.pending`/`async.drained` sites read it. Set HERE, not
+            // in `build_input`, because the bus installer takes the store lock and the
+            // claim above held it. Every emit site is `has`-guarded, so `None` is silent.
+            plan.input.plugin_bus = store.session_plugin_bus(&run_session);
 
             // THE PRODUCTION `turn.before` ROUND. It may rewrite `plan.input.transcript` (a
             // `replaceHistory` commit, a returned transcript, or `setTranscript`), and it may
@@ -889,7 +1024,7 @@ impl SessionStore {
             session_id,
             thread_id.unwrap_or_default(),
             input.system_instruction.clone(),
-            prompt,
+            prompt.clone(),
             input.transcript.clone(),
         ));
         let turn_controls: Arc<dyn crate::plugin::context::TurnControls> = controls.clone();
@@ -927,7 +1062,23 @@ impl SessionStore {
             });
 
         if let Some(request) = request {
-            input.transcript = request;
+            // THE PROMPT CONTRACT: `input.transcript` is the committed history and the executor
+            // appends the prompt itself (`turn.rs`'s `run_turn` pushes it onto the history it was
+            // handed). An override built from the round's PROJECTION - compaction's `setTranscript`
+            // is exactly that (`currentMessages()` is transcript + prompt) - already carries the
+            // prompt entry, so handing the override over whole would make the run append a SECOND
+            // copy of the user's words. Drop the projection's own entry (the first one equal to
+            // the prompt this round built) and let the executor place it; an override that names
+            // no prompt entry passes through untouched.
+            match request.iter().position(|message| message == &prompt) {
+                Some(position) => {
+                    let mut stripped = request;
+                    stripped.remove(position);
+                    input.transcript = stripped;
+                }
+
+                None => input.transcript = request,
+            }
         }
 
         // The decision channel's `pause` parks the conversation through the same store status the
@@ -1142,6 +1293,10 @@ impl SessionStore {
         let starting_lane =
             crate::persistence::LaneStamp::of(state.context_lane_of(thread_id.as_deref()));
 
+        // THE RUN SEED (W7): taken OFF the turn state at the claim — the seed lives on the
+        // runtime, never the durable record, and the run that claims it OWNS it from here.
+        let run_seed;
+
         {
             let turn = state.turns.get_mut(&turn_id)?;
 
@@ -1155,6 +1310,8 @@ impl SessionStore {
             turn.record
                 .extra
                 .insert(store::EXTRA_AGENT.to_owned(), Value::String(agent.clone()));
+
+            run_seed = turn.run_seed.take();
         }
 
         // The claim happens HERE, not at peek time: the turn leaves the backlog only once it is actually
@@ -1172,7 +1329,14 @@ impl SessionStore {
             state.set_thread_status(thread_id, contract::ThreadLifecycle::Running);
         }
 
-        let token = CancellationToken::new();
+        // THE LINKED SIGNAL (W7): a delegated child's run token is a CHILD of the host's child
+        // token, so the `toolCancel` cascade and the timeout watcher reach the run through one
+        // link (`harness.ts:7388`); a root run mints a fresh token, exactly as before W7.
+        let token = run_seed
+            .as_ref()
+            .and_then(|seed| seed.link.clone())
+            .map(|link| link.child_token())
+            .unwrap_or_default();
 
         // The steering channel: one per conversation, owned by the run (`sessions.ts:6461-6495`). A
         // conversation that already has a channel (a run that was never settled) keeps the old one.
@@ -1242,6 +1406,17 @@ impl SessionStore {
         // The owner-question host of THIS run (`core/action.ts createSessionActionHost`). It holds the
         // store's lock handle rather than the `Store`, so registering a question cannot form an
         // ownership cycle.
+        //
+        // W5b-i — THE QUESTION-HOLD CHECK (actionRequest parity item; CLOSED by T28/W14a).
+        // TS re-parks a run owning an UNSETTLED actionRequest at the loop head
+        // (`waitForActionRequests`, `harness.ts:17389-17424`) so a soft wake (an async
+        // sibling's completion, the heartbeat, a steer) cannot re-project its own open question
+        // as a `{"status":"pending"}` placeholder. The store-side read the note asked for now
+        // exists — `ActionHost::owns_unsettled_question` (this host implements it over the
+        // ledger below: live questions whose recorded turn is the run's) — and `src/turn.rs`'s
+        // loop head re-parks on it. The `actionRequest` call itself still declares sync, so the
+        // batch gate keeps holding the common shape; the head hold is what closes the soft-wake
+        // gap between the gate's release and the next request.
         let action_host = Arc::new(crate::store::actions::StoreActionHost::new(
             self.inner_arc(),
             self.hub_arc(),
@@ -1295,6 +1470,7 @@ impl SessionStore {
             receiver,
             emit,
             Some(Arc::clone(&action_host)),
+            run_seed,
         )?;
 
         // Durability at the turn-start transition (`sessions.ts:7068-7078`): the running row exists
@@ -1313,6 +1489,9 @@ impl SessionStore {
             state.record.last_error = Some(error.message.clone());
             state.active.retain(|run| run.turn_id != turn_id);
             state.record.status = "error".to_string();
+
+            // The run never started, so its release door is spent before it existed.
+            remove_action_release(&turn_id);
 
             if let Some(lane) = state.lanes.get_mut(lane_key) {
                 lane.active_turn = None;
@@ -1402,6 +1581,11 @@ impl SessionStore {
             lane.pumping = false;
         }
 
+        // THE WAITER DRAIN (W7): the pump finished this lane WITHOUT settling every delegated
+        // child's turn — a stop request, a dispose, a claim-time save failure — so the host reads
+        // `None` ("the child never started") instead of hanging on a sender nobody owns.
+        drain_delegation_waiters_for_lane(state, lane_key);
+
         if state.disposed {
             return;
         }
@@ -1452,10 +1636,17 @@ impl SessionStore {
         let mut inner = self.lock();
 
         let Some(state) = inner.sessions.get_mut(session_id) else {
+            // THE WAITER RELEASE (W7): the session is gone mid-run, so the turn will never
+            // settle — the delegated child's host reads `None` ("never started") rather than
+            // hanging on a sender nobody owns.
+            notify_delegation_settled(turn_id, None);
+
             return false;
         };
 
         if state.disposed {
+            notify_delegation_settled(turn_id, None);
+
             return false;
         }
 
@@ -1481,6 +1672,8 @@ impl SessionStore {
         };
 
         let Some(turn) = state.turns.get_mut(turn_id) else {
+            notify_delegation_settled(turn_id, None);
+
             return false;
         };
 
@@ -1535,6 +1728,10 @@ impl SessionStore {
 
         // Release the slot exactly once, in this run's settle (`sessions.ts:7357-7375`).
         state.active.retain(|run| run.turn_id != turn_id);
+
+        // The run's release door goes with it: a settled run has just expired its own
+        // questions (N4 below), so the door is spent.
+        remove_action_release(turn_id);
 
         if let Some(lane) = state.lanes.get_mut(lane_key)
             && lane.active_turn.as_deref() == Some(turn_id)
@@ -1710,9 +1907,58 @@ impl SessionStore {
             store::actions::action_closed_reason(ACTION_RUN_ENDED_MESSAGE),
         );
 
+        // THE WAITER NOTIFY (W7): a delegated child's settlement reaches the delegating tool's
+        // task through the turn-keyed waiter. Taken under this guard, sent after the table lock
+        // releases — the send is unbounded and the receiver only reads facts already committed.
+        notify_delegation_settled(turn_id, Some(outcome));
+
+        // THE FORK BACKSTOP (W7b): a branch conversation settled while its branch record is
+        // STILL `running` means `await_branch` never terminalised it — the fork task died
+        // before its body's first poll (a `toolCancel` or an abandon landed between
+        // `schedule` and the spawn, and the board's aborted-launch guard never invokes the
+        // closure, `scheduler.rs:411-424`). TS cannot hit this shape — its body starts
+        // EAGERLY inside `schedule` — and its abort cascade records the release as a
+        // cancellation (`branchFailureStatus` on the LINKED signal, `harness.ts:14846-14866`),
+        // so the backstop freezes the same shape: `cancelled`, the abort reason, the branch's
+        // committed transcript kept. The fork call's RELEASE is the control fact: the branch's
+        // own settlement (done or failed) never reaches a delivery, because the fork task is
+        // dead. A fork task that is STILL PENDING owns the terminalisation — the timeout
+        // verdict is the watcher's alone — so `board.find` answering pending is a skip.
+        let fork_orphan = thread_id.is_some_and(|conversation| {
+            state.branch_threads.contains(conversation)
+                && state.branch_record_of(conversation).is_some_and(|record| {
+                    record.status == crate::tools::thread_fork::BRANCH_STATUS_RUNNING
+                        && record
+                            .parent_scope
+                            .as_deref()
+                            .zip(record.call_id.as_deref())
+                            .is_none_or(|(scope, call_id)| {
+                                self.scheduler.board.find(scope, call_id).is_none()
+                            })
+                })
+        });
+        let disposed = state.disposed;
+
+        if fork_orphan
+            && let Some(conversation) = thread_id
+            && let Some(fresh) = inner.sessions.get_mut(session_id)
+        {
+            let messages = fresh
+                .thread(conversation)
+                .map(|thread| thread.messages.clone());
+
+            fresh.finish_branch_record(
+                conversation,
+                crate::tools::thread_fork::BRANCH_STATUS_CANCELLED,
+                messages,
+                None,
+                Some(CANCELLED_RUN_MESSAGE.to_owned()),
+            );
+        }
+
         // A cancelled session (removed or disposed mid-run) stops the pump entirely; a cancelled TURN
         // keeps the lane draining, because the backlog was not dropped (`sessions.ts:7398-7411`).
-        !state.disposed
+        !disposed
     }
 
     // -----------------------------------------------------------------------
@@ -1897,23 +2143,72 @@ impl SessionStore {
         steering: Option<mpsc::UnboundedReceiver<String>>,
         emit: Arc<dyn Fn(HarnessEvent) + Send + Sync>,
         action_host: Option<Arc<crate::store::actions::StoreActionHost>>,
+        run_seed: Option<crate::ports::RunSeed>,
     ) -> Option<TurnInput> {
         let state = inner.find(session_id)?;
         let turn = state.turn(turn_id)?;
+
+        // THE QUESTION-RELEASE DOOR (W5b-ii): the run's `toolCancel` intercept reaches
+        // the store's question table through this door (the `TurnInput` seam carries no
+        // store handle). See the section header for why the door is turn-scoped.
+        install_action_release(
+            turn_id,
+            Arc::new({
+                let store = self.clone();
+                let turn_id = turn_id.to_owned();
+                move || store.release_turn_action_requests(&turn_id)
+            }),
+        );
 
         Some(TurnInput {
             session_id: session_id.to_owned(),
             turn_id: turn_id.to_owned(),
             index,
             prompt: turn.record.prompt.clone(),
+            // A submitted turn is `stream()`-shaped: the prompt IS the new user entry
+            // (`TurnInput::append_prompt`'s doc names the TS rule).
+            append_prompt: true,
             // `TurnInput::thread_id` is a plain String: a thread-less turn (a slash command) has no
             // conversation to address, and the empty string is the store's spelling of that.
             thread_id: thread_id.unwrap_or_default().to_owned(),
+            // THE RESOLVED CALLER IDENTITY (W6): the turn's own agent (the thread's binding when
+            // the submit named a conversation, else the entry agent — resolved by the caller
+            // above) with the rank and model ladders `read` states, so the run and every tool
+            // call it launches carry the identity the session actually runs it under.
+            agent: crate::ports::AgentIdentity {
+                name: agent.to_owned(),
+                rank: read::session_agent_rank(
+                    agent,
+                    state.session_agents.get(agent),
+                    &state.definition(),
+                ),
+                model: state.agent_model(agent),
+                // THE ANCESTRY (W7): a delegated child's chain comes from its seed; a root
+                // run carries none. The turn loop flows it onto every tool context, which is
+                // what the child's own `delegate` door reads for its cycle guard.
+                lineage: run_seed
+                    .as_ref()
+                    .map(|seed| seed.lineage.clone())
+                    .unwrap_or_default(),
+                // THE BRANCH CLAIM (W7b): a `threadFork` branch's seed stamps the claim onto
+                // its identity, which is what the branch's own write doors read for the
+                // branch-write refusal (`harness.ts:7103-7110`). A root/delegated run: none.
+                branch: run_seed.as_ref().and_then(|seed| seed.branch.clone()),
+            },
             system_instruction: system_instruction.to_owned(),
             // The conversation's committed transcript, verbatim — the projector owns the DISPLAY history;
             // the transcript is the model's input (`sessions.ts:7071-7076`).
+            //
+            // THE RESTORE BACKFILL (`core/snapshot.ts:300-332`, `core/message-id.ts:113-146`): a
+            // document written before `messageId` existed restores with id-less entries, and this
+            // claim is the first sight of it - the missing ids are minted against the transcript as
+            // it stands, entries that carry one are copied verbatim, and the run's returned
+            // transcript (which REPLACES the conversation at settle, `turns.rs:1699-1712`) makes
+            // them durable. The only-false-is-stored rule is untouched: a backfilled entry gains
+            // its id and nothing else.
             transcript: thread_id
                 .and_then(|thread_id| state.thread_messages(thread_id))
+                .map(crate::turn::backfill_message_ids)
                 .unwrap_or_default(),
             tools: self.declarations_for(state),
             // The trio is the session override merged over the deployment, and the MODEL is the agent's
@@ -1939,6 +2234,11 @@ impl SessionStore {
                 .task_host
                 .as_ref()
                 .map(|host| Arc::clone(host) as Arc<dyn crate::ports::TaskHost>),
+            // The session's browser host (W4b), read lock-free: this run's tool calls reach
+            // THIS session's registry-bound seam (the `screenshot` `browserId` arm and the
+            // interaction rows answer from the calling session's registry), over the same
+            // deployment-global capture pool the REST manual door uses.
+            browser_host: self.browser_host_for(session_id),
             // The run's LIVE registry handle (`Store::tool_ledger`), not a snapshot taken here: it
             // re-reads THIS session under the store lock on every tool call and every provider
             // attempt, so a same-turn `toolRequest` or an operator create/switch reaches the next
@@ -1949,8 +2249,395 @@ impl SessionStore {
             // launch gate reads the same conversation switch. A clone of the store is cheap and gives
             // the port its ordinary commit boundary; the port names this one session.
             tool_discovery: Some(self.session_discovery(state)),
-            max_iterations: PRESET_MAX_ITERATIONS,
+            // THE LEDGER HANDLES (W6), wired exactly like the discovery port: the run registers
+            // its root invocation at start and commits its terminal row at terminalization
+            // through the write half, and its `agentManage`/`agentResult` calls answer through
+            // the read half. One handle, both traits (`SessionAgentRuns`).
+            agent_runs: Some(Arc::new(crate::store::session::SessionAgentRuns::new(
+                self, session_id,
+            ))),
+            agent_ledger: Some(Arc::new(crate::store::session::SessionAgentRuns::new(
+                self, session_id,
+            ))),
+            // I5/W7: the per-child turn bound LOWERS the harness-wide budget and never raises
+            // it (`harness.ts:7383-7386`: `maxTurns` can only lower `maxIterations`); a root
+            // run keeps the preset.
+            max_iterations: run_seed
+                .as_ref()
+                .and_then(|seed| seed.max_turns)
+                .unwrap_or(PRESET_MAX_ITERATIONS),
+            // The store's ONE background board (W5b-i), handed to the run like every other
+            // collaborator. The run scopes it by its own turn id and delivers settlements
+            // through its private channel; the board never touches the store.
+            scheduler: Arc::clone(&self.scheduler),
+            // Filled in by `pump_loop` AFTER the claim (the bus installer takes the store
+            // lock, and `build_input` runs under the guard). A threadless run without a bus
+            // is a bare-executor posture: every hook site is `has`-guarded and stays silent.
+            plugin_bus: None,
+            // THE NESTED-RUN HOST (W7): wired per run exactly like the ledger handles. The
+            // run's `delegate` calls reach the child-run machinery through it.
+            delegation: Some(Arc::new(SessionDelegationHost::new(self, session_id))),
+            // THE RUN SEED (W7): moved off the turn state at claim; `None` for a root run.
+            run_seed,
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // THE PREVIEW RUN (T27): the regenerate and sample routes run the engine
+    // programmatically - a HISTORY-FREE sibling brain, `tools: []`, no turn
+    // record - over the same executor the pump uses.
+    // -----------------------------------------------------------------------
+
+    /// The [`TurnInput`] of one PREVIEW run: TS's `createThreadAgent(brain)` +
+    /// `preview.turn({ transcript, tools: [], signal })` (`api.ts` `postThreadRegenerate` /
+    /// `prepareSessionSample`) rendered as this crate's bare-executor posture.
+    ///
+    /// WHAT MAKES IT A PREVIEW RATHER THAN A TURN:
+    ///   * `append_prompt: false` - the transcript IS the request context (`core/agent.ts:67-70`);
+    ///   * `tools: Vec::new()` with no ledger handle - the declarations fall back to the empty list,
+    ///     so no tool is offered and the loop never launches one (TS's `tools: []`);
+    ///   * no ledger / discovery / delegation / action / task / browser handles - the bare-executor
+    ///     posture, so every hook site stays silent and nothing registers on the session;
+    ///   * a threadless identity (`thread_id: ""`) - TS's sibling commits its answer to its own
+    ///     DETACHED history and creates no harness branch record, so the scheduler key is this
+    ///     run's uuid, never the conversation's `thread:<id>`;
+    ///   * the model is the agent's own ladder answer, overridden by the route's one-shot `model`
+    ///     (`api.ts` "the override lives on the preview brain only").
+    ///
+    /// The instruction ladder is resolved HERE from the SAME read the claim uses
+    /// (`state.instruction_for(&agent, &catalogue)`), because TS's sibling is born from the owner's
+    /// configuration INCLUDING its instructions.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_turn_input(
+        &self,
+        inner: &StoreInner,
+        session_id: &str,
+        agent: &str,
+        transcript: Vec<HarnessMessage>,
+        model_override: Option<&str>,
+        emit: Arc<dyn Fn(HarnessEvent) + Send + Sync>,
+        signal: CancellationToken,
+    ) -> TurnInput {
+        let state = inner
+            .find(session_id)
+            .expect("the preview builder runs under the caller's guard, which holds the session");
+
+        // The identity the claim would resolve (W6's read), for the ledger-free run's own records.
+        let identity = crate::ports::AgentIdentity {
+            name: agent.to_owned(),
+            rank: read::session_agent_rank(
+                agent,
+                state.session_agents.get(agent),
+                &state.definition(),
+            ),
+            model: state.agent_model(agent),
+            lineage: Vec::new(),
+            branch: None,
+        };
+
+        let (system_instruction, _source, _guidelines) =
+            state.instruction_for(agent, &inner.host_agents);
+
+        let mut provider = self.provider_of(inner, state);
+
+        if let Some(model) = model_override {
+            provider.model = model.to_owned();
+        }
+
+        TurnInput {
+            session_id: session_id.to_owned(),
+            // The scope is ALWAYS the turn id (`turn.rs`'s scheduler identity); a uuid keeps two
+            // concurrent previews on one conversation from sharing a scope.
+            turn_id: ids::new_turn_id(),
+            index: 0,
+            prompt: String::new(),
+            append_prompt: false,
+            thread_id: String::new(),
+            agent: identity,
+            system_instruction,
+            transcript,
+            tools: Vec::new(),
+            provider,
+            attachments: Vec::new(),
+            signal,
+            steering: None,
+            cwd: self.cwd(),
+            emit,
+            tool_runtime: Arc::clone(&self.runtime),
+            action_host: None,
+            task_host: None,
+            browser_host: None,
+            tool_ledger: None,
+            tool_discovery: None,
+            agent_runs: None,
+            agent_ledger: None,
+            max_iterations: PRESET_MAX_ITERATIONS,
+            scheduler: Arc::clone(&self.scheduler),
+            plugin_bus: None,
+            delegation: None,
+            run_seed: None,
+        }
+    }
+
+    /// The regenerate route's ONE durable write (`sessions.ts` `replaceThreadTranscriptEntry`,
+    /// `:13055-13180`): a single transcript entry replaced in place, behind the guards TS states,
+    /// committed through the SAME whole-document machinery the PUT uses.
+    ///
+    /// THE GUARDS, in TS's order - all synchronous under the caller's guard, none of them awaits, so
+    /// the window between "approved" and "installed" is empty:
+    ///   1. the capability question (`transcriptSupported`), code `transcript-unsupported`;
+    ///   2. the thread exists, `unknown-thread`;
+    ///   3. the live-work gate (row `running` or a lane holding an active run), `thread-running`;
+    ///   4. THE CAS against the figures captured BEFORE the generation: the HUB transcript counter
+    ///      (TS's `expectedRevision`) and the RECORD's `transcriptRevision` - this port's carrier of
+    ///      TS's in-memory GENERATION, which moves in the same synchronous block as the array
+    ///      install exactly like the hub counter does (`store/transcript.rs`'s commit bumps),
+    ///      `transcript-conflict`. TS's THIRD guard (the canonical digest) catches writes that
+    ///      bypass the store; every writer here rides the store seam, so the two counters are the
+    ///      whole channel - a stated divergence, not a hole;
+    ///   5. the target's identity and shape re-checked on the LIVE array (an edit that moved no
+    ///      counter this store owns cannot slip a non-assistant or tool-calling entry through),
+    ///      `transcript-unsupported`.
+    ///
+    /// The install itself delegates to [`SessionStore::put_transcript`] with the replacement spliced
+    /// in, which is TS's "reuses `updateThreadTranscript`": the second, idempotent validation pass,
+    /// the record revision bump, the `transcript.updated` signal and its counter bumps. A FAILED
+    /// durable commit rolls the array and the record revision back (the PUT route keeps its
+    /// historical applied-despite-500 behaviour; the regenerate write does NOT - the route's error
+    /// frame says nothing was written).
+    ///
+    /// Returns the new HUB transcript revision on success (the `done` frame's `revision`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_thread_transcript_entry(
+        &self,
+        inner: &mut StoreInner,
+        session_id: &str,
+        thread_id: &str,
+        message_id: &str,
+        replacement: &HarnessMessage,
+        expected_hub_revision: u64,
+        expected_record_revision: u64,
+    ) -> Result<(u64, crate::store::CommitOutcome), EntryWriteRefusal> {
+        let key = crate::store::thread_key(session_id, thread_id);
+
+        // THE ROLLBACK PAIR, installed by the guard region: what a failed durable commit restores
+        // (TS's `rollbackOnPersistFailure`). Every path through the guard region either refuses or
+        // installs it exactly once, so the binding is never read unassigned.
+        let rollback: (Vec<HarnessMessage>, Option<u64>);
+
+        // THE GUARD REGION: one synchronous block under the caller's guard, borrowing `inner` only
+        // here, so the shared write below can take `inner` again with no borrow left alive. It
+        // answers the splice target (the live array's index) once every guard has passed.
+        let index = {
+            let state = inner.sessions.get_mut(session_id).ok_or_else(|| {
+                EntryWriteRefusal::new(404, format!("Unknown session \"{session_id}\"."), None)
+            })?;
+
+            // GUARD 1 - the capability question, word for word the shared write's.
+            let capabilities = crate::contract::service_capabilities();
+
+            if !(capabilities.transcript_editing && capabilities.persistent_threads) {
+                return Err(EntryWriteRefusal::new(
+                    409,
+                    "This session's harness does not support replacing a thread transcript."
+                        .to_owned(),
+                    Some("transcript-unsupported".to_owned()),
+                ));
+            }
+
+            // GUARD 2 - the thread exists (an unreadable-only row was refused before the stream
+            // opened).
+            let Some(thread) = state.threads.get(thread_id).cloned() else {
+                return Err(EntryWriteRefusal::new(
+                    404,
+                    format!("Unknown thread \"{thread_id}\"."),
+                    Some("unknown-thread".to_owned()),
+                ));
+            };
+
+            // GUARD 3 - the live-work gate, with the regenerate sentence (not the PUT's).
+            if thread.status == "running"
+                || state
+                    .lanes
+                    .get(thread_id)
+                    .and_then(|lane| lane.active_turn.as_ref())
+                    .is_some()
+            {
+                return Err(EntryWriteRefusal::new(
+                    409,
+                    format!(
+                        "Thread \"{thread_id}\" is running; stop it before regenerating a message."
+                    ),
+                    Some("thread-running".to_owned()),
+                ));
+            }
+
+            // GUARD 4 - the CAS, against ONE synchronous read of the live transcript (never the
+            // snapshot the generation started from), exactly as TS re-reads before comparing.
+            let current_hub = self.hub.revision("transcript", Some(&key));
+
+            if current_hub != expected_hub_revision {
+                return Err(EntryWriteRefusal::new(
+                    409,
+                    format!(
+                        "This transcript is at revision {current_hub}; the regeneration expected \
+                         {expected_hub_revision}. Re-read before regenerating."
+                    ),
+                    Some("transcript-conflict".to_owned()),
+                ));
+            }
+
+            let current_record = thread.transcript_revision.unwrap_or(0);
+
+            if current_record != expected_record_revision {
+                return Err(EntryWriteRefusal::new(
+                    409,
+                    format!(
+                        "This transcript changed during the regeneration (generation {current_record}, \
+                         expected {expected_record_revision}). Re-read before regenerating."
+                    ),
+                    Some("transcript-conflict".to_owned()),
+                ));
+            }
+
+            // GUARD 5 - the target's address and shape on the live array.
+            let messages = thread.messages.clone();
+
+            let index = messages
+                .iter()
+                .position(|entry| entry.message_id().is_some_and(|id| id == message_id))
+                .ok_or_else(|| {
+                    EntryWriteRefusal::new(
+                        404,
+                        format!("Unknown message \"{message_id}\" in session \"{session_id}\"."),
+                        None,
+                    )
+                })?;
+
+            match &messages[index] {
+                HarnessMessage::Assistant { tool_calls, .. } if tool_calls.is_empty() => {}
+                HarnessMessage::Assistant { .. } => {
+                    return Err(EntryWriteRefusal::new(
+                        422,
+                        format!(
+                            "Message \"{message_id}\" has tool calls; regenerating it alone would \
+                             break tool pairing."
+                        ),
+                        Some("transcript-unsupported".to_owned()),
+                    ));
+                }
+                _ => {
+                    return Err(EntryWriteRefusal::new(
+                        422,
+                        format!(
+                            "Message \"{message_id}\" is not an assistant message; only an \
+                             assistant entry can be regenerated."
+                        ),
+                        Some("transcript-unsupported".to_owned()),
+                    ));
+                }
+            }
+
+            // THE ROLLBACK PAIR: what a failed durable commit restores.
+            rollback = (messages, thread.transcript_revision);
+
+            index
+        };
+
+        // The splice, then the shared whole-document write. No `await` sits between the guards above
+        // and the install - the guard region is one synchronous block, like TS's.
+        let mut next = rollback.0.clone();
+        next[index] = replacement.clone();
+
+        let request = crate::contract::UpdateThreadTranscriptRequest {
+            messages: serde_json::to_value(&next).unwrap_or(Value::Null),
+            if_revision: None,
+        };
+
+        let (receipt, mut outcome) =
+            match self.put_transcript(inner, session_id, thread_id, &request) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    // The shared write refused AFTER our guards (it cannot today - the same gates
+                    // passed - but the rollback is cheap and the rule is the rule).
+                    self.restore_transcript(inner, session_id, thread_id, rollback);
+
+                    return Err(EntryWriteRefusal::from_error(&error));
+                }
+            };
+
+        // The durable boundary. A failed save rolls the array and the record revision back, so the
+        // route's `error` frame ("nothing was written") stays true for THIS operation.
+        if let Err(error) = self.commit(inner, session_id, &mut outcome) {
+            self.restore_transcript(inner, session_id, thread_id, rollback);
+
+            return Err(EntryWriteRefusal::from_error(&error));
+        }
+
+        // `done.revision` names the revision this write landed at (TS: `committed.revision ??
+        // events.getRevision(...)`); the receipt's own `revision` is the record's figure and the
+        // hub moved with it in the same commit, so the hub counter is the honest answer here.
+        let _installed = receipt.revision;
+        let revision = self.hub.revision("transcript", Some(&key));
+
+        Ok((revision, outcome))
+    }
+
+    /// Puts one rolled-back write's transcript and record revision back exactly as they were.
+    fn restore_transcript(
+        &self,
+        inner: &mut StoreInner,
+        session_id: &str,
+        thread_id: &str,
+        rollback: (Vec<HarnessMessage>, Option<u64>),
+    ) {
+        let Some(state) = inner.sessions.get_mut(session_id) else {
+            return;
+        };
+
+        state.set_transcript(thread_id, rollback.0);
+
+        if let Some(thread) = state.threads.get_mut(thread_id) {
+            thread.transcript_revision = rollback.1;
+        }
+    }
+}
+
+/// One refused [`SessionStore::replace_thread_transcript_entry`]: the status, the sentence, and the
+/// machine class the regenerate route's `error` frame carries (TS's `SessionError` code channel -
+/// `ApiError` has none, which is why this refusal is its own value on this seam).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryWriteRefusal {
+    /// The HTTP status the refusal states (404/409/422).
+    pub status: u16,
+    /// The sentence the frame's `error.message` carries.
+    pub message: String,
+    /// The machine class (`transcript-conflict` / `thread-running` / `transcript-unsupported` /
+    /// `unknown-thread`), `None` for the classes TS reports without one.
+    pub code: Option<String>,
+}
+
+impl EntryWriteRefusal {
+    fn new(status: u16, message: String, code: Option<String>) -> Self {
+        Self {
+            status,
+            message,
+            code,
+        }
+    }
+
+    /// A plain [`ApiError`] refusal (the shared write's own sentence / the durable save's), carried
+    /// with no machine class - the route's fallback rule (`error.code ?? (409 -> transcript-conflict)`)
+    /// is the route's, not the store's.
+    fn from_error(error: &ApiError) -> Self {
+        let code = (error.status == 409).then(|| "transcript-conflict".to_owned());
+
+        Self {
+            status: error.status,
+            message: error.message.clone(),
+            code,
+        }
     }
 }
 
@@ -1983,6 +2670,1058 @@ fn journal_of<'a>(
     }
 
     journals.get_mut(session_id)
+}
+
+// ---------------------------------------------------------------------------
+// The toolCancel question-side release door (W5b-ii)
+// ---------------------------------------------------------------------------
+//
+// TS addresses the release PER CALL: `actionRequestCalls` maps
+// `callTraceKey(scope, callId)` to EVERY requestId the call minted
+// (`harness.ts:14044-14054`), recorded where the questions are RESERVED (the harness
+// mints the ids itself, `:15405-15412`), and `releaseActionRequestForCall` forgets
+// exactly those (`:14111-14119`). THIS PORT'S SEAM DROPS THE CALL IDENTITY: the
+// `ActionHost` trait carries only the request body (`ports.rs`), `StoreActionHost`
+// mints the ids inside its own future, and the store's pending entries carry TURN
+// identity only — so a per-call table has no writer inside this crate's file set.
+//
+// The door is therefore TURN-scoped: cancelling an `actionRequest` call releases every
+// LIVE question the run owns (the launch-round intercept guards on the cancelled call's
+// name, which preserves TS's lookup-miss semantics for every other call). The observable
+// difference is confined to one turn owning questions from TWO concurrent actionRequest
+// calls and cancelling one: TS releases that call's own questions, this port releases
+// the turn's. The batch fan-out shape (one call owning N questions) releases all N, as
+// TS does.
+//
+// The registry is keyed by TURN id — globally unique, which is the whole identity the
+// run has — and the run's own store installs its door when the input is built and
+// removes it when the run settles. A door outlives nothing it can act on: a settled run
+// has already expired its questions (`settle_turn`'s `expire_actions`), so a stale door
+// is a no-op, and the removals keep the table bounded.
+
+/// One run's release door: release every live question the run owns.
+type TurnActionDoor = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
+/// turn id → the owning run's release door, installed by `build_input` and removed by
+/// the run's settle paths.
+static TURN_ACTION_DOORS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, TurnActionDoor>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn door_lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, TurnActionDoor>>
+{
+    TURN_ACTION_DOORS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Installs the run's release door (W5b-ii). Called from `build_input`, once per claimed
+/// run; a second install under the same key replaces the first (turn ids are unique).
+fn install_action_release(turn_id: &str, door: TurnActionDoor) {
+    door_lock().insert(turn_id.to_owned(), door);
+}
+
+/// Removes the run's release door at its settle. Idempotent: an unknown turn is a no-op.
+fn remove_action_release(turn_id: &str) {
+    door_lock().remove(turn_id);
+}
+
+/// THE DOOR THE LAUNCH ROUND CALLS (`turn.rs::answer_tool_cancel`): release every live
+/// question the named run owns, rejecting each parked promise with the store's
+/// cancellation sentence, settling them in settlement order, and publishing one
+/// `action.closed` frame per release with the contract's `cancelled` reason. An unknown
+/// or settled turn answers an empty list (the run already expired its questions).
+pub fn release_action_requests_for_call(turn_id: &str) -> Vec<String> {
+    let door = door_lock().get(turn_id).cloned();
+
+    match door {
+        Some(door) => door(),
+        None => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// THE NESTED-RUN HOST (W7): `delegateFor`'s run leg over the lane machinery
+// ---------------------------------------------------------------------------
+//
+// TS's `delegateFor` awaits `run(target, input, …)` — a FULL `runAgent` child run — inside the
+// delegating tool's own promise, and the child binds its own conversation (a minted host thread
+// for a host-origin caller, the target's default conversation otherwise), so the child's run
+// queues behind THAT conversation's actor, never behind the caller's (`harness.ts:7391-7406`,
+// `:18810-18841`). This port keeps the same shape over the store's lane pump: the host builds a
+// queued child turn on the child's lane, `spawn_pump`s the lane (the single-flight invariant is
+// per conversation and the child IS its own conversation), and the delegating tool's task awaits
+// the child's settlement through a per-turn waiter — no lock is held across the await, exactly
+// like the pump's own executor call.
+//
+// THE WAITER carries `Option<TurnOutcome>`: `Some` is the settled outcome (`settle_turn` sends
+// it), `None` is "the turn never ran" (the lane's pump drained without claiming it — a stop
+// request, a dispose, a claim-time save failure — so `end_pump` drops the entry). The host reads
+// `None` as the ledger's honest answer: a child that never STARTED registered no invocation, and
+// TS rethrows in that shape (`harness.ts:7443-7450`) rather than inventing an envelope.
+//
+// W7b (`threadFork`) REUSES THIS HOST DETACHED: a branch run binds no thread (TS's `branchInternals`),
+// so the fork's seed carries the branch internals and the host's thread-resolution leg is the one
+// part a branch skips — the seed, the ledger kind and the await are shared as-is.
+
+/// turn id → the settlement waiter of one delegated child (W7). Keyed by the CHILD's turn id,
+/// which is unique; installed by [`SessionDelegationHost::run_child`] before the pump starts and
+/// taken by [`SessionStore::settle_turn`] (Some) or by `end_pump`'s drain (None). A static table
+/// for the same reason [`TURN_ACTION_DOORS`] is: the turn state lives behind the store lock and
+/// the sender must outlive it.
+static DELEGATION_WAITERS: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, mpsc::UnboundedSender<Option<contract::TurnOutcome>>>,
+    >,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn waiter_lock() -> std::sync::MutexGuard<
+    'static,
+    std::collections::HashMap<String, mpsc::UnboundedSender<Option<contract::TurnOutcome>>>,
+> {
+    DELEGATION_WAITERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Installs one delegated child's settlement waiter (the host calls it BEFORE `spawn_pump`, so a
+/// pump that claims immediately can never settle into a closed channel).
+fn install_delegation_waiter(
+    turn_id: &str,
+    sender: mpsc::UnboundedSender<Option<contract::TurnOutcome>>,
+) {
+    waiter_lock().insert(turn_id.to_owned(), sender);
+}
+
+/// Takes and reports one settled child's outcome (`settle_turn`, under the store lock). An
+/// unknown or already-taken turn is a no-op.
+fn notify_delegation_settled(turn_id: &str, outcome: Option<contract::TurnOutcome>) {
+    if let Some(sender) = waiter_lock().remove(turn_id) {
+        let _ = sender.send(outcome);
+    }
+}
+
+/// Drops every waiter whose turn belongs to one lane (`end_pump`, under the store lock): the
+/// pump drained without settling them — a stop request, a dispose or a claim failure — so the
+/// host reads `None` ("the child never started") instead of hanging on a sender nobody owns.
+fn drain_delegation_waiters_for_lane(state: &SessionState, lane_key: &str) {
+    if lane_key.is_empty() {
+        return;
+    }
+
+    let queued: Vec<String> = state
+        .turns
+        .iter()
+        .filter(|(_, turn)| {
+            turn.record.thread_id.as_deref() == Some(lane_key)
+                && waiter_lock().contains_key(&turn.record.id)
+        })
+        .map(|(turn_id, _)| turn_id.clone())
+        .collect();
+
+    for turn_id in queued {
+        notify_delegation_settled(&turn_id, None);
+    }
+}
+
+/// The store's [`DelegationHost`](crate::ports::DelegationHost) implementation: one handle per
+/// session, built like [`crate::store::session::SessionAgentRuns`] (a `Store` clone + the session
+/// id; every method takes the lock for one short step and releases it).
+pub struct SessionDelegationHost {
+    store: SessionStore,
+    session_id: String,
+}
+
+impl SessionDelegationHost {
+    /// The handle for one session (built under the caller's guard, so no lock is taken here).
+    #[must_use]
+    pub fn new(store: &SessionStore, session_id: &str) -> Self {
+        Self {
+            store: store.clone(),
+            session_id: session_id.to_owned(),
+        }
+    }
+
+    /// The child's terminal facts, addressed by the SEEDED invocation id (TS's D1 rule: the
+    /// record is ADDRESSED by the id the child wrote, never matched by "newest" or by pair).
+    /// A row that is still `Running` — the pump died mid-run — reads as absent, and the host's
+    /// caller then answers the never-started refusal.
+    fn terminal_record(
+        &self,
+        invocation_id: &str,
+    ) -> Option<crate::store::session::AgentInvocationRecord> {
+        let inner = self.store.lock();
+        let state = inner.session(&self.session_id)?;
+
+        state
+            .agent_results
+            .iter()
+            .find(|record| record.invocation_id == invocation_id)
+            .filter(|record| record.status != crate::ports::AgentRunStatus::Running)
+            .cloned()
+    }
+}
+
+impl crate::ports::DelegationHost for SessionDelegationHost {
+    fn roster(&self) -> Vec<crate::ports::DelegationRosterEntry> {
+        let inner = self.store.lock();
+        let Some(state) = inner.session(&self.session_id) else {
+            return Vec::new();
+        };
+
+        let definition = state.definition();
+
+        // The rank ladder is the SAME read every other roster surface uses (`read::session_agent_rank`:
+        // the binding's stated rank, else the definition's map, else `Z`). The opt-out is a
+        // session-BINDING fact (`EXTRA_DELEGATE`) — the frozen definition's rank map carries no
+        // per-member `delegate: false`, which is the porting drift recorded in `knowledge.md`.
+        state
+            .roster()
+            .into_iter()
+            .map(|name| crate::ports::DelegationRosterEntry {
+                rank: read::session_agent_rank(&name, state.session_agents.get(&name), &definition),
+                delegatable: state
+                    .session_agents
+                    .get(&name)
+                    .is_none_or(crate::store::entry_delegatable),
+                name,
+            })
+            .collect()
+    }
+
+    fn run_child(
+        &self,
+        request: crate::ports::DelegationRequest,
+    ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::DelegationOutcome, String>> {
+        Box::pin(async move {
+            let target = request.target.clone();
+            let started_at = now_millis();
+
+            // THE CHILD TOKEN + the timeout flag, built BEFORE the resolution leg so the seed can
+            // link the child's run token to it (the claim path mints a CHILD of `child_token`).
+            let child_token = CancellationToken::new();
+            let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            // ---------------------------------------------------------------
+            // THE RESOLUTION LEG — one guard region: the guards TS's `runAgent`
+            // runs before its first side effect (cycle, ceiling, stopped thread),
+            // then the child thread, the queued turn and the seed.
+            // ---------------------------------------------------------------
+            let resolution = {
+                let mut inner = self.store.lock();
+                let Some(state) = inner.session_mut(&self.session_id) else {
+                    return Err(format!(
+                        "Session \"{}\" is no longer available, so the delegation cannot run.",
+                        self.session_id
+                    ));
+                };
+
+                // THE CYCLE GUARD (`harness.ts:18776-18780`): the target must not already be
+                // running in the caller's ancestry. Rank arithmetic usually refuses the shape
+                // first (A→B→A is refused by the strictly-downward rule), so this is the guard
+                // for the shapes rank cannot see.
+                if request.lineage.contains(&target) {
+                    return Err(format!(
+                        "Agent \"{target}\" is already running; it cannot be re-entered (delegation cycle)."
+                    ));
+                }
+
+                // THE DEPTH CEILING (`harness.ts:18789-18803`): the number of DISTINCT ranks the
+                // roster configures caps how deep runs nest. Under strictly-downward delegation
+                // the chain's ranks are strictly decreasing, so this is the same bound as "a rank
+                // already present in the chain refuses" — stated here the way TS states it.
+                let ceiling = {
+                    let mut letters: Vec<crate::contract::AgentRank> =
+                        state.definition().ranks.values().copied().collect();
+                    letters.sort_unstable();
+                    letters.dedup();
+                    u32::try_from(letters.len()).unwrap_or(1).max(1)
+                };
+                let depth = request.depth.saturating_add(1);
+
+                if depth > ceiling {
+                    let ancestor = request.lineage.last().cloned().unwrap_or_default();
+
+                    return Err(format!(
+                        "Agent \"{target}\" cannot run: this harness configures {ceiling} distinct rank{}{}, \
+                         so runs nest at most {ceiling} level{} deep, and \"{ancestor}\" is already running \
+                         at that depth.",
+                        if ceiling == 1 { "" } else { "s" },
+                        "",
+                        if ceiling == 1 { "" } else { "s" },
+                    ));
+                }
+
+                // THE CHILD THREAD (`harness.ts:18822-18841`): a HOST-origin caller mints a NEW
+                // host thread owned by the caller's conversation (siblings never share a
+                // transcript); anything else — an agent-default caller or a threadless run —
+                // re-enters the target's DEFAULT conversation (`agent:<name>`).
+                let caller_is_host = !request.caller_thread_id.is_empty()
+                    && state
+                        .thread(&request.caller_thread_id)
+                        .is_some_and(|thread| {
+                            thread.origin == store::origin_str(contract::ThreadOrigin::Host)
+                        });
+
+                let child_thread = if caller_is_host {
+                    state
+                        .create_thread(
+                            &target,
+                            contract::ThreadOrigin::Host,
+                            Some(&request.caller_thread_id),
+                            None,
+                        )
+                        .id
+                } else {
+                    state
+                        .resolve_thread(None, &target)
+                        .map_err(|error| error.message)?
+                };
+
+                // A STOPPED conversation refuses model-driven work (`harness.ts:18869-18880`):
+                // the host owns the stop, and this is not the explicit host revival.
+                if state.thread(&child_thread).is_some_and(|thread| {
+                    thread.status == store::lifecycle_str(contract::ThreadLifecycle::Stopped)
+                }) {
+                    return Err(format!(
+                        "Thread \"{child_thread}\" is stopped; a host must resume it before it can run."
+                    ));
+                }
+
+                let label = self.store.ensure_thread_label(state, &child_thread);
+
+                // THE QUEUED TURN: the brief IS the prompt, on the child's own lane.
+                let index = state.turn_seq;
+                state.turn_seq += 1;
+
+                let turn_id = ids::new_turn_id();
+                let now = now_millis();
+                let turn = build_queued_turn(
+                    &turn_id,
+                    index,
+                    &request.input,
+                    Some(&child_thread),
+                    Some(label.as_str()),
+                    &[],
+                    &[],
+                    now,
+                );
+
+                let seed = state.projector_seed(&turn);
+                let mut turn_state = TurnState::seeded(&self.store, turn, seed);
+                turn_state.projector.settle("queued", now);
+
+                // THE RUN SEED: the child's ledger row registers under THIS (kind Delegation,
+                // the parent pair, the ancestry, the depth), its declarations are scope-filtered,
+                // and its iteration budget is floored with `max_turns`.
+                let run_seed = crate::ports::RunSeed {
+                    invocation_id: uuid::Uuid::new_v4().to_string(),
+                    kind: crate::ports::AgentRunKind::Delegation,
+                    parent_call_id: Some(request.parent_call_id.clone()),
+                    parent_scope: Some(request.parent_scope.clone()),
+                    link: Some(child_token.clone()),
+                    lineage: {
+                        let mut chain = request.lineage.clone();
+
+                        if !request.caller_agent.is_empty() {
+                            chain.push(request.caller_agent.clone());
+                        }
+
+                        chain
+                    },
+                    depth,
+                    tool_scope: request.scope_tools.clone(),
+                    max_turns: request.max_turns,
+                    // A delegated child is not a branch run (W7b): no branch claim.
+                    branch: None,
+                };
+
+                turn_state.run_seed = Some(run_seed.clone());
+                state.turn_order.push(turn_id.clone());
+                state.turns.insert(turn_id.clone(), turn_state);
+
+                SessionStore::lane_of(state, &child_thread)
+                    .queue
+                    .push(turn_id.clone());
+                state.record.updated_at = now;
+
+                // Durability at the enqueue (the submit path's rule, `sessions.ts:5965-6000`):
+                // a failed write rolls the turn and the lane entry back, and the refusal is the
+                // write's own sentence.
+                if let Err(error) = self.store.save(&inner) {
+                    if let Some(state) = inner.sessions.get_mut(&self.session_id) {
+                        state.turns.remove(&turn_id);
+                        state.turn_order.retain(|id| id != &turn_id);
+
+                        if let Some(lane) = state.lanes.get_mut(&child_thread) {
+                            lane.queue.retain(|id| id != &turn_id);
+                        }
+                    }
+
+                    return Err(error.message);
+                }
+
+                (turn_id, child_thread, run_seed)
+            };
+
+            let (turn_id, child_thread, run_seed) = resolution;
+
+            // The frames a queued turn publishes (the submit path's pair, `sessions.ts:5989-6000`),
+            // read under one short guard so the row and the patch agree.
+            {
+                let inner = self.store.lock();
+
+                if let Some(state) = inner.session(&self.session_id) {
+                    let row = state
+                        .turns
+                        .get(&turn_id)
+                        .map(TurnState::row)
+                        .unwrap_or(Value::Null);
+                    let patch = json!({ "session": store::read::session_state_patch_of(state, &self.store.hub) });
+
+                    store::publish(
+                        &self.store.hub,
+                        "turn.upsert",
+                        &turn_resources(&self.session_id, &turn_id),
+                        Some(&self.session_id),
+                        Some(&child_thread),
+                        Some(&turn_id),
+                        json!({ "turn": row }),
+                        Vec::new(),
+                    );
+
+                    store::publish(
+                        &self.store.hub,
+                        "session.updated",
+                        &[
+                            ("session".to_string(), Some(self.session_id.clone())),
+                            ("queue".to_string(), Some(self.session_id.clone())),
+                        ],
+                        Some(&self.session_id),
+                        Some(&child_thread),
+                        Some(&turn_id),
+                        patch,
+                        Vec::new(),
+                    );
+                }
+            }
+
+            // ---------------------------------------------------------------
+            // THE WAIT: the waiter first, then the token cascade. The child's
+            // token links to the CALLING tool's task token (`harness.ts:7388`:
+            // child signal = link(caller, timeout)), so a `toolCancel` of this
+            // call cascades into the child run, and the timeout — when armed —
+            // cancels it on its own clock.
+            // ---------------------------------------------------------------
+            let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+            install_delegation_waiter(&turn_id, wait_tx);
+
+            // START (OR JOIN) THE CHILD'S LANE PUMP: the single-flight invariant is per
+            // conversation and the child IS its own conversation, so the pump runs the child
+            // turn exactly like a submitted task — and the waiter above is installed FIRST, so
+            // a pump that claims immediately can never settle into a closed channel.
+            {
+                let mut inner = self.store.lock();
+                self.store
+                    .spawn_pump(&mut inner, &self.session_id, &child_thread);
+            }
+
+            let watcher_token = CancellationToken::new();
+
+            {
+                let parent = request.signal.clone();
+                let watcher = watcher_token.clone();
+                let child = child_token.clone();
+                let timed_out = std::sync::Arc::clone(&timed_out);
+
+                tokio::spawn(async move {
+                    let sleeper = async {
+                        match request.timeout_ms {
+                            Some(timeout_ms) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(timeout_ms))
+                                    .await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+
+                    tokio::pin!(sleeper);
+
+                    tokio::select! {
+                        biased;
+                        () = watcher.cancelled() => {}
+                        () = child.cancelled() => {}
+                        () = &mut sleeper => {
+                            timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                            child.cancel();
+                        }
+                        () = parent.cancelled() => {
+                            child.cancel();
+                        }
+                    }
+                });
+            }
+
+            // The child run itself: the lane pump claims it, the turn loop registers the seeded
+            // ledger row and settles; the pump's `settle_turn` sends the outcome (or `end_pump`
+            // drops `None` when the turn never ran). The host awaits WITHOUT holding any lock —
+            // the pump's own executor call runs the same way.
+            let settled = wait_rx.recv().await;
+
+            watcher_token.cancel();
+            child_token.cancel();
+
+            // ---------------------------------------------------------------
+            // THE FACTS: the terminal record, addressed by the seeded id. `None`
+            // (the turn never ran, or the session vanished) is the child that
+            // NEVER STARTED — TS rethrows in that shape, so the door reports the
+            // refusal rather than a fabricated envelope.
+            // ---------------------------------------------------------------
+            let outcome = self.read_outcome(
+                &run_seed.invocation_id,
+                &child_thread,
+                started_at,
+                settled.flatten(),
+                timed_out.load(std::sync::atomic::Ordering::Relaxed),
+            );
+
+            outcome.ok_or_else(|| {
+                format!(
+                    "Delegation to \"{target}\" did not start: its turn was released before it ran."
+                )
+            })
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // THE FORK LEG (W7b): `launchThreadFork`'s creation half and detached await
+    // -----------------------------------------------------------------------
+    //
+    // `begin_branch` runs the gates and the creation SYNCHRONOUSLY — the concurrency gate
+    // (`forks.maxConcurrent` live branches, scope PER SESSION like TS's per-harness
+    // `activeBranches`), the depth gate (`MAX_FORK_DEPTH`), the branch-id mint, the transcript
+    // materialization, the branch thread row, the queued turn + run seed (kind `Fork`, the
+    // branch claim, the branch id AS the invocation id), the branch record and the lane
+    // enqueue. `await_branch` is the scheduled task's whole body: the timeout watcher, the
+    // task-token cascade, the idempotent terminal transition and the terminal facts. The
+    // requester is never held — the fork call went pending on its board at launch.
+
+    fn begin_branch(
+        &self,
+        request: crate::ports::ForkRequest,
+    ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::BranchHandle, String>> {
+        Box::pin(async move {
+            use crate::tools::thread_fork as fork;
+
+            let mut inner = self.store.lock();
+            let Some(state) = inner.session_mut(&self.session_id) else {
+                return Err(format!(
+                    "Session \"{}\" is no longer available, so the fork cannot run.",
+                    self.session_id
+                ));
+            };
+
+            // THE CONCURRENCY GATE (`branch.ts:384-403`, checked BEFORE any branch is created —
+            // a refused fork leaves no record and no materialization work).
+            let active = state
+                .branch_records
+                .iter()
+                .filter(|record| record.status == fork::BRANCH_STATUS_RUNNING)
+                .count();
+
+            if active >= fork::MAX_FORK_CONCURRENT {
+                return Err(format!(
+                    "Cannot start another branch: {active} of {} concurrent branch slots are in use.",
+                    fork::MAX_FORK_CONCURRENT
+                ));
+            }
+
+            // THE DEPTH GATE (`branch.ts:369-380`): a root's fork is depth 1, its fork is
+            // depth 2; a deeper fork is refused before anything exists.
+            let source_depth = request
+                .source_branch_id
+                .as_deref()
+                .and_then(|id| state.branch_record_of(id))
+                .map(|record| record.fork_depth)
+                .unwrap_or(0);
+            let depth = source_depth.saturating_add(1);
+
+            if depth > fork::MAX_FORK_DEPTH {
+                return Err(format!(
+                    "A fork at depth {depth} exceeds maxDepth {}; forks may nest at most {} levels deep.",
+                    fork::MAX_FORK_DEPTH,
+                    fork::MAX_FORK_DEPTH
+                ));
+            }
+
+            // THE MINT + THE MATERIALIZATION (`harness.ts:14624-14633`: `forkAgent` snapshots
+            // the FULL committed transcript at the request instant — remapped ids, the pending
+            // placeholder pairing, the history cap).
+            let branch_id = fork::mint_branch_id();
+            let materialized = fork::materialize_branch_history(
+                &request.transcript,
+                &branch_id,
+                &request.call_id,
+                fork::MAX_FORK_HISTORY_BYTES,
+            )
+            .map_err(|error| format!("threadFork could not create a branch: {error}"))?;
+
+            // THE BRANCH THREAD ROW + THE QUEUED TURN (the branch's own lane: the single-flight
+            // invariant is per conversation and the branch IS its own conversation).
+            let owner = (!request.thread_id.is_empty()).then_some(request.thread_id.as_str());
+            let label = request.label.clone();
+            state.create_branch_thread(
+                &branch_id,
+                &request.agent,
+                owner,
+                label.as_deref(),
+                materialized.messages.clone(),
+            );
+
+            let index = state.turn_seq;
+            state.turn_seq += 1;
+
+            let turn_id = ids::new_turn_id();
+            let now = now_millis();
+            let turn = build_queued_turn(
+                &turn_id,
+                index,
+                &request.input,
+                Some(&branch_id),
+                label.as_deref(),
+                &[],
+                &[],
+                now,
+            );
+
+            let seed = state.projector_seed(&turn);
+            let mut turn_state = TurnState::seeded(&self.store, turn, seed);
+            turn_state.projector.settle("queued", now);
+
+            // THE CHILD TOKEN: the claim path mints the branch run's token as its child, so
+            // the `toolCancel` cascade (the fork task's token) and the timeout watcher both
+            // reach the branch run through one link (`run_child`'s rule).
+            let child_token = CancellationToken::new();
+
+            let run_seed = crate::ports::RunSeed {
+                // THE BRANCH ID DOUBLES AS THE INVOCATION ID (`harness.ts:14846-14851`): the
+                // ledger row `agentResult` pages by is addressed by exactly this value.
+                invocation_id: branch_id.clone(),
+                kind: crate::ports::AgentRunKind::Fork,
+                parent_call_id: Some(request.call_id.clone()),
+                parent_scope: Some(request.scope.clone()),
+                lineage: {
+                    let mut chain = request.lineage.clone();
+
+                    if !request.agent.is_empty() {
+                        chain.push(request.agent.clone());
+                    }
+
+                    chain
+                },
+                depth: request.depth.saturating_add(1),
+                tool_scope: None,
+                max_turns: None,
+                link: Some(child_token.clone()),
+                branch: Some(crate::ports::BranchClaim {
+                    branch_id: branch_id.clone(),
+                    allow_family_writes: request.allow_family_writes,
+                    owner_thread_id: owner.map(str::to_owned),
+                    running: true,
+                }),
+            };
+
+            turn_state.run_seed = Some(run_seed);
+            state.turn_order.push(turn_id.clone());
+            state.turns.insert(turn_id.clone(), turn_state);
+
+            SessionStore::lane_of(state, &branch_id)
+                .queue
+                .push(turn_id.clone());
+            state.record.updated_at = now;
+
+            // THE BRANCH RECORD (`createBranchRecord`'s push half: born running, bounded).
+            state.push_branch_record(crate::store::session::BranchRecord {
+                branch_id: branch_id.clone(),
+                kind: "fork".to_owned(),
+                agent: request.agent.clone(),
+                label: label.clone(),
+                source_branch_id: request.source_branch_id.clone(),
+                source_thread_id: owner.map(str::to_owned),
+                thread_id: owner.map(str::to_owned),
+                call_id: Some(request.call_id.clone()),
+                parent_scope: Some(request.scope.clone()),
+                fork_depth: depth,
+                model: request.model.clone(),
+                allow_family_writes: request.allow_family_writes,
+                status: fork::BRANCH_STATUS_RUNNING.to_owned(),
+                messages: materialized.messages,
+                result: None,
+                error: None,
+                tool_call_ids: materialized.tool_call_ids,
+            });
+
+            // Durability at the enqueue (`run_child`'s rule): a failed write rolls the turn,
+            // the lane entry, the branch row and the record back, and the refusal is the
+            // write's own sentence.
+            if let Err(error) = self.store.save(&inner) {
+                if let Some(state) = inner.sessions.get_mut(&self.session_id) {
+                    state.turns.remove(&turn_id);
+                    state.turn_order.retain(|id| id != &turn_id);
+
+                    if let Some(lane) = state.lanes.get_mut(&branch_id) {
+                        lane.queue.retain(|id| id != &turn_id);
+                    }
+
+                    state.detach_thread(&branch_id);
+                }
+
+                return Err(error.message);
+            }
+
+            // THE WAITER FIRST (so a pump that claims immediately can never settle into a
+            // closed channel), THEN the pump.
+            let (wait_tx, wait_rx) = mpsc::unbounded_channel();
+            install_delegation_waiter(&turn_id, wait_tx);
+
+            self.store
+                .spawn_pump(&mut inner, &self.session_id, &branch_id);
+
+            Ok(crate::ports::BranchHandle {
+                branch_id,
+                turn_id,
+                child_token,
+                timed_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                settled: wait_rx,
+            })
+        })
+    }
+
+    fn await_branch(
+        &self,
+        mut handle: crate::ports::BranchHandle,
+        task_signal: CancellationToken,
+        timeout_ms: Option<u64>,
+    ) -> futures_util::future::BoxFuture<'_, crate::ports::BranchOutcome> {
+        Box::pin(async move {
+            use crate::tools::thread_fork as fork;
+
+            // THE WATCHER (`run_child`'s shape): the branch's OWN clock fires the timeout
+            // verdict (the flag + the child token's cancel); the task token's cascade
+            // (`toolCancel` of the fork call) and the child token's own cancel are NOT
+            // timeouts — the record keeps their separate reasons (`branchFailureStatus`).
+            let timed_out = Arc::clone(&handle.timed_out);
+            let child = handle.child_token.clone();
+            let watcher_token = CancellationToken::new();
+
+            {
+                let watcher = watcher_token.clone();
+                let child = child.clone();
+                let timed_out = Arc::clone(&timed_out);
+
+                tokio::spawn(async move {
+                    let sleeper = async {
+                        match timeout_ms {
+                            Some(timeout_ms) => {
+                                tokio::time::sleep(std::time::Duration::from_millis(timeout_ms))
+                                    .await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+
+                    tokio::pin!(sleeper);
+
+                    tokio::select! {
+                        biased;
+                        () = watcher.cancelled() => {}
+                        () = child.cancelled() => {}
+                        () = &mut sleeper => {
+                            timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                            child.cancel();
+                        }
+                        () = task_signal.cancelled() => {
+                            child.cancel();
+                        }
+                    }
+                });
+            }
+
+            // The branch's own lane settles it; the waiter carries `Some(outcome)` when the
+            // turn settled and `None` when the lane drained without settling it.
+            let settled = handle.settled.recv().await.flatten();
+
+            watcher_token.cancel();
+            handle.child_token.cancel();
+
+            let timed_out = timed_out.load(std::sync::atomic::Ordering::Relaxed);
+
+            // THE CLASSIFICATION (`branchFailureStatus` + the run leg's empty-answer throw):
+            // a timeout is a CANCELLATION (the honest control outcome), the abort reason is
+            // the wall clock's own sentence naming the branch and the bound.
+            let (status, error, content) = if timed_out {
+                (
+                    crate::ports::AgentRunStatus::Cancelled,
+                    Some(format!(
+                        "Thread branch \"{}\" exceeded its {}ms timeout and was stopped.",
+                        handle.branch_id,
+                        timeout_ms.unwrap_or_default()
+                    )),
+                    String::new(),
+                )
+            } else {
+                match settled {
+                    None => (
+                        crate::ports::AgentRunStatus::Cancelled,
+                        Some(
+                            "The requesting run ended before this branch could start; the branch was cancelled."
+                                .to_owned(),
+                        ),
+                        String::new(),
+                    ),
+                    Some(outcome) if outcome.cancelled => (
+                        crate::ports::AgentRunStatus::Cancelled,
+                        Some(
+                            outcome
+                                .error
+                                .unwrap_or_else(|| CANCELLED_RUN_MESSAGE.to_owned()),
+                        ),
+                        String::new(),
+                    ),
+                    Some(outcome) if outcome.error.is_some() => (
+                        crate::ports::AgentRunStatus::Failed,
+                        outcome.error,
+                        String::new(),
+                    ),
+                    Some(outcome) => {
+                        // The branch's final answer: the LAST tool-free assistant text it
+                        // committed, trimmed (`harness.ts:14840-14845`).
+                        let content = outcome
+                            .messages
+                            .iter()
+                            .rev()
+                            .find_map(|message| match message {
+                                HarnessMessage::Assistant {
+                                    content,
+                                    tool_calls,
+                                    ..
+                                } if tool_calls.is_empty() => Some(content.trim().to_owned()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+
+                        if content.is_empty() {
+                            (
+                                crate::ports::AgentRunStatus::Failed,
+                                Some(format!(
+                                    "threadFork branch \"{}\" produced no substantive answer.",
+                                    handle.branch_id
+                                )),
+                                String::new(),
+                            )
+                        } else {
+                            (crate::ports::AgentRunStatus::Completed, None, content)
+                        }
+                    }
+                }
+            };
+
+            // THE TERMINAL TRANSITION (`finishBranch`, idempotent): the record freezes with
+            // the branch's committed transcript, the answer and the error.
+            let messages = self
+                .store
+                .thread_messages(&self.session_id, &handle.branch_id);
+
+            {
+                let mut inner = self.store.lock();
+
+                if let Some(state) = inner.sessions.get_mut(&self.session_id) {
+                    state.finish_branch_record(
+                        &handle.branch_id,
+                        match status {
+                            crate::ports::AgentRunStatus::Completed => {
+                                fork::BRANCH_STATUS_COMPLETED
+                            }
+                            crate::ports::AgentRunStatus::Cancelled => {
+                                fork::BRANCH_STATUS_CANCELLED
+                            }
+                            _ => fork::BRANCH_STATUS_FAILED,
+                        },
+                        messages,
+                        (!content.is_empty()).then(|| content.clone()),
+                        error.clone(),
+                    );
+                }
+            }
+
+            // THE PARTIAL for the failed delivery's preview: the ledger row's forensic text,
+            // addressed by the SEEDED invocation id (the branch id — the D1 rule).
+            let partial_content = self
+                .terminal_record(&handle.branch_id)
+                .and_then(|record| record.partial_content);
+
+            crate::ports::BranchOutcome {
+                branch_id: handle.branch_id.clone(),
+                status,
+                content,
+                error,
+                partial_content,
+                timed_out,
+            }
+        })
+    }
+}
+
+impl SessionDelegationHost {
+    /// Reads the child's terminal facts into the door's outcome (see [`Self::terminal_record`]).
+    fn read_outcome(
+        &self,
+        invocation_id: &str,
+        thread_id: &str,
+        started_at: u64,
+        settled: Option<contract::TurnOutcome>,
+        timed_out: bool,
+    ) -> Option<crate::ports::DelegationOutcome> {
+        if let Some(record) = self.terminal_record(invocation_id) {
+            return Some(crate::ports::DelegationOutcome {
+                record_found: true,
+                invocation_id: record.invocation_id.clone(),
+                thread_id: thread_id.to_owned(),
+                status: record.status,
+                content: record.content.clone(),
+                error: record.error.clone(),
+                partial_content: record.partial_content.clone(),
+                cancelled_at_message: record.cancelled_at_message,
+                tool_activity: record.tool_activity.clone(),
+                duration_ms: record
+                    .duration_ms
+                    .unwrap_or_else(|| now_millis().saturating_sub(started_at)),
+                timed_out,
+            });
+        }
+
+        // NO terminal row: the turn settled without one (a refusal before `registerInvocation`
+        // — the claim-time save failure — or a drain that dropped the waiter). Derive the shape
+        // from the outcome when there is one; otherwise the child never started.
+        let outcome = settled?;
+        let status = if outcome.cancelled {
+            crate::ports::AgentRunStatus::Cancelled
+        } else if outcome.error.is_some() {
+            crate::ports::AgentRunStatus::Failed
+        } else {
+            crate::ports::AgentRunStatus::Completed
+        };
+
+        let content = outcome
+            .messages
+            .iter()
+            .rev()
+            .find_map(|message| match message {
+                HarnessMessage::Assistant {
+                    content,
+                    tool_calls,
+                    ..
+                } if tool_calls.is_empty() => Some(content.clone()),
+                _ => None,
+            });
+
+        Some(crate::ports::DelegationOutcome {
+            record_found: false,
+            invocation_id: invocation_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            status,
+            content: content.clone().unwrap_or_default(),
+            error: outcome.error.clone(),
+            partial_content: content,
+            cancelled_at_message: None,
+            tool_activity: None,
+            duration_ms: now_millis().saturating_sub(started_at),
+            timed_out,
+        })
+    }
+}
+
+impl SessionStore {
+    /// The turn-scoped release (`releaseActionRequestForCall`'s observable contract at
+    /// this port's granularity — see the section header): every live question whose
+    /// recorded turn is this one.
+    fn release_turn_action_requests(&self, turn_id: &str) -> Vec<String> {
+        let mut inner = self.lock();
+
+        // The session is found by its turn RECORD (the active-run list has already lost
+        // the run on a late release; the record map lives as long as the session).
+        let Some(session_id) = inner
+            .sessions
+            .keys()
+            .find(|id| inner.sessions[*id].turns.contains_key(turn_id))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+
+        let Some(state) = inner.sessions.get_mut(&session_id) else {
+            return Vec::new();
+        };
+
+        let live: Vec<String> = state
+            .pending_actions
+            .iter()
+            .filter(|entry| entry.is_live() && entry.turn_id.as_deref() == Some(turn_id))
+            .map(|entry| entry.request.request_id.clone())
+            .collect();
+
+        if live.is_empty() {
+            return Vec::new();
+        }
+
+        // The rejection is the store's cancellation sentence — the text the cancelled
+        // call's body reads back — and the entry leaves its live prefix behind.
+        for entry in &mut state.pending_actions {
+            if !live.contains(&entry.request.request_id) {
+                continue;
+            }
+
+            if let Some(sender) = entry.responder.take() {
+                let _ = sender.send(Err(
+                    crate::store::session::ACTION_CANCELLED_MESSAGE.to_owned()
+                ));
+            }
+
+            entry.resolved_at = Some(now_millis());
+        }
+
+        // Settlement order (the D11/C1 invariant `store::actions`' private
+        // `reorder_settled` states): the released questions move behind every untouched
+        // row, in release order, so `completed_actions` reports them newest.
+        let mut settled = Vec::new();
+        let mut rest = Vec::new();
+
+        for entry in std::mem::take(&mut state.pending_actions) {
+            if live.contains(&entry.request.request_id) {
+                settled.push(entry);
+            } else {
+                rest.push(entry);
+            }
+        }
+
+        rest.extend(settled);
+        state.pending_actions = rest;
+        state.prune_actions();
+
+        drop(inner);
+
+        // One `action.closed` per release, the contract reason from the SAME sentence
+        // the runtime saw (`action_closed_reason`, T16's single-settlement rule).
+        self.publish_actions_closed(
+            &session_id,
+            &live,
+            crate::store::actions::action_closed_reason(
+                crate::store::session::ACTION_CANCELLED_MESSAGE,
+            ),
+        );
+
+        live
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2205,7 +3944,7 @@ pub(crate) fn bind_references(
 /// The ring is bounded at 64 entries; the TEXT archive is unbounded, because an accepted submit is
 /// the user's own data (`:6448-6472`).
 impl SessionStore {
-    fn steer_into_thread(
+    pub(crate) fn steer_into_thread(
         &self,
         state: &mut SessionState,
         thread_id: &str,
@@ -2289,6 +4028,15 @@ impl SessionStore {
             return Ok(None);
         }
 
+        // W5b-i — the steer wakes the parked run: TS's `markRunDirty` releases EVERY parked
+        // gate on a steer (`harness.ts:11568-11574`), and this crate's steer rides a plain
+        // channel with no waiter of its own. The wake key is the conversation's scheduler
+        // identity (`thread:<id>`, the spelling the run registers under — `turn.rs`
+        // `agent_key`); an unknown key is a no-op, so a steer into a run that already
+        // settled changes nothing. The channel still carries the text: this is a
+        // notification, and the run re-reads it at its next head drain.
+        self.scheduler.wake().wake(&format!("thread:{thread_id}"));
+
         // The session counter moves BEFORE the frame that reports it (`api-events.ts:302-306`), and the
         // receipt carries the same figure the frame printed.
         let session_revision = self.hub.bump("session", Some(&session_id));
@@ -2322,7 +4070,7 @@ impl SessionStore {
     /// `owningTurnOf` (`sessions.ts:6510-6539`): the recorded turn that owns a running
     /// conversation - its own lane, an ancestor lane's turn, else the newest running turn.
     #[must_use]
-    fn owning_turn_of(state: &SessionState, thread_id: &str) -> Option<String> {
+    pub(crate) fn owning_turn_of(state: &SessionState, thread_id: &str) -> Option<String> {
         if let Some(turn_id) = state
             .lanes
             .get(thread_id)

@@ -2872,6 +2872,10 @@ pub struct SessionToolSummary {
     pub session_id: String,
     pub declared: bool,
     pub enabled: bool,
+    /// Whether this session's enabled-only PATCH can operate on the row. The value is read from
+    /// the SAME registration predicate the switch uses, so an inventoried catalogued-only row
+    /// (`Registration::Absent`) states `false` instead of inviting a PATCH that can only 404.
+    pub switchable: bool,
     pub origin: SessionToolOrigin,
     /// `protected` is a Rust keyword, so the field is `r#protected`; serde still prints the
     /// bare `protected` spelling the contract pins.
@@ -3247,11 +3251,24 @@ pub struct ThreadSummary {
     pub agent: String,
     pub origin: ThreadOrigin,
     pub status: ThreadLifecycle,
+    /// W8 vocabulary on the wire (`SessionThread.stopReason`, `protocol.ts:645`): WHY this
+    /// conversation's LAST run ended short of its conclusion — the record's `stopReason` mirrored
+    /// verbatim, ABSENT means "never ran" or "its last run concluded". Additive: a row whose
+    /// conversation never stopped early projects byte-identically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
     pub sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// W8 vocabulary on the wire (`SessionThread.epoch`, `protocol.ts:681`): the run-key
+    /// discriminator the record carries (this crate's per-thread counter — see the record field's
+    /// doc), emitted exactly when the record names one. TS publishes a PROCESS token here; the
+    /// value's spelling is the row's only contract. Additive: a never-run conversation emits no
+    /// key. NOT on the model plane (`threadList` strips it — `store::threads::model_thread_roster`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
     pub transcript_state: TranscriptState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_error: Option<String>,
@@ -4515,6 +4532,128 @@ pub struct SessionPluginDiagnostic {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+// ---------------------------------------------------------------------------
+// The regenerate + sample wire vocabulary (T27: the three held-back routes)
+// ---------------------------------------------------------------------------
+
+/// The `POST .../threads/{thread_id}/regenerate` body (`RegenerateThreadMessageRequest`,
+/// `harness-api.ts:3423`). `message_id` addresses ONE assistant entry by its stable id; `model` is
+/// the optional one-shot override, set on the preview brain only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegenerateThreadMessageRequest {
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// The machine class + sentence an `error` frame carries
+/// (`RegenerateStreamFrame`'s / `SampleStreamFrame`'s `error` member). `code` is the closed
+/// vocabulary the routes state (`transcript-conflict`, `thread-running`, `transcript-unsupported`,
+/// `unknown-thread`, `provider-failed`, `context-overflow`, `empty-answer`, `generation-failed`)
+/// or absent when no class is known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamErrorPayload {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// The answer shape BOTH streaming routes' `done` frame and the sample JSON response carry: the
+/// regenerate `done.message` and `SampleThreadAnswer` are the same projection in TS
+/// (`sample.ts` "The shape is the regenerate `done.message` shape"), so this crate states it once.
+/// `reasoning` is present only when the model produced text (an empty thinking block is omitted,
+/// never stored as `""`); `model` is ALWAYS present - the provider request names one and the
+/// engine records it; `usage` rides only when the provider reported it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SampleThreadAnswer {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<HarnessUsage>,
+}
+
+/// One `data:` frame of the regenerate SSE response (`RegenerateStreamFrame`,
+/// `harness-api.ts:3445`). `delta` text accumulates into the visible answer; `reset` discards
+/// everything since the last boundary; `done` lands exactly once AFTER the durable write and
+/// carries the new revision plus the answer; `error` is terminal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum RegenerateStreamFrame {
+    /// The next fragment of the answer text, in model order.
+    Delta { delta: String },
+    /// The previous attempt failed; discard every delta since the last boundary.
+    Reset,
+    /// The transcript revision AFTER the in-place write landed, plus the regenerated answer.
+    Done {
+        revision: u64,
+        message: SampleThreadAnswer,
+    },
+    /// Terminal: nothing was written (except a late `transcript-conflict`, where the concurrent
+    /// writer's value stays in place).
+    Error { error: StreamErrorPayload },
+}
+
+/// One caller-supplied entry of a `SampleThreadRequest` (`SampleThreadMessage`,
+/// `harness-api.ts:3465`): the provider role is `user` or `assistant` only - no `system`/`tool`
+/// escape hatch - and `content` is preserved VERBATIM (a blank string is a legal message).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SampleThreadMessage {
+    pub role: SampleThreadMessageRole,
+    pub content: String,
+}
+
+/// The two roles a sample entry may carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SampleThreadMessageRole {
+    User,
+    Assistant,
+}
+
+/// The `POST .../sample` and `POST .../sample/stream` body (`SampleThreadRequest`,
+/// `harness-api.ts:3477`): the addressed conversation's committed history is the prefix; `messages`
+/// is appended after it in order and is REQUIRED (an empty array is a legal "continue this
+/// conversation" sample); `model` is the optional one-shot override on the preview brain only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SampleThreadRequest {
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub messages: Vec<SampleThreadMessage>,
+}
+
+/// The `POST .../sample` response (`SampleThreadResponse`, `harness-api.ts:3510`): the preview
+/// answer plus the addresses it was generated for. Nothing was written, so the response carries NO
+/// revision (the route stamps no `X-Harness-Revision`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SampleThreadResponse {
+    pub session_id: String,
+    pub thread_id: String,
+    pub message: SampleThreadAnswer,
+}
+
+/// One `data:` frame of the sample SSE response (`SampleStreamFrame`, `harness-api.ts:3532`): the
+/// regenerate frame union MINUS the write - `done` carries the addresses and the answer, and no
+/// frame carries a revision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum SampleStreamFrame {
+    /// The next fragment of the preview answer text, in model order.
+    Delta { delta: String },
+    /// The previous attempt failed; discard every delta since the last boundary.
+    Reset,
+    /// The addresses plus the complete answer, exactly once, after the final attempt.
+    Done {
+        session_id: String,
+        thread_id: String,
+        message: SampleThreadAnswer,
+    },
+    /// Terminal: no answer was produced.
+    Error { error: StreamErrorPayload },
 }
 
 // -- CONTRACT-END --

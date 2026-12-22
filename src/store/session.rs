@@ -14,6 +14,9 @@
 //! attachment must answer the attachment problem it answers on the queue path, not a length 413".
 //! Every rule below is in that order for that reason; a reordering is a behaviour change.
 
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::contract::{
@@ -25,7 +28,7 @@ use crate::ids;
 use crate::paging;
 use crate::ports::Query;
 use crate::store::{
-    self, CommitOutcome, SessionState, SessionStore, read::QUEUE_PREVIEW_CHARS,
+    self, CommitOutcome, SessionState, SessionStore, read, read::QUEUE_PREVIEW_CHARS,
     read::prompt_preview, read::queue_rows_of, tool_cwd,
 };
 
@@ -157,6 +160,12 @@ impl SessionStore {
         // never sees it (`mod.rs` "THE LOCK", rule 5: the provider credential never enters the document,
         // the rule `sessions.ts:1618-1634` enforces with a side map).
         let mut state = self.restore_session(record)?;
+
+        // W9b — the creation shares the boot decoder, and the fresh `core.records` snapshot it
+        // restores through steps the engine's set watermark; TS's create never restores (a fresh
+        // engine starts at 0), so the creation path returns the watermark to 0.
+        state.records.note_creation();
+
         state.provider_key = (!settings.api_key.is_empty()).then(|| settings.api_key.clone());
         // THE SERVER'S FULL-TOOLBOX SEED (`harness.ts:19052-19054`): the reference's server build
         // passes `enableAllTools: true`, so a brand-new conversation starts with every switchable
@@ -488,6 +497,16 @@ impl SessionStore {
 
         drop(removed);
 
+        // W4b: the session's browser instances die with it (TS harness `dispose()` on
+        // teardown): the registry leaves the map and kills its live instances. A session
+        // re-created under this id mints a fresh empty registry (`browser-1` again).
+        self.dispose_browser_instances(id).await;
+
+        // W11/T22: the session's canvas scenes die with it too — the DELETE hook is the
+        // one that disposes (the TS asymmetry: a RESET keeps its canvases, so `reset_session`
+        // deliberately does NOT call this).
+        self.dispose_canvas_session(id);
+
         // The rail's collection counter moves with an added/removed row (`api.ts:2098-2101`), and
         // the host rail hears it as a `session.updated` on the collection.
         let _ = self.hub.bump("session", None);
@@ -601,6 +620,26 @@ impl SessionStore {
             state.record.last_error = None;
             state.record.updated_at = now_millis();
 
+            // THE LEDGER RING goes with the conversation (W6): a reset starts a NEW one, so
+            // every invocation record — running or terminal — and both high-waters are cleared
+            // with it. The durable `agentResults` key is re-derived empty by `write_core_into`
+            // at the commit below, so a restarted session cannot re-seed the old conversation's
+            // ledger.
+            state.agent_results.clear();
+            state.agent_sequence = 0;
+            state.agent_completed_order = 0;
+            // THE RECORD ENGINE goes with the conversation (W9a, `harness.ts:21439`): the
+            // session record stores belong to the conversation and return to empty — every
+            // collection, the id counter and every change window. The durable `core.records`
+            // key is re-derived by `write_core_into` at the commit below.
+            state.records.reset();
+
+            // W9b — the reset rewinds the store-wide feed too (records.ts:5279-5280), and TS's
+            // `onStoreChange` wiring announces it (`api.ts:1595-1620`): the `records` counter
+            // moves and the frame quotes the rewound watermarks (store_rev 0). Read under the
+            // guard, while `state` is still live.
+            let (records_store_rev, records_collections_rev) = state.records.watermarks();
+
             // The session borrow ends HERE: everything below reaches the guard through other fields
             // (`journals`, then the whole store for `commit`), and `require_session_mut` ties the
             // session borrow to the entire `StoreInner`.
@@ -619,7 +658,7 @@ impl SessionStore {
             }
 
             let mut outcome = CommitOutcome::default();
-            for resource in ["session", "turns", "threads", "queue"] {
+            for resource in ["session", "turns", "threads", "queue", "records"] {
                 outcome
                     .bumps
                     .push((resource.to_owned(), Some(id.to_owned())));
@@ -642,6 +681,25 @@ impl SessionStore {
                 Vec::new(),
             );
 
+            // W9b — the reset's `records.updated` frame (TS's `records.updated` case on the
+            // engine's 'reset' notification): the two watermarks and never a record. The bump
+            // rides the loop above (the reset's own bump list, not the event's targets — the
+            // `records` counter moves with the session's other counters, and the event here
+            // carries no target bump of its own because `event_with_ops` takes an explicit list).
+            outcome = outcome.with_event(crate::store::HubEmit {
+                kind: "records.updated".to_owned(),
+                targets: Vec::new(),
+                thread_id: None,
+                turn_id: None,
+                payload: json!({
+                    "records": {
+                        "store_rev": records_store_rev,
+                        "collections_rev": records_collections_rev,
+                    }
+                }),
+                ops: Vec::new(),
+            });
+
             if let Err(error) = self.commit(inner, id, &mut outcome) {
                 self.rollback_state(inner, id, &before);
 
@@ -650,6 +708,16 @@ impl SessionStore {
 
             outcome.revision
         };
+
+        // W4b: a reset starts a NEW conversation, so the old one's browser instances die with
+        // it (TS harness `dispose()`): the registry leaves the map, and the session's next
+        // browser-family use mints a fresh empty one.
+        //
+        // W11/T22 — THE TS ASYMMETRY, STATED: the canvas family does NOT follow here. TS
+        // `harness.ts:7771` pins "`harness.dispose()` clears the scenes, and `reset()` does
+        // not": a canvas is data, so a session reset KEEPS its canvases and they die with
+        // the session's DELETE (the hook above). The pin is in `tests/canvas.rs`.
+        self.dispose_browser_instances(id).await;
 
         let result = contract::ResetSessionResult {
             reset: true,
@@ -1225,7 +1293,7 @@ pub(crate) fn parse_agent_models(
 /// `legacy_pumping` (false, because `threads` is present).
 #[must_use]
 pub fn initial_core_value() -> Value {
-    json!({
+    let mut core = json!({
         "version": 1,
         "activeThreadId": null,
         "threads": [],
@@ -1241,7 +1309,23 @@ pub fn initial_core_value() -> Value {
         "sessionAgentOverrides": [],
         "steerMailbox": {},
         "steerActive": 0,
-    })
+        // The invocation ledger starts empty (W6): a fresh session has run nothing, and stating
+        // the key keeps a document written by this build reading as "ledger recorded, empty"
+        // rather than "predates the ledger".
+        "agentResults": [],
+    });
+
+    // THE RECORD ENGINE's fresh shape (W9a): TS states the `records` key unconditionally
+    // (`harness.ts:19630` — `records: recordEngine.snapshot()` of an empty engine), so a
+    // fresh session's document carries the four empty built-ins rather than an absent key.
+    core.as_object_mut()
+        .expect("the literal is an object")
+        .insert(
+            "records".to_owned(),
+            crate::store::records::RecordsStore::fresh().snapshot(),
+        );
+
+    core
 }
 
 /// `validateInput` (`sessions.ts:1278-1290`), shared by both submit surfaces so the two cannot
@@ -1327,4 +1411,1364 @@ pub const QUEUE_PREVIEW: usize = QUEUE_PREVIEW_CHARS;
 #[must_use]
 pub fn queued_prompt_preview(prompt: &str) -> String {
     prompt_preview(prompt, QUEUE_PREVIEW_CHARS)
+}
+
+// ---------------------------------------------------------------------------
+// THE INVOCATION LEDGER (W6, T14)
+// ---------------------------------------------------------------------------
+//
+// TypeScript origin: `engine/harness.ts`'s `invocationRecords` map + `registerInvocation`
+// (:5573), the terminal transition (`finishInvocation`), `pruneInvocationRecords` (:5558-5571),
+// `agentManageView` (:6084-6140), `agentResultFor` (:6254-6600), the preview/page/candidate
+// helpers (:5826-5920, :6030-6060, :6160-6210) and the durable `HarnessAgentResultSnapshot`
+// (`engine/types/index.ts:5787-5861`). The bounds are `engine/core/agent-limits.ts:30-38`.
+//
+// WHY THE RING LIVES ON `SessionState`: the ledger is session-scoped state (the TS ring is the
+// harness's, and this crate serves each conversation through its own session), the store lock
+// serializes every writer, and `write_core_into`/`restore_session` already fold the session's
+// live maps into the document — so the durable half follows the typed-key pattern exactly
+// (`core.agentResults`, terminal rows only).
+
+/// `AGENT_RESULT_RETENTION` (`agent-limits.ts:34`): the ring's terminal-row bound. Running rows
+/// are retained WITHOUT bound by this policy, so a long-running invocation is always addressable.
+pub const AGENT_RESULT_RETENTION: usize = 64;
+/// `AGENT_MANAGE_LIST_PER_AGENT` (`agent-limits.ts:32`): the per-agent preview cap.
+pub const AGENT_MANAGE_LIST_PER_AGENT: usize = 5;
+/// `AGENT_MANAGE_PREVIEW_CHARS` (`agent-limits.ts:30`): the preview clip.
+pub const AGENT_MANAGE_PREVIEW_CHARS: usize = 200;
+/// `AGENT_RESULT_PAGE_CHARS` / `AGENT_RESULT_PAGE_MAX_CHARS` (`agent-limits.ts:36-38`).
+pub const AGENT_RESULT_PAGE_CHARS: u64 = 4_000;
+pub const AGENT_RESULT_PAGE_MAX_CHARS: u64 = 8_000;
+/// `AGENT_ANSWER_CANDIDATE_CAP` (`types/index.ts:5969` note): the last N substantive turns.
+pub const AGENT_ANSWER_CANDIDATE_CAP: usize = 4;
+/// `AGENT_ANSWER_CANDIDATE_CHARS` (`types/index.ts:5758` note): the per-candidate capture cap.
+pub const AGENT_ANSWER_CANDIDATE_CHARS: usize = 32_000;
+/// `TOOL_ACTIVITY_NAME_CAP` (`agent-limits.ts`, issue 0032): the busiest-names bound.
+pub const TOOL_ACTIVITY_NAME_CAP: usize = 8;
+
+/// One ledger row, the durable superset of TS's `AgentInvocationRecord` /
+/// `HarnessAgentResultSnapshot`. `status` excludes `Running` on every PERSISTED row by
+/// construction (the writer never serialized an unfinished run); the live ring holds running
+/// rows too, and `write_core_into` drops them on the floor with the note beside the key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInvocationRecord {
+    /// The run's minted invocation id (the turn loop's root-flow identity).
+    pub invocation_id: String,
+    /// Run sequence, stamped at register from the session high-water; unique, so the per-agent
+    /// listing order (`recordsForAgent`, sequence DESC) is total.
+    pub sequence: u64,
+    pub agent: String,
+    /// The rank the session's ladder resolved at register time (the row carries it so a
+    /// restored row states its own authority without re-resolving a changed map).
+    pub rank: contract::AgentRank,
+    pub kind: crate::ports::AgentRunKind,
+    pub status: crate::ports::AgentRunStatus,
+    /// Epoch milliseconds, reused from the run's own start stamp (TS's DEFECT M1 rule: the
+    /// live `ageMs` and the terminal `durationMs` measure from the SAME instant).
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// THE PARENT CALL'S IDENTITY (W7, `AgentInvocationRecord.parentCallId`/`parentScope`):
+    /// stamped at register from the run's seed on a delegated/fork child's row, absent on a
+    /// root row. It is what lets a delegation address ITS OWN record while a sibling
+    /// delegation to the same agent is in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_scope: Option<String>,
+    /// The completed answer text; empty for failed/cancelled (their text is
+    /// `partial_content`, and the pair carries ONE answer string between them).
+    #[serde(default)]
+    pub content: String,
+    /// The unfinished run's forensic partial — the last assistant text it committed
+    /// (absent when it said nothing substantive; never empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_content: Option<String>,
+    /// Assistant turns the unfinished run had committed (issue 0033's pair with
+    /// `partial_content`; absent on a completed row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_at_message: Option<u64>,
+    /// Monotonic completion order, stamped at every terminal transition. `None` is a running
+    /// row (never persisted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_order: Option<u64>,
+    /// Required for failed/cancelled, absent on completed (TS's snapshot rule).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// WHY the run reached a non-concluded terminal state. This port records no closed
+    /// stop-cause vocabulary yet (the `HarnessRunStopReason` union is W7+), so every row
+    /// leaves this absent today; the door still projects it when a writer states one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// COMPLETED-ONLY (the snapshot refuses the key elsewhere): the 0-based index of the
+    /// answer message within the run's own committed transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_message_index: Option<u64>,
+    /// COMPLETED-ONLY, absent (never `[]`) when the run had no substantive turn besides its
+    /// answer: the ordinary single-answer run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answer_candidates: Vec<crate::ports::AgentAnswerCandidate>,
+    /// Non-completed rows only (TS's `finishInvocation` writes it there), absent when the run
+    /// registered no call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_activity: Option<crate::ports::AgentToolActivity>,
+}
+
+// ---------------------------------------------------------------------------
+// THE BRANCH LEDGER (W7b, `HarnessBranchRecord` + `branchRecords`)
+// ---------------------------------------------------------------------------
+//
+// TS's `createBranchRecord` (`harness.ts:13932-13946`): a branch record is born `running`,
+// bounded by `forks.maxBranchRecords` (`MAX_BRANCH_RECORDS` = 64, `branch.ts:70`), pruned on
+// every terminal transition AND at creation (`pruneBranchRecords`, `branch.ts:1069-1091`:
+// active records are NEVER evicted — evicting one would orphan a live branch — and the newest
+// terminal records fill the remaining capacity, input order preserved). Ephemeral: the ledger
+// is NOT part of the snapshot (`branch.ts:28-29`), so it lives on `SessionState` beside the
+// roster and `write_core_into` never serializes it.
+
+/// One retained branch record (`HarnessBranchRecord` = the summary + the materializer's exact
+/// `toolCallIds` + the cloned messages + the status, `harness.ts:13932-13937`).
+#[derive(Clone, Debug)]
+pub struct BranchRecord {
+    pub branch_id: String,
+    /// `'fork'` today (the autoanswer kind is W8+); a string column like the thread row's.
+    pub kind: String,
+    /// The agent the branch runs as — the requester's agent (same-rank actor).
+    pub agent: String,
+    pub label: Option<String>,
+    /// The requester's own branch when IT runs inside one (nesting lineage).
+    pub source_branch_id: Option<String>,
+    /// The requester's conversation at fork time (`HarnessBranchSummary.sourceThreadId`).
+    pub source_thread_id: Option<String>,
+    /// THE PERSISTENT OWNER (M2, `harness.ts:14657-14660`): the conversation the requester
+    /// runs in — what `deleteThread` purges against. Absent for a threadless requester.
+    pub thread_id: Option<String>,
+    /// The creating `threadFork` call's id.
+    pub call_id: Option<String>,
+    /// The creating call's SCOPE (the requester run's turn id): the settle-path fork
+    /// backstop resolves the fork task's liveness through the `(parent_scope, call_id)`
+    /// pair the board keys on.
+    pub parent_scope: Option<String>,
+    /// Ordinary-fork nesting depth (a root's fork is 1, `branch.ts:57-60`).
+    pub fork_depth: u32,
+    /// The requester's model at fork time (the record's baseline).
+    pub model: String,
+    /// The `allowFamilyWrites: true` opt-in, recorded at creation (F1): the three write doors
+    /// read it back; absence is `false`.
+    pub allow_family_writes: bool,
+    /// `running` | `completed` | `failed` | `cancelled`.
+    pub status: String,
+    /// The materialized clone at creation, re-captured at the terminal transition (TS's
+    /// `finishBranch` `detail.messages` — a terminal branch is FROZEN).
+    pub messages: Vec<crate::contract::HarnessMessage>,
+    /// The completed answer text (completed rows only).
+    pub result: Option<String>,
+    /// The failure/cancellation error info's message (non-completed rows).
+    pub error: Option<String>,
+    /// The materializer's exact origin -> branch tool-id mapping, encounter order.
+    pub tool_call_ids: Vec<(String, String)>,
+}
+
+/// `pruneBranchRecords` (`branch.ts:1069-1091`): keep EVERY active (running) record, then the
+/// NEWEST terminal records up to the remaining capacity; input order preserved.
+#[must_use]
+pub fn prune_branch_records(records: &[BranchRecord], max_records: usize) -> Vec<BranchRecord> {
+    if records.len() <= max_records {
+        return records.to_vec();
+    }
+
+    let active_count = records
+        .iter()
+        .filter(|record| record.status == crate::tools::thread_fork::BRANCH_STATUS_RUNNING)
+        .count();
+    let terminal_budget = max_records.saturating_sub(active_count);
+
+    // Mark the newest terminal records for retention, walking backwards.
+    let mut retained: HashSet<usize> = HashSet::new();
+    let mut kept = 0usize;
+
+    for index in (0..records.len()).rev() {
+        if kept >= terminal_budget {
+            break;
+        }
+
+        if records[index].status != crate::tools::thread_fork::BRANCH_STATUS_RUNNING {
+            retained.insert(index);
+            kept += 1;
+        }
+    }
+
+    records
+        .iter()
+        .enumerate()
+        .filter(|(index, record)| {
+            record.status == crate::tools::thread_fork::BRANCH_STATUS_RUNNING
+                || retained.contains(index)
+        })
+        .map(|(_, record)| record.clone())
+        .collect()
+}
+
+impl SessionState {
+    /// `branchRecordOf` (`harness.ts:11498-11499`): the ledger's one read — the cancel arm,
+    /// the delegate branch-write gate's record lookup and W8's thread tools all resolve
+    /// through it.
+    #[must_use]
+    pub fn branch_record_of(&self, branch_id: &str) -> Option<&BranchRecord> {
+        self.branch_records
+            .iter()
+            .find(|record| record.branch_id == branch_id)
+    }
+
+    /// `createBranchRecord`'s push half: the record goes in born `running`, then the bound
+    /// prune runs (TS bounds at creation too — `harness.ts:13940-13942`).
+    pub fn push_branch_record(&mut self, record: BranchRecord) {
+        self.branch_records.push(record);
+        self.branch_records = prune_branch_records(
+            &self.branch_records,
+            crate::tools::thread_fork::MAX_BRANCH_RECORDS,
+        );
+    }
+
+    /// `finishBranch` (`harness.ts:11506-11537`): the idempotent terminal transition —
+    /// returns true only for the call that actually moved a `running` record to terminal
+    /// (the only call allowed to report the terminal), replaces the record's messages/result/
+    /// error when the caller states them, and prunes on every transition.
+    pub fn finish_branch_record(
+        &mut self,
+        branch_id: &str,
+        status: &str,
+        messages: Option<Vec<crate::contract::HarnessMessage>>,
+        result: Option<String>,
+        error: Option<String>,
+    ) -> bool {
+        let Some(record) = self
+            .branch_records
+            .iter_mut()
+            .find(|record| record.branch_id == branch_id)
+        else {
+            return false;
+        };
+
+        if record.status != crate::tools::thread_fork::BRANCH_STATUS_RUNNING {
+            return false;
+        }
+
+        record.status = status.to_owned();
+
+        if let Some(messages) = messages {
+            record.messages = messages;
+        }
+
+        if let Some(result) = result {
+            record.result = Some(result);
+        }
+
+        if let Some(error) = error {
+            record.error = Some(error);
+        }
+
+        self.branch_records = prune_branch_records(
+            &self.branch_records,
+            crate::tools::thread_fork::MAX_BRANCH_RECORDS,
+        );
+
+        true
+    }
+}
+
+impl SessionState {
+    /// `registerInvocation` (`harness.ts:5573-5605`): the row goes in at RUN START with its
+    /// start stamp and identity, then the retention prune runs (the TS order — the cap is
+    /// stated after the push, and a running row is never the evicted one).
+    pub fn register_invocation(&mut self, start: &crate::ports::AgentRunStart) {
+        self.agent_sequence = self.agent_sequence.saturating_add(1);
+
+        self.agent_results.push(AgentInvocationRecord {
+            invocation_id: start.invocation_id.clone(),
+            sequence: self.agent_sequence,
+            agent: start.agent.clone(),
+            rank: start.rank,
+            kind: start.kind,
+            status: crate::ports::AgentRunStatus::Running,
+            started_at: start.started_at,
+            thread_id: start.thread_id.clone(),
+            parent_call_id: start.parent_call_id.clone(),
+            parent_scope: start.parent_scope.clone(),
+            content: String::new(),
+            partial_content: None,
+            cancelled_at_message: None,
+            completed_order: None,
+            error: None,
+            stop_reason: None,
+            duration_ms: None,
+            answer_message_index: None,
+            answer_candidates: Vec::new(),
+            tool_activity: None,
+        });
+
+        self.prune_invocations();
+    }
+
+    /// `pruneInvocationRecords` (`harness.ts:5558-5571`): evict the OLDEST TERMINAL rows only,
+    /// bounded by the overflow; a running row survives without bound.
+    fn prune_invocations(&mut self) {
+        let overflow = self
+            .agent_results
+            .len()
+            .saturating_sub(AGENT_RESULT_RETENTION);
+
+        if overflow == 0 {
+            return;
+        }
+
+        let mut removable: Vec<usize> = self
+            .agent_results
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.status != crate::ports::AgentRunStatus::Running)
+            .map(|(index, _)| index)
+            .collect();
+
+        removable.sort_by_key(|&index| self.agent_results[index].sequence);
+
+        for index in removable.iter().take(overflow).rev() {
+            self.agent_results.remove(*index);
+        }
+    }
+
+    /// The terminal transition (`finishInvocation`): stamps `completedOrder`, moves the row to
+    /// its terminal status and writes TS's field split — `content` for a completed run, the
+    /// forensic pair (`partial_content`/`cancelled_at_message`/`error`) for every other one.
+    /// An unknown invocation id (pruned out of the window, or never registered) is the honest
+    /// no-op.
+    pub fn finish_invocation(
+        &mut self,
+        invocation_id: &str,
+        outcome: crate::ports::AgentRunOutcome,
+    ) {
+        let Some(record) = self.agent_results.iter_mut().find(|record| {
+            record.invocation_id == invocation_id
+                && record.status == crate::ports::AgentRunStatus::Running
+        }) else {
+            return;
+        };
+
+        self.agent_completed_order = self.agent_completed_order.saturating_add(1);
+        record.completed_order = Some(self.agent_completed_order);
+        record.status = outcome.status;
+        record.duration_ms = Some(outcome.duration_ms);
+
+        if outcome.status == crate::ports::AgentRunStatus::Completed {
+            record.content = outcome.content;
+            record.answer_message_index = outcome.answer_message_index;
+            record.answer_candidates = outcome.answer_candidates;
+            return;
+        }
+
+        // THE UNFINISHED ROWS: the error is required, the partial only when the run actually
+        // said something, and the tally only when it actually called something (TS's AC6:
+        // "did nothing" and "reported nothing" stay different).
+        record.error = outcome.error;
+        record.partial_content = outcome
+            .partial_content
+            .filter(|text| !text.trim().is_empty());
+        record.cancelled_at_message = outcome.cancelled_at_message;
+        record.tool_activity = project_tool_activity(
+            outcome.tool_calls,
+            outcome.tool_settled,
+            &outcome.tool_names,
+        );
+    }
+}
+
+/// Issues 0032's projection: the capped busiest-names view, absent (never `{calls: 0}`) when
+/// the run registered no call. `by_name` orders by calls DESC with the name ASC as the
+/// tie-break, so the list is deterministic across runs.
+fn project_tool_activity(
+    calls: u64,
+    settled: u64,
+    names: &[(String, u64)],
+) -> Option<crate::ports::AgentToolActivity> {
+    if calls == 0 {
+        return None;
+    }
+
+    let mut ordered: Vec<&(String, u64)> = names.iter().collect();
+    ordered.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+
+    let truncated = ordered.len() > TOOL_ACTIVITY_NAME_CAP;
+
+    Some(crate::ports::AgentToolActivity {
+        calls,
+        settled,
+        by_name: ordered
+            .iter()
+            .take(TOOL_ACTIVITY_NAME_CAP)
+            .map(|(name, calls)| crate::ports::AgentToolName {
+                name: name.clone(),
+                calls: *calls,
+            })
+            .collect(),
+        truncated,
+    })
+}
+
+/// Tolerant reader of the `core.agentResults` key (`readAgentResults`, `core/snapshot.ts`):
+/// every row that parses into the record shape counts, the rest is dropped (a durable file is
+/// never a reason to fail a boot — the rule every other `restore_*` here keeps). Terminal rows
+/// only: a hand-edited `running` row would re-seed a run nothing owns, so it is dropped like
+/// the malformed ones.
+#[must_use]
+pub fn restore_agent_results(core: &Value) -> Vec<AgentInvocationRecord> {
+    core.get("agentResults")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| serde_json::from_value::<AgentInvocationRecord>(row.clone()).ok())
+                .filter(|record| record.status != crate::ports::AgentRunStatus::Running)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// THE TWO DOORS' COMPUTATION (agentManageView / agentResultFor)
+// ---------------------------------------------------------------------------
+
+/// UTF-16 code-unit length — TS's `text.length` unit, so every count this ledger publishes
+/// (`contentLength`, the clip bounds, the clamp note's `{total}`) states the figure a TS
+/// reader would compute. Shared with the turn loop's answer-candidate capture (W6).
+#[must_use]
+pub(crate) fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// The prefix of `text` holding at most `units` UTF-16 code units, cut on a character
+/// boundary (TS's `clipPrefix`, pair-safe by construction: a Rust `char` never splits a
+/// surrogate pair the way a JS slice would). Shared with the turn loop's answer-candidate
+/// capture (W6).
+#[must_use]
+pub(crate) fn clip_units(text: &str, units: usize) -> String {
+    let mut taken = 0usize;
+
+    for (offset, character) in text.char_indices() {
+        if taken + character.len_utf16() > units {
+            return text[..offset].to_owned();
+        }
+
+        taken += character.len_utf16();
+    }
+
+    text.to_owned()
+}
+
+/// The byte range `[start, end)` in UTF-16 units, as a `&str` slice. Both bounds land on
+/// character boundaries at every call site (the page arithmetic starts at a clipped offset
+/// and ends at `start + limit`), so the walk is total without a repair pass.
+#[must_use]
+fn slice_units(text: &str, start: usize, end: usize) -> &str {
+    let byte_at = |units: usize| -> usize {
+        let mut taken = 0usize;
+
+        for (offset, character) in text.char_indices() {
+            if taken + character.len_utf16() > units {
+                return offset;
+            }
+
+            taken += character.len_utf16();
+        }
+
+        text.len()
+    };
+
+    let start_byte = byte_at(start.min(utf16_len(text)));
+    let end_byte = byte_at(end.min(utf16_len(text)));
+
+    &text[start_byte..end_byte.max(start_byte)]
+}
+
+/// `previewFieldsOf` (`harness.ts:5826-5842`): the counting asymmetry kept exactly —
+/// `contentLength` counts the UNTRIMMED stored text, `preview` shows the TRIMMED form clipped
+/// pair-safely at the preview bound with a trailing ellipsis, and `truncated` is the machine
+/// flag for that clip. `''` yields the zero shape.
+#[must_use]
+fn preview_fields_of(text: &str) -> (usize, String, bool) {
+    let trimmed = text.trim();
+    let truncated = utf16_len(trimmed) > AGENT_MANAGE_PREVIEW_CHARS;
+
+    (
+        utf16_len(text),
+        if truncated {
+            format!("{}…", clip_units(trimmed, AGENT_MANAGE_PREVIEW_CHARS))
+        } else {
+            trimmed.to_owned()
+        },
+        truncated,
+    )
+}
+
+/// `invocationPreviewOf` (`harness.ts:5845-5902`): one listing row. A NON-completed row keeps
+/// its partial's preview (D1) plus the absence-conditional cause trio (D2: `error`,
+/// `stopReason`, `durationMs`); the `startedAt`/`ageMs` pair is RUNNING-ONLY (a terminal row's
+/// span is `durationMs`). A completed row carries the answer preview plus `answerMessageIndex`
+/// when the row states one.
+#[must_use]
+fn invocation_preview_of(record: &AgentInvocationRecord, now: u64) -> Value {
+    let (content_length, preview, truncated) =
+        if record.status != crate::ports::AgentRunStatus::Completed {
+            preview_fields_of(record.partial_content.as_deref().unwrap_or_default())
+        } else {
+            preview_fields_of(&record.content)
+        };
+
+    let kind = serde_json::to_value(record.kind).unwrap_or(Value::Null);
+    let status = serde_json::to_value(record.status).unwrap_or(Value::Null);
+
+    let mut row = serde_json::Map::new();
+    row.insert("invocationId".into(), json!(record.invocation_id));
+    row.insert("kind".into(), kind);
+    row.insert("status".into(), status);
+    row.insert("contentLength".into(), json!(content_length));
+    row.insert("preview".into(), json!(preview));
+    row.insert("truncated".into(), json!(truncated));
+
+    if record.status == crate::ports::AgentRunStatus::Running {
+        row.insert("startedAt".into(), json!(record.started_at));
+        row.insert("ageMs".into(), json!(now.saturating_sub(record.started_at)));
+    }
+
+    if record.status != crate::ports::AgentRunStatus::Running
+        && record.status != crate::ports::AgentRunStatus::Completed
+    {
+        if let Some(error) = &record.error {
+            row.insert("error".into(), json!(error));
+        }
+
+        if let Some(stop_reason) = &record.stop_reason {
+            row.insert("stopReason".into(), json!(stop_reason));
+        }
+
+        if let Some(duration_ms) = record.duration_ms {
+            row.insert("durationMs".into(), json!(duration_ms));
+        }
+    }
+
+    if record.status == crate::ports::AgentRunStatus::Completed
+        && record.answer_message_index.is_some()
+    {
+        row.insert(
+            "answerMessageIndex".into(),
+            json!(record.answer_message_index),
+        );
+    }
+
+    Value::Object(row)
+}
+
+/// One agent's rows, newest first (`recordsForAgent`, `harness.ts:5921-5925`). W8b's soft delete
+/// gave this the retire filter the reference carries: a row whose OWNING conversation is
+/// `inactive` is out of the per-agent DISCOVERY surfaces (`recordIsInactiveOwned`,
+/// `threads::record_is_inactive_owned`) while the row itself survives — readable by id through
+/// `agentResult`, still in the ring, and counted in `totalResults`. A row whose owning
+/// conversation is GONE from the live map entirely stays visible, which keeps every
+/// pre-existing listing byte-identical.
+#[must_use]
+fn records_for_agent<'a>(state: &'a SessionState, name: &str) -> Vec<&'a AgentInvocationRecord> {
+    let mut rows: Vec<&AgentInvocationRecord> = state
+        .agent_results
+        .iter()
+        .filter(|record| {
+            record.agent == name && !crate::store::threads::record_is_inactive_owned(state, record)
+        })
+        .collect();
+
+    rows.sort_by_key(|record| std::cmp::Reverse(record.sequence));
+    rows
+}
+
+/// `agentManageView` (`harness.ts:6084-6140`): every configured agent appears (even with no
+/// results), each with its rank/model/`invocationCount` and ≤5 newest previews; the global
+/// counters are ring-wide and the arithmetic is exact (`hiddenResults` covers every cause of
+/// an unlisted row — cap overflow, rows retired with a dropped transcript, and W8b's rows
+/// hidden behind a released conversation: `records_for_agent` retires the last from the
+/// listings, and `totalResults` still counts them).
+#[must_use]
+pub fn agent_manage_view(state: &SessionState, now: u64) -> Value {
+    let mut listed = 0usize;
+    let mut truncated = false;
+    let definition = state.definition();
+
+    let agents: Vec<Value> = state
+        .roster()
+        .into_iter()
+        .map(|name| {
+            let recent = records_for_agent(state, &name);
+            let visible = recent.len().min(AGENT_MANAGE_LIST_PER_AGENT);
+            listed += visible;
+
+            // Per-agent overflow only (the F1-1 correction): `invocationCount` is the retained
+            // ring count, so a count above the preview cap IS the flag's condition.
+            if visible < recent.len() {
+                truncated = true;
+            }
+
+            let rank =
+                read::session_agent_rank(&name, state.session_agents.get(&name), &definition);
+
+            json!({
+                "name": name,
+                "rank": rank.as_str(),
+                "model": state.agent_model(&name),
+                "invocationCount": recent.len(),
+                "results": recent
+                    .iter()
+                    .take(AGENT_MANAGE_LIST_PER_AGENT)
+                    .map(|record| invocation_preview_of(record, now))
+                    .collect::<Vec<Value>>(),
+            })
+        })
+        .collect();
+
+    json!({
+        "agents": agents,
+        "totalResults": state.agent_results.len(),
+        "activeResults": state
+            .agent_results
+            .iter()
+            .filter(|record| record.status == crate::ports::AgentRunStatus::Running)
+            .count(),
+        "hiddenResults": state.agent_results.len().saturating_sub(listed),
+        "truncated": truncated,
+    })
+}
+
+/// `resultPageOf` (`harness.ts:6030-6060`): the shared page arithmetic. TS's surrogate repairs
+/// are DELIBERATELY ABSENT — a JS slice cuts UTF-16 units and can land mid-pair, a Rust slice
+/// cuts characters and never does, so `start`/`end` are already pair-safe here. `pub(crate)`
+/// since W7: the `delegate` door pages its envelope through the same arithmetic (`delegateFor`
+/// and `agentResult` share ONE page helper in TS, `harness.ts:6030`).
+#[must_use]
+pub(crate) fn result_page_of(
+    source: &str,
+    requested_offset: u64,
+    limit: u64,
+) -> (String, usize, bool, Option<u64>) {
+    let total = utf16_len(source) as u64;
+    let start = requested_offset.min(total) as usize;
+    let end = (start as u64 + limit).min(total) as usize;
+    let has_more = (end as u64) < total;
+
+    (
+        slice_units(source, start, end).to_owned(),
+        start,
+        has_more,
+        has_more.then_some(end as u64),
+    )
+}
+
+/// `agentResultClampNote` (`harness.ts:6148-6149`), verbatim — the shared vocabulary both
+/// paging branches (and webfetch) use, noun swapped from the fetch mirror.
+#[must_use]
+fn agent_result_clamp_note(requested: u64, total: usize, clamped_offset: usize) -> String {
+    format!(
+        "Requested offset {requested} is past the end of this {total}-character result; \
+         showing what remains from {clamped_offset}. The result is fully read once \
+         \"content\" is empty."
+    )
+}
+
+/// `answerCandidateViewsOf` (`harness.ts:6173-6183`): the listing a completed envelope shows —
+/// address, size, glance preview and the flag that says the CAP or the clip cut it.
+#[must_use]
+fn answer_candidate_views_of(record: &AgentInvocationRecord) -> Vec<Value> {
+    record
+        .answer_candidates
+        .iter()
+        .map(|candidate| {
+            let (content_length, preview, truncated) = preview_fields_of(&candidate.content);
+
+            json!({
+                "messageIndex": candidate.message_index,
+                "contentLength": content_length,
+                "preview": preview,
+                "truncated": candidate.truncated || truncated,
+            })
+        })
+        .collect()
+}
+
+/// `answerCandidateRefusalFor` (`harness.ts:6189-6207`): ONE sentence, four causes, because
+/// the remedies differ (drop the parameter / name the legal range / the row's status says why).
+#[must_use]
+fn answer_candidate_refusal_for(
+    record: Option<&AgentInvocationRecord>,
+    requested: u64,
+    candidates: usize,
+) -> String {
+    let Some(record) = record else {
+        return format!(
+            "No invocation of this agent has an answer candidate {requested}: \"message\" selects \
+             a turn of a completed result, and this agent has no finished result at all."
+        );
+    };
+
+    if record.status != crate::ports::AgentRunStatus::Completed {
+        let status = serde_json::to_value(record.status)
+            .unwrap_or(Value::Null)
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+
+        return format!(
+            "Invocation \"{}\" has no answer candidate {requested}: a \"{status}\" run never \
+             recorded one, because it produced no answer. Its partial text is in \
+             \"partialContent\".",
+            record.invocation_id
+        );
+    }
+
+    if candidates == 0 {
+        return format!(
+            "Invocation \"{}\" has no answer candidate {requested}: its only substantive turn is \
+             the answer itself, so omit \"message\" to read that.",
+            record.invocation_id
+        );
+    }
+
+    format!(
+        "Invocation \"{}\" has no answer candidate {requested}: \"message\" is a 0-based position \
+         in the {candidates} listed under \"answerCandidates\" (0-{}).",
+        record.invocation_id,
+        candidates - 1
+    )
+}
+
+/// `agentResultRefusalFor` (`harness.ts:6225-6249`): the foreign/unknown refusal, naming the
+/// DISTINCT true owners (sorted, minus the asking agent) so the caller learns WHICH of the two
+/// opposite failures this is.
+#[must_use]
+fn agent_result_refusal_for(state: &SessionState, requested_id: &str, name: &str) -> String {
+    let mut owners: Vec<&str> = state
+        .agent_results
+        .iter()
+        .filter(|record| record.invocation_id == requested_id && record.agent != name)
+        .map(|record| record.agent.as_str())
+        .collect();
+
+    owners.sort_unstable();
+    owners.dedup();
+
+    if owners.is_empty() {
+        return format!(
+            "No result \"{requested_id}\" is available for agent \"{name}\": no such invocation \
+             in this harness."
+        );
+    }
+
+    if owners.len() == 1 {
+        return format!(
+            "No result \"{requested_id}\" is available for agent \"{name}\"; it belongs to agent \
+             \"{}\".",
+            owners[0]
+        );
+    }
+
+    let listed = owners
+        .iter()
+        .map(|owner| format!("\"{owner}\""))
+        .collect::<Vec<String>>()
+        .join(", ");
+
+    format!(
+        "No result \"{requested_id}\" is available for agent \"{name}\"; it belongs to agents {listed}."
+    )
+}
+
+/// `agentResultFor` (`harness.ts:6254-6600`): the full selector. Reads the RECORDED answer
+/// only — never transcript or tool bodies — and states every TS envelope verbatim.
+///
+/// # Errors
+///
+/// The refusal text (`HarnessError`'s seat): an unregistered agent, a foreign/unknown
+/// invocation id, or a `message` selector this row cannot serve.
+pub fn agent_result_for(
+    state: &SessionState,
+    parameters: &Value,
+    now: u64,
+) -> Result<Value, String> {
+    let name = parameters
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let roster = state.roster();
+
+    if !roster.iter().any(|member| member == name) {
+        return Err(format!(
+            "Agent \"{name}\" is not registered. Configured agents: {}.",
+            roster.join(", ")
+        ));
+    }
+
+    let requested_id = parameters
+        .get("invocationId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let record: Option<AgentInvocationRecord>;
+
+    if let Some(requested_id) = requested_id {
+        // W19's generation preference collapses here: this port's ids are per-run uuids and a
+        // restore re-seeds terminal rows only, so an id names at most one live row per agent —
+        // the last row of that id wins (the "row that owns the id now"), and the agent-scoped
+        // fallback keeps an older-generation row reachable exactly as TS's does.
+        let candidate = state
+            .agent_results
+            .iter()
+            .rev()
+            .find(|candidate| candidate.invocation_id == requested_id)
+            .cloned();
+
+        let candidate = match candidate {
+            Some(candidate) if candidate.agent == name => Some(candidate),
+            Some(_) => state
+                .agent_results
+                .iter()
+                .rev()
+                .find(|candidate| {
+                    candidate.invocation_id == requested_id && candidate.agent == name
+                })
+                .cloned(),
+            None => None,
+        };
+
+        // The scoped rule: an id belonging to another agent is refused NAMING the true owners,
+        // so a caller cannot probe a sibling's result through the wrong name.
+        if candidate
+            .as_ref()
+            .is_none_or(|candidate| candidate.agent != name)
+        {
+            return Err(agent_result_refusal_for(state, &requested_id, name));
+        }
+
+        record = candidate;
+    } else {
+        // The default selector: newest TERMINAL record — completed first, else failed/cancelled,
+        // both by COMPLETION order (D5), never by start order; a still-running invocation never
+        // hides the last finished answer.
+        let recent = records_for_agent(state, name);
+        let mut completed: Vec<&&AgentInvocationRecord> = recent
+            .iter()
+            .filter(|entry| entry.status == crate::ports::AgentRunStatus::Completed)
+            .collect();
+        completed.sort_by_key(|entry| std::cmp::Reverse(entry.completed_order.unwrap_or(0)));
+
+        let mut terminal: Vec<&&AgentInvocationRecord> = recent
+            .iter()
+            .filter(|entry| entry.status != crate::ports::AgentRunStatus::Running)
+            .collect();
+        terminal.sort_by_key(|entry| std::cmp::Reverse(entry.completed_order.unwrap_or(0)));
+
+        record = completed
+            .first()
+            .or_else(|| terminal.first())
+            .map(|entry| AgentInvocationRecord::clone(*entry));
+    }
+
+    // THE `message` SELECTOR: a 0-based ORDINAL into the row's listed `answerCandidates`.
+    let requested_message = parameters.get("message").and_then(Value::as_u64);
+    let candidate_list = record
+        .as_ref()
+        .map(|record| record.answer_candidates.len())
+        .unwrap_or(0);
+    let mut selected: Option<crate::ports::AgentAnswerCandidate> = None;
+
+    if let Some(requested_message) = requested_message {
+        let in_range = record
+            .as_ref()
+            .is_some_and(|record| record.status == crate::ports::AgentRunStatus::Completed)
+            && (requested_message as usize) < candidate_list;
+
+        if !in_range {
+            return Err(answer_candidate_refusal_for(
+                record.as_ref(),
+                requested_message,
+                candidate_list,
+            ));
+        }
+
+        selected = record
+            .as_ref()
+            .and_then(|record| record.answer_candidates.get(requested_message as usize))
+            .cloned();
+    }
+
+    let limit = parameters
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|limit| limit.min(AGENT_RESULT_PAGE_MAX_CHARS))
+        .unwrap_or(AGENT_RESULT_PAGE_CHARS);
+
+    // No RESULT to report: never ran, or every invocation still in flight. An honest empty
+    // state, not an error; an explicit `invocationId` still reaches the running record below.
+    let Some(record) = record else {
+        return Ok(json!({
+            "agent": name,
+            "status": "empty",
+            "content": "",
+            "contentLength": 0,
+            "offset": 0,
+            "limit": limit,
+            "hasMore": false,
+        }));
+    };
+
+    let kind = serde_json::to_value(record.kind).unwrap_or(Value::Null);
+    let status = serde_json::to_value(record.status).unwrap_or(Value::Null);
+
+    let mut base = serde_json::Map::new();
+    base.insert("agent".into(), json!(name));
+    base.insert("invocationId".into(), json!(record.invocation_id));
+    base.insert("kind".into(), kind);
+    base.insert("status".into(), status);
+
+    // A run in flight has NO answer yet, and it reports how long it has been in flight (the
+    // DEFECT M1 pair — the only additive keys this branch has ever gained).
+    if record.status == crate::ports::AgentRunStatus::Running {
+        let mut envelope = base;
+        envelope.insert("content".into(), json!(""));
+        envelope.insert("contentLength".into(), json!(0));
+        envelope.insert("offset".into(), json!(0));
+        envelope.insert("limit".into(), json!(limit));
+        envelope.insert("hasMore".into(), json!(false));
+        envelope.insert("startedAt".into(), json!(record.started_at));
+        envelope.insert("ageMs".into(), json!(now.saturating_sub(record.started_at)));
+
+        return Ok(Value::Object(envelope));
+    }
+
+    // CANCELLED / FAILED: the error plus the paged partial and the forensic trio.
+    if record.status != crate::ports::AgentRunStatus::Completed {
+        let partial = record.partial_content.clone().unwrap_or_default();
+        let partial_total = utf16_len(&partial);
+        let requested_offset = parameters
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        // B1's rule: STRICT overshoot against the stored length; an offset exactly at
+        // `contentLength` is the empty tail it looks like and carries no flag.
+        let offset_clamped = requested_offset > partial_total as u64;
+        let (content, offset, has_more, next_offset) =
+            result_page_of(&partial, requested_offset, limit);
+
+        let mut envelope = base;
+        envelope.insert("content".into(), json!(content));
+        envelope.insert("contentLength".into(), json!(partial_total));
+        envelope.insert("offset".into(), json!(offset));
+        envelope.insert("limit".into(), json!(limit));
+        envelope.insert("hasMore".into(), json!(has_more));
+
+        if let Some(next_offset) = next_offset {
+            envelope.insert("nextOffset".into(), json!(next_offset));
+        }
+
+        if offset_clamped {
+            envelope.insert("offsetClamped".into(), json!(true));
+            envelope.insert(
+                "note".into(),
+                json!(agent_result_clamp_note(
+                    requested_offset,
+                    partial_total,
+                    offset
+                )),
+            );
+        }
+
+        envelope.insert(
+            "error".into(),
+            json!(
+                record
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "The invocation did not complete.".to_owned())
+            ),
+        );
+
+        if let Some(partial_content) = &record.partial_content {
+            envelope.insert("partialContent".into(), json!(partial_content));
+        }
+
+        if let Some(cancelled_at_message) = record.cancelled_at_message {
+            envelope.insert("cancelledAtMessage".into(), json!(cancelled_at_message));
+        }
+
+        if let Some(tool_activity) = &record.tool_activity {
+            envelope.insert(
+                "toolActivity".into(),
+                serde_json::to_value(tool_activity).unwrap_or(Value::Null),
+            );
+        }
+
+        if let Some(duration_ms) = record.duration_ms {
+            envelope.insert("durationMs".into(), json!(duration_ms));
+        }
+
+        if let Some(stop_reason) = &record.stop_reason {
+            envelope.insert("stopReason".into(), json!(stop_reason));
+        }
+
+        return Ok(Value::Object(envelope));
+    }
+
+    // COMPLETED: the terminal answer, or the candidate `message` named — one paging path for
+    // both texts, so neither can drift into a second paging contract.
+    let source = selected
+        .as_ref()
+        .map(|candidate| candidate.content.clone())
+        .unwrap_or_else(|| record.content.clone());
+    let total = utf16_len(&source);
+    let requested_offset = parameters
+        .get("offset")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let offset_clamped = requested_offset > total as u64;
+    let (content, offset, has_more, next_offset) = result_page_of(&source, requested_offset, limit);
+
+    let mut envelope = base;
+
+    if let Some(answer_message_index) = record.answer_message_index {
+        envelope.insert("answerMessageIndex".into(), json!(answer_message_index));
+    }
+
+    if !record.answer_candidates.is_empty() {
+        envelope.insert(
+            "answerCandidates".into(),
+            json!(answer_candidate_views_of(&record)),
+        );
+    }
+
+    if let Some(candidate) = &selected {
+        envelope.insert("message".into(), json!(requested_message));
+        envelope.insert("messageIndex".into(), json!(candidate.message_index));
+    }
+
+    envelope.insert("content".into(), json!(content));
+    envelope.insert("contentLength".into(), json!(total));
+    envelope.insert("offset".into(), json!(offset));
+    envelope.insert("limit".into(), json!(limit));
+    envelope.insert("hasMore".into(), json!(has_more));
+
+    if let Some(next_offset) = next_offset {
+        envelope.insert("nextOffset".into(), json!(next_offset));
+    }
+
+    if offset_clamped {
+        envelope.insert("offsetClamped".into(), json!(true));
+        envelope.insert(
+            "note".into(),
+            json!(agent_result_clamp_note(requested_offset, total, offset)),
+        );
+    }
+
+    Ok(Value::Object(envelope))
+}
+
+/// THE STORE-BACKED LEDGER HANDLE (W6): one type, both halves of the seam — the store's
+/// implementation of [`crate::ports::AgentRuns`] (the two doors' reads) and
+/// [`crate::ports::AgentLedger`] (the turn loop's writes), over the session it names. The
+/// `SessionDiscovery` posture exactly: a cheap store clone + the session id, one guard per
+/// call, and the body runs after that lock is released (`store/tools.rs` "THE LOCK").
+#[derive(Clone)]
+pub struct SessionAgentRuns {
+    store: crate::store::Store,
+    session_id: String,
+}
+
+impl SessionAgentRuns {
+    /// The handle for one session (built under the caller's guard, so no lock is taken here).
+    #[must_use]
+    pub fn new(store: &crate::store::Store, session_id: &str) -> Self {
+        Self {
+            store: store.clone(),
+            session_id: session_id.to_owned(),
+        }
+    }
+}
+
+impl crate::ports::AgentRuns for SessionAgentRuns {
+    fn manage(&self) -> Result<Value, String> {
+        let inner = self.store.lock();
+        let state = inner
+            .session(&self.session_id)
+            .ok_or_else(|| agent_runs_missing(&self.session_id))?;
+
+        Ok(agent_manage_view(state, store::now_ms()))
+    }
+
+    fn result(&self, parameters: &Value) -> Result<Value, String> {
+        let inner = self.store.lock();
+        let state = inner
+            .session(&self.session_id)
+            .ok_or_else(|| agent_runs_missing(&self.session_id))?;
+
+        agent_result_for(state, parameters, store::now_ms())
+    }
+
+    /// W8: the `threadList` roster — `store::threads::model_thread_roster` over the session under
+    /// one lock step, the same freshness rule the ledger reads keep.
+    fn thread_roster(&self, caller: &str) -> Result<Value, String> {
+        let inner = self.store.lock();
+        let state = inner
+            .session(&self.session_id)
+            .ok_or_else(|| agent_runs_missing(&self.session_id))?;
+
+        Ok(crate::store::threads::model_thread_roster(state, caller))
+    }
+
+    /// W8: one `threadRead` read — the address resolves through `store::threads::resolve_read_target`
+    /// (roster, then branch ledger, under the inactive-lineage gate), and the pure reader
+    /// (`crate::tools::thread_read::read_transcript`) pages the detached transcript under the
+    /// default matching budget.
+    fn thread_read(
+        &self,
+        address: &str,
+        caller: &str,
+        parameters: &Value,
+    ) -> Result<Value, String> {
+        let inner = self.store.lock();
+        let state = inner
+            .session(&self.session_id)
+            .ok_or_else(|| agent_runs_missing(&self.session_id))?;
+        let target = crate::store::threads::resolve_read_target(state, address, caller)?;
+
+        crate::tools::thread_read::read_transcript(
+            &target.identity,
+            &target.messages,
+            parameters,
+            &crate::tools::thread_regex::RegressEngine,
+            crate::tools::thread_regex::DEFAULT_MATCH_BUDGET_MS,
+        )
+    }
+
+    /// W8b: one `threadSend` delivery — the whole ordered chain lives on the store
+    /// (`store::threads::thread_send`), reached through the store's own lock, so this handle is
+    /// the door's pass-through exactly like the roster and read seams above.
+    fn thread_send(
+        &self,
+        caller: &str,
+        sender_agent: &str,
+        branch: Option<&crate::ports::BranchClaim>,
+        target: &str,
+        message: &str,
+    ) -> Result<Value, String> {
+        self.store.thread_send(
+            &self.session_id,
+            caller,
+            sender_agent,
+            branch,
+            target,
+            message,
+        )
+    }
+
+    /// W8b: one `threadDelete` release — same pass-through posture
+    /// (`store::threads::thread_delete`).
+    fn thread_delete(
+        &self,
+        caller: &str,
+        target: &str,
+        branch: Option<&crate::ports::BranchClaim>,
+    ) -> Result<Value, String> {
+        self.store
+            .thread_delete(&self.session_id, caller, target, branch)
+    }
+
+    /// W9a: one record-engine call — the pass-through posture `store::records::Store::records_call`
+    /// keeps (one lock step; persistence inside the guard; the undo point taken first).
+    fn records(
+        &self,
+        tool: &str,
+        parameters: &Value,
+        by: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> Result<Value, String> {
+        self.store
+            .records_call(&self.session_id, tool, parameters, by, thread_id)
+    }
+
+    /// W10: one knowledge call — the DEPLOYMENT-scoped base (`Store::knowledge_call`), which takes
+    /// no session id at all: the base is deployment state, so the handle is a pass-through and the
+    /// session it was built for is irrelevant (the mount's whole point).
+    fn knowledge(&self, parameters: &Value) -> Result<Value, String> {
+        self.store.knowledge_call(parameters)
+    }
+
+    /// Issue 0019's child probe: the ring row a `(parent scope, parent call)` pair stamps,
+    /// running rows included. One guard step, the same freshness rule the ledger reads keep.
+    fn owed_child(
+        &self,
+        parent_scope: &str,
+        parent_call_id: &str,
+    ) -> Option<(String, Option<String>)> {
+        let inner = self.store.lock();
+        let state = inner.session(&self.session_id)?;
+
+        state
+            .agent_results
+            .iter()
+            .find(|record| {
+                record.parent_scope.as_deref() == Some(parent_scope)
+                    && record.parent_call_id.as_deref() == Some(parent_call_id)
+            })
+            .map(|record| (record.invocation_id.clone(), record.thread_id.clone()))
+    }
+
+    /// Issue 0019's payment-time account: value first (the row carrying `invocation_id`), the
+    /// pair as fallback; `None` for a gone row, a still-running child, or a cancelled child
+    /// with no text; else the delegate envelope rebuilt from the settled row (the same
+    /// `DelegationOutcome` shape `read_outcome` builds, through the door's own envelope
+    /// builder at the default page width).
+    fn owed_account(
+        &self,
+        invocation_id: &str,
+        parent_scope: &str,
+        parent_call_id: &str,
+    ) -> Option<String> {
+        let inner = self.store.lock();
+        let state = inner.session(&self.session_id)?;
+
+        let record = state
+            .agent_results
+            .iter()
+            .find(|record| record.invocation_id == invocation_id)
+            .or_else(|| {
+                state.agent_results.iter().find(|record| {
+                    record.parent_scope.as_deref() == Some(parent_scope)
+                        && record.parent_call_id.as_deref() == Some(parent_call_id)
+                })
+            })?;
+
+        if record.status == crate::ports::AgentRunStatus::Running {
+            return None;
+        }
+
+        let answer = if !record.content.is_empty() {
+            record.content.clone()
+        } else {
+            record.partial_content.clone().unwrap_or_default()
+        };
+
+        // A cancelled child that produced no text owes nothing: its "account" would be the
+        // sentence "the caller cancelled it", which the caller caused (`harness.ts:13043-13052`).
+        if record.status == crate::ports::AgentRunStatus::Cancelled && answer.is_empty() {
+            return None;
+        }
+
+        let outcome = crate::ports::DelegationOutcome {
+            record_found: true,
+            invocation_id: record.invocation_id.clone(),
+            thread_id: record.thread_id.clone().unwrap_or_default(),
+            status: record.status,
+            content: record.content.clone(),
+            error: record.error.clone(),
+            partial_content: record.partial_content.clone(),
+            cancelled_at_message: record.cancelled_at_message,
+            tool_activity: record.tool_activity.clone(),
+            duration_ms: record.duration_ms.unwrap_or(0),
+            timed_out: false,
+        };
+
+        Some(crate::tools::delegate::owed_account_envelope(
+            &outcome,
+            &record.agent,
+            &answer,
+        ))
+    }
+}
+
+impl crate::ports::AgentLedger for SessionAgentRuns {
+    fn register(&self, start: &crate::ports::AgentRunStart) {
+        let mut inner = self.store.lock();
+
+        if let Some(state) = inner.session_mut(&self.session_id) {
+            state.register_invocation(start);
+        }
+    }
+
+    fn finish(&self, invocation_id: &str, outcome: crate::ports::AgentRunOutcome) {
+        let mut inner = self.store.lock();
+
+        if let Some(state) = inner.session_mut(&self.session_id) {
+            state.finish_invocation(invocation_id, outcome);
+        }
+    }
+
+    /// W8 vocabulary, run-start half: the record's `epoch` run-key discriminator bumps for this
+    /// run and its `stopReason` clears. The bump is a per-thread monotonic counter stringified —
+    /// this crate has no process-epoch constant, and the counter is what lets the record tell two
+    /// consecutive runs of the same thread apart (the field's doc in `persistence.rs` states the
+    /// divergence from TS's process token). A threadless run (`""`) and an unknown conversation
+    /// are honest no-ops.
+    fn note_run_start(&self, thread_id: &str) {
+        if thread_id.is_empty() {
+            return;
+        }
+
+        let mut inner = self.store.lock();
+        let Some(state) = inner.session_mut(&self.session_id) else {
+            return;
+        };
+        let Some(record) = state.thread_mut(thread_id) else {
+            return;
+        };
+
+        let next = record
+            .epoch
+            .as_deref()
+            .and_then(|epoch| epoch.parse::<u64>().ok())
+            .map_or(1, |epoch| epoch.saturating_add(1));
+
+        record.epoch = Some(next.to_string());
+        record.stop_reason = None;
+    }
+
+    /// W8 vocabulary, terminalization half: write the run's cause onto the record. `reason` is the
+    /// turn loop's classification when the exit names one; `None` is a CANCELLED exit, classified
+    /// from the record's status exactly like `classifyRunStopReason`'s status legs
+    /// (`harness.ts:9440-9460`: `stopped` -> `user-stopped`, `paused` -> `plugin-parked`,
+    /// otherwise `caller-released`). The write rides the store's next commit like every other
+    /// thread mutation the turn loop makes through this handle.
+    fn note_stop(&self, thread_id: &str, reason: Option<&str>) {
+        if thread_id.is_empty() {
+            return;
+        }
+
+        let mut inner = self.store.lock();
+        let Some(state) = inner.session_mut(&self.session_id) else {
+            return;
+        };
+        let Some(record) = state.thread_mut(thread_id) else {
+            return;
+        };
+
+        let reason = reason
+            .map(str::to_owned)
+            .unwrap_or_else(|| match record.status.as_str() {
+                "stopped" => "user-stopped".to_owned(),
+                "paused" => "plugin-parked".to_owned(),
+                _ => "caller-released".to_owned(),
+            });
+
+        record.stop_reason = Some(reason);
+    }
+}
+
+/// The session-vanished sentence the two doors report (the `SessionDiscovery` twin, named for
+/// this seam so a log line says which door lost its session).
+fn agent_runs_missing(session_id: &str) -> String {
+    format!("Session \"{session_id}\" is no longer available, so its agent ledger cannot be read.")
 }

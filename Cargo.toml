@@ -107,6 +107,21 @@ futures-util = "0.3"
 # Runtime knob validation (`HARNESS_WORKER_IDLE_MS` is digits-only, api config.ts
 # `integerWithin`) and the tool source/label grammars.
 regex = "1"
+# W8's `threadRead` regex engine: the crate's linear-time `regex` above CANNOT answer the
+# tool's contract - the reference tests model-supplied JavaScript patterns (lookarounds,
+# backreferences) against transcript fields, and `regex` supports neither. `regress` 0.12.0 is
+# the EcmaScript-syntax engine the completed research report recommended: ES2018+ parity incl.
+# lookaround/backrefs, `i m s u v` flags parsed by its `Flags`, `g`/`y`/unknown flag characters
+# silently ignored (the reference's `new RegExp` REJECTS an unknown flag - a stated divergence,
+# pinned in `src/tools/thread_regex.rs`). DEADLINE DESIGN: the released 0.12.0 has no budget API
+# (`find_from_budgeted` is git-master-only), so the wall-clock discipline mirrors the TS `node:vm`
+# one - the per-field match runs on a scoped thread answered by `recv_timeout`, and an exhausted
+# budget is reported as the limit-exceeded error, never as a silent no-match. The thread cannot
+# cancel a running match, exactly like the TS deadline (a V8 script keeps burning after it fires).
+# The engine sits behind the `ThreadRegexEngine` trait in `src/tools/thread_regex.rs` so the
+# research's fallback (`corvus-regex-ecma262`, native `Duration` timeouts) can swap without the
+# door noticing.
+regress = "0.12.0"
 # The one error type every layer maps into an ApiError (src/error.rs).
 thiserror = "2"
 # Cancellation/watch channels for the turn lanes and the worker bridges.
@@ -128,6 +143,14 @@ oxc_parser = "0.158.0"
 # transforms, no emit, no type checker, no linker.
 oxc_allocator = "0.158.0"
 oxc_span = "0.158.0"
+# The browser engine (T10/W2): `chromiumoxide` speaks CDP (Chrome DevTools Protocol) to an
+# EXTERNAL Chromium/Chrome binary — it does NOT bundle a browser (spec
+# `docs/tasks/2026-11-28-screenshot-tool.md` §5/§12: native Rust, no Node sidecar). Pinned
+# at the 0.9 line (0.9.1 resolved): the `Handler`-must-be-polled shape, `Browser::connect`
+# http→ws auto-resolution and the Fetch-domain events are all 0.9 API. Default features only
+# (`bytes`): the fetcher/tls features pull a second HTTP stack this crate does not need —
+# `reqwest` already serves the provider client.
+chromiumoxide = "0.9"
 
 [dev-dependencies]
 # tests/ drive the hub and (later) the listener on a real runtime; `full` keeps the

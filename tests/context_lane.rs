@@ -41,7 +41,7 @@
 //! the recorded lanes to grow into.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -313,6 +313,7 @@ impl ToolRuntime for NoToolsRuntime {
                 content: ctx.name,
                 panels: None,
                 media: None,
+                attachments: Vec::new(),
                 error: Some("this store never executes a tool".to_owned()),
                 duration_ms: 0,
             }
@@ -367,26 +368,17 @@ impl FixtureRoot {
         Self { directory }
     }
 
-    /// Writes the fixture checkpoint into the root, after `prepare` has rewritten it — which is how a
-    /// lane-free comparison gets a document that never mentions a lane at all.
+    /// Writes the fixture checkpoint into the root as the v2 shard tree, after `prepare` has
+    /// rewritten it — which is how a lane-free comparison gets a document that never mentions a
+    /// lane at all.
     fn with_document(self, prepare: impl FnOnce(&mut Value)) -> Self {
         let mut document = document();
 
         prepare(&mut document);
 
-        std::fs::write(
-            self.state_file(),
-            serde_json::to_string(&document).expect("the document serializes"),
-        )
-        .expect("the fixture checkpoint is writable");
+        write_fixture_document(&self.directory, &document);
 
         self
-    }
-
-    fn state_file(&self) -> PathBuf {
-        self.directory
-            .join("harness")
-            .join(persistence::HARNESS_DATABASE_FILE)
     }
 
     fn open(&self) -> Store {
@@ -888,10 +880,7 @@ fn a_restored_store_replays_the_recorded_lanes() {
 
     // The restored document keeps the durable shape it arrived with: no lane key on a lane-0 turn, one
     // on the lane-1 turn, and no `contextLane` re-written for a conversation that had none.
-    let checkpoint: Value = serde_json::from_str(
-        &std::fs::read_to_string(fixture_root.state_file()).expect("the checkpoint is readable"),
-    )
-    .expect("the checkpoint is JSON");
+    let checkpoint = read_fixture_document(&fixture_root.directory);
 
     let turns = checkpoint["sessions"][0]["turns"]
         .as_array()
@@ -1172,14 +1161,16 @@ fn the_snapshot_reader_accepts_a_lane_and_refuses_a_bad_one() {
     );
 
     // The per-turn lane goes through the document gate with TypeScript's own sentence
-    // (`persistence.ts` `readTurn`: `<label>.lane must be an integer >= 0.`).
-    assert_eq!(
-        persistence::validate_document(&document()),
-        Ok::<(), String>(())
-    );
+    // (`persistence.ts` `readTurn`: `<label>.lane must be an integer >= 0.`). The recorded fixture
+    // is a v1 document, so the version member is restamped first: the gate under test is the lane,
+    // and the version gate runs BEFORE it.
+    let mut valid = document();
+    valid["version"] = json!(persistence::HARNESS_DATABASE_VERSION);
+
+    assert_eq!(persistence::validate_document(&valid), Ok::<(), String>(()));
 
     for bad in [json!(-1), json!(1.5), json!(2.25)] {
-        let mut mutated = document();
+        let mut mutated = valid.clone();
 
         mutated["sessions"][0]["turns"][1]["lane"] = bad.clone();
 
@@ -1191,7 +1182,7 @@ fn the_snapshot_reader_accepts_a_lane_and_refuses_a_bad_one() {
     }
 
     // A lane spelled as TEXT fails the same gate, in the number-shaped sentence.
-    let mut textual = document();
+    let mut textual = valid.clone();
 
     textual["sessions"][0]["turns"][1]["lane"] = json!("1");
 
@@ -1199,4 +1190,201 @@ fn the_snapshot_reader_accepts_a_lane_and_refuses_a_bad_one() {
         persistence::validate_document(&textual),
         Err("sessions[0].turns[1].lane must be a finite number.".to_owned())
     );
+}
+
+// ---------------------------------------------------------------------------
+// The v2 fixture seam
+// ---------------------------------------------------------------------------
+
+/// Writes `document` as the v2 shard tree: `harness/index.json` plus one
+/// `harness/sessions/<id>/session.json` per session (every `core.threads[]` row stripped of
+/// `messages`) plus one `threads/<tid>.json` per transcript - the layout `write_harness_database`
+/// commits (`src/persistence.rs`). The document's own `version` member is IGNORED and the shards
+/// carry v2, which is what lets the recorded lane-compaction fixture (a v1 `state.json`) feed the
+/// v2 reader: the v1 file itself is never read, migrated or rewritten, exactly the crate's stance.
+fn write_fixture_document(directory: &Path, document: &Value) {
+    let state = directory.join("harness");
+
+    std::fs::create_dir_all(&state).expect("a fixture directory is creatable");
+
+    let mut index = serde_json::Map::new();
+
+    index.insert(
+        "version".to_string(),
+        serde_json::json!(persistence::HARNESS_DATABASE_VERSION),
+    );
+    index.insert(
+        "savedAt".to_string(),
+        document
+            .get("savedAt")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(0)),
+    );
+
+    for key in [
+        "registry",
+        "deleted",
+        "globalSettings",
+        "pluginSettings",
+        "toolSettings",
+    ] {
+        if let Some(value) = document.get(key) {
+            index.insert(key.to_string(), value.clone());
+        }
+    }
+
+    let rows = document
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    index.insert(
+        "sessions".to_string(),
+        Value::Array(
+            rows.iter()
+                .enumerate()
+                .map(|(position, row)| {
+                    serde_json::json!({ "id": row.get("id").cloned().unwrap_or(Value::Null), "ordinal": position + 1 })
+                })
+                .collect(),
+        ),
+    );
+
+    std::fs::write(
+        state.join(persistence::HARNESS_INDEX_FILE),
+        serde_json::to_string(&Value::Object(index)).expect("the index serializes"),
+    )
+    .expect("the fixture index is writable");
+
+    for row in &rows {
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .expect("the fixture names every session");
+        let session_dir = state.join("sessions").join(id);
+
+        std::fs::create_dir_all(&session_dir).expect("a session directory is creatable");
+
+        // Split, exactly as `split_session_record` does on the typed record: the row keeps every
+        // key but `messages`, and the transcript rides its own shard.
+        let mut record = row.clone();
+        let mut transcripts: Vec<(String, Value)> = Vec::new();
+
+        if let Some(threads) = record
+            .get_mut("core")
+            .and_then(|core| core.get_mut("threads"))
+            .and_then(Value::as_array_mut)
+        {
+            for row in threads.iter_mut() {
+                let Some(object) = row.as_object() else {
+                    continue;
+                };
+
+                let Some(thread_id) = object.get("id").and_then(Value::as_str).map(str::to_string)
+                else {
+                    continue;
+                };
+
+                if !persistence::thread_id_is_grammar_ok(&thread_id)
+                    || !object.contains_key("messages")
+                {
+                    continue;
+                }
+
+                transcripts.push((thread_id, row["messages"].clone()));
+
+                if let Some(object) = row.as_object_mut() {
+                    object.remove("messages");
+                }
+            }
+        }
+
+        std::fs::write(
+            session_dir.join(persistence::HARNESS_SESSION_FILE),
+            serde_json::to_string(&record).expect("the session record serializes"),
+        )
+        .expect("the fixture session record is writable");
+
+        for (thread_id, messages) in transcripts {
+            let threads_dir = session_dir.join(persistence::HARNESS_THREAD_DIRECTORY);
+
+            std::fs::create_dir_all(&threads_dir).expect("a threads directory is creatable");
+
+            std::fs::write(
+                threads_dir.join(format!("{thread_id}.json")),
+                serde_json::to_string(&persistence::thread_shard_payload(
+                    id, &thread_id, &messages,
+                ))
+                .expect("the shard serializes"),
+            )
+            .expect("the fixture thread shard is writable");
+        }
+    }
+}
+
+/// The tree read back as ONE merged document: `index.json` with `sessions` replaced by each
+/// `session.json` record, every transcript re-attached from its thread shard (the raw stored
+/// value, marker and all), in index order - the same graph `read_harness_database` reassembles.
+fn read_fixture_document(directory: &Path) -> Value {
+    let index_text = std::fs::read_to_string(persistence::index_file_path(directory))
+        .expect("the checkpoint index is readable");
+    let mut merged: Value =
+        serde_json::from_str(&index_text).expect("the checkpoint index is JSON");
+
+    let rows = merged["sessions"].as_array().cloned().unwrap_or_default();
+
+    let sessions: Vec<Value> = rows
+        .iter()
+        .map(|entry| {
+            let id = entry["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("the index names session \"{entry}\""));
+            let text = std::fs::read_to_string(persistence::session_file_path(directory, id))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{}: {error}",
+                        persistence::session_file_path(directory, id).display()
+                    )
+                });
+            let mut record: Value =
+                serde_json::from_str(&text).expect("the session record is JSON");
+
+            // Re-attach the transcripts the way the reader does.
+            if let Some(threads) = record
+                .get_mut("core")
+                .and_then(|core| core.get_mut("threads"))
+                .and_then(Value::as_array_mut)
+            {
+                for row in threads.iter_mut() {
+                    let Some(thread_id) = row.get("id").and_then(Value::as_str).map(str::to_string)
+                    else {
+                        continue;
+                    };
+
+                    if !persistence::thread_id_is_grammar_ok(&thread_id) {
+                        continue;
+                    }
+
+                    let shard = persistence::thread_file_path(directory, id, &thread_id);
+
+                    if let Ok(text) = std::fs::read_to_string(&shard)
+                        && let Ok(envelope) = serde_json::from_str::<Value>(&text)
+                        && let Some(messages) =
+                            envelope.as_object().and_then(|row| row.get("messages"))
+                    {
+                        row.as_object_mut()
+                            .expect("a thread row is an object")
+                            .insert("messages".to_string(), messages.clone());
+                    }
+                }
+            }
+
+            record
+        })
+        .collect();
+
+    merged["sessions"] = Value::Array(sessions);
+
+    merged
 }

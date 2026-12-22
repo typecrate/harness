@@ -1062,9 +1062,13 @@ pub fn thread_row_of(state: &SessionState, thread_id: &str) -> Option<ThreadSumm
         agent: thread.agent.clone(),
         origin: parse_origin(&thread.origin),
         status: parse_lifecycle(&thread.status),
+        // W8 vocabulary: the record's two new wire keys ride the row verbatim (the record is the
+        // authority; this projection states them).
+        stop_reason: thread.stop_reason.clone(),
         sequence: thread.sequence,
         owner_thread_id: thread.owner_thread_id.clone(),
         label: thread.label.clone(),
+        epoch: thread.epoch.clone(),
         transcript_state: if unreadable {
             TranscriptState::Unreadable
         } else {
@@ -1790,9 +1794,9 @@ pub fn result_status_of(turn_status: &str) -> AgentResultStatus {
 /// The `SessionToolSummary` shell every session tool row shares, so the catalogue projection and the
 /// created-tool projection cannot disagree about the session-scoped half (`api-reads.ts:816-827`).
 ///
-/// Eight arguments is the shape of the row, not a design smell: `SessionToolSummary` is a flat contract
-/// record with seven members, and every one of them is a decision only the CALLER knows (the catalogue
-/// cannot state `declared`, and the session cannot state the catalogue's `tags`).
+/// Nine arguments is the shape of the row, not a design smell: `SessionToolSummary` is a flat contract
+/// record with eight decisions, and every one is a fact only the CALLER knows (the catalogue cannot
+/// state `declared` or live registration, and the session cannot state the catalogue's `tags`).
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn session_tool_row_shell(
@@ -1800,6 +1804,7 @@ pub fn session_tool_row_shell(
     session_id: &str,
     declared: bool,
     enabled: bool,
+    switchable: bool,
     origin: contract::SessionToolOrigin,
     protected: bool,
     source_available: bool,
@@ -1810,6 +1815,7 @@ pub fn session_tool_row_shell(
         session_id: session_id.to_string(),
         declared,
         enabled,
+        switchable,
         origin,
         protected,
         source_available,

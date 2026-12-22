@@ -49,6 +49,9 @@
 //! | `runtime`      | `src/server/runtime.ts` (the per-database-root runtime and     |
 //! |                | its cache) + the composition `api.ts:740-940` builds for one   |
 //! |                | request                                                        |
+//! | `scheduler`    | `src/engine/core/scheduler.ts` (the background tool board:     |
+//! |                | schedule/find/cancel/abandon_scope, the pending views and the  |
+//! |                | wake hook; pure, no transport, no timers)                      |
 //! | `api`          | `src/server/api.ts` (the route table, the dispatch order and   |
 //! |                | every REST handler) + `src/server/{handler,service}.ts` - the  |
 //! |                | two adapters, one transport here                               |
@@ -96,6 +99,7 @@ pub mod attachments;
 pub mod config;
 pub mod contract;
 pub mod core_pruning;
+pub mod core_trimming;
 pub mod environment;
 pub mod error;
 pub mod events;
@@ -126,6 +130,7 @@ pub mod projector;
 pub mod read;
 pub mod registry;
 pub mod runtime;
+pub mod scheduler;
 pub mod server;
 /// The built UI mirror: `packages/underload/harness/src/server/static.ts`, ported - the media-type
 /// table, the `assets`-is-immutable cache rule, the SPA fallback, the traversal guard and the

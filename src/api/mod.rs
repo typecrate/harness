@@ -12,10 +12,14 @@
 //! WHAT THIS FILE IS THE SINGLE OWNER OF
 //! -------------------------------------
 //! 1. **The route table.** `HARNESS_PATH_TEMPLATES` (`shared/harness-api.ts:54-108`) declares
-//!    **52** path templates and the `routes` object of `api.ts:6131-6198` declares **74** operations
-//!    over them (GET 42 / POST 14 / PATCH 11 / DELETE 6 / PUT 1). This crate mounts **all of them**:
-//!    `ROUTES` below is 52 templates and 74 operations, and the held-back set `tests/routes.rs` used to
-//!    pin is EMPTY. The last three to arrive were the session plugin trio
+//!    **55** path templates and the `routes` object of `api.ts:6792-6868` declares **77** operations
+//!    over them (GET 42 / POST 17 / PATCH 11 / DELETE 6 / PUT 1). This crate mounts **all of them**:
+//!    `ROUTES` below is 55 templates and 77 operations, and the held-back set `tests/routes.rs` pins
+//!    is EMPTY. The last three to arrive were T27's regenerate + the two sample routes - they needed
+//!    the crate's OWN turn engine (the preview-run seam: a history-free sibling brain over
+//!    `AgentExecutor`, `store/turns.rs` `preview_turn_input`) plus the SSE writer this module grew
+//!    with T27 (`SseStream` / `sse_response`, TS's `createHarnessSseResponse`). The three before
+//!    those were the session plugin trio
 //!    (`GET .../sessions/{session_id}/plugins`, `GET .../plugins/{plugin_id}` and its PATCH), which
 //!    needed the PER-SESSION settings store the contract describes - TS `liveSession(id).plugins`, a
 //!    `HarnessPluginSettingsStore` seeded from the process scope at session creation, with its own
@@ -79,7 +83,11 @@ pub mod plugins;
 pub mod queue;
 /// Wave 1: the record-store bootstrap read (`getSessionRecords`, `api.ts:2736`).
 pub mod records;
+// T27: the regenerate route + its pure helpers (the prefix projection, the replacement builder,
+// the frame error mapper), beside the sample route that shares the projection.
+pub mod regenerate;
 pub mod root;
+pub mod sample;
 pub mod session_agents;
 pub mod session_tools;
 pub mod sessions;
@@ -109,6 +117,99 @@ pub struct ApiResponse {
 /// the whole story of the error path, so a handler never builds an error response itself.
 pub type ApiResult = Result<ApiResponse, ApiError>;
 
+/// What one DISPATCHED operation produced (`api.ts`'s `HarnessApiResult`, `:459-462`): the JSON
+/// document every route answers with, or the SSE frame conversation the two streaming routes
+/// (`postThreadRegenerate`, `postSessionSampleStream`) answer with. The stream arm's validation ran
+/// BEFORE the status line - a refusal here is still the ordinary JSON envelope.
+pub enum ApiOutcome {
+    /// The JSON dispatcher's answer, for every operation but the two streaming ones.
+    Json(ApiResult),
+    /// A streaming route's answer: the frame channel plus the consumer-gone token.
+    Stream(Result<SseStream, ApiError>),
+}
+
+/// A streaming route's approved assembly: the frames it will emit, and the token its run aborts
+/// with when the consumer is gone (`createHarnessSseResponse`'s cancel -> abort wiring,
+/// `service.ts:180-190`).
+pub struct SseStream {
+    /// The frame channel the route's generation task writes into; the body ends when it closes.
+    pub frames: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    /// Cancelled when the SSE body is dropped (consumer gone) or the run ends.
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
+/// The SSE body: the leading `: connected` comment frame, then one `data: <json>` frame per item
+/// (`service.ts:148-158` - the encoding the shipped UI parser reads). Dropping the body cancels
+/// the run: that is this port's carrier of the writer's `cancel()` -> abort rule.
+struct SseBody {
+    frames: Option<tokio::sync::mpsc::UnboundedReceiver<Value>>,
+    cancel: tokio_util::sync::CancellationToken,
+    connected: bool,
+}
+
+impl futures_util::Stream for SseBody {
+    type Item = Result<axum::body::Bytes, std::convert::Infallible>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::task::Poll;
+
+        // The writer's leading frame goes out before the first data frame (`service.ts:222`).
+        if !self.connected {
+            self.connected = true;
+
+            return Poll::Ready(Some(Ok(axum::body::Bytes::from_static(b": connected\n\n"))));
+        }
+
+        let Some(frames) = self.frames.as_mut() else {
+            return Poll::Ready(None);
+        };
+
+        match frames.poll_recv(cx) {
+            std::task::Poll::Ready(Some(frame)) => {
+                let json = serde_json::to_string(&frame).unwrap_or_default();
+
+                Poll::Ready(Some(Ok(axum::body::Bytes::from(format!(
+                    "data: {json}\n\n"
+                )))))
+            }
+            // The generation task ended: the conversation is over.
+            std::task::Poll::Ready(None) => Poll::Ready(None),
+            std::task::Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for SseBody {
+    fn drop(&mut self) {
+        // Consumer gone (tab closed, fetch aborted): the run's own abort boundary reads this token
+        // (`TurnInput::signal`), exactly as the writer's `stop()` aborts TS's controller.
+        self.cancel.cancel();
+    }
+}
+
+/// Turns an approved [`SseStream`] into the wire response: `200` with the frame contract's headers
+/// (`service.ts:262-272` - the writer's own contract headers win, and the epoch/revision pair a
+/// JSON answer stamps does not ride an SSE body).
+fn sse_response(stream: SseStream) -> Response {
+    let body = SseBody {
+        frames: Some(stream.frames),
+        cancel: stream.cancel,
+        connected: false,
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache, no-transform")
+        .header(header::CONNECTION, "keep-alive")
+        .header("x-accel-buffering", "no")
+        .body(axum::body::Body::from_stream(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 // ---------------------------------------------------------------------------
 // The request context
 // ---------------------------------------------------------------------------
@@ -126,9 +227,9 @@ pub struct Ctx {
     /// The path the client asked for, INCLUDING the mount prefix, because "an error message can
     /// quote the URL the caller actually used" (`api.ts:351-352`).
     pub pathname: String,
-    /// The parsed query string (`queryOf`, `api.ts:455-479`). A repeated key keeps its LAST value
-    /// here, where TS's `URLSearchParams.get` keeps the FIRST; no route in the contract reads a
-    /// repeated parameter, so the two agree on every documented request.
+    /// The parsed query string (`queryOf`, `api.ts:455-479`). A repeated key keeps its FIRST value
+    /// here, exactly where TS's `URLSearchParams.get` keeps the FIRST (`parse_query` skips a key
+    /// the map already holds); the two agree on every single-keyed request and on a repeated one.
     pub query: Query,
     /// The path parameters the matched template captured, keyed by the TEMPLATE name
     /// (`session_id`, not `:0`) so "a handler reads a stable key regardless of the value in the
@@ -491,11 +592,11 @@ pub struct Route {
     pub operations: &'static [(&'static str, Operation)],
 }
 
-/// The 74 operations this crate mounts, one variant each - every operation the contract's `routes`
-/// table declares (`api.ts:6131-6198`), with nothing held back; the last three to arrive were the
-/// session plugin trio, described in this module's header.
+/// The 77 operations this crate mounts, one variant each - every operation the contract's `routes`
+/// table declares (`api.ts:6792-6868`), with nothing held back. The last three to arrive were T27's
+/// regenerate + the two sample routes, described in this module's header.
 ///
-/// An enum rather than 74 function pointers so the table stays `static` (an `async fn`'s future
+/// An enum rather than 77 function pointers so the table stays `static` (an `async fn`'s future
 /// type cannot be named) while the call site stays one exhaustive `match` that cannot silently miss
 /// an operation when a variant is added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -580,11 +681,19 @@ pub enum Operation {
     PostThreadCancel,
     // Wave 1: re-queues the thread's stopped turn (`postThreadResume`, `api.ts:2867`).
     PostThreadResume,
+    // T27: the one REST route that streams - one assistant entry regenerated in place from the
+    // prefix before it (`postThreadRegenerate`, `api.ts:5671`).
+    PostThreadRegenerate,
     // ---- transcripts ----------------------------------------------------------
     GetTranscriptMetadata,
     PutTranscript,
     GetTranscriptMessages,
     GetTranscriptDocument,
+    // ---- sample (T27) ---------------------------------------------------------
+    // The two no-write sample routes (`api.ts:6124` / `:6173`): the JSON arm answers one document,
+    // the `/sample/stream` arm is the same assembly as `SampleStreamFrame` SSE.
+    PostSessionSample,
+    PostSessionSampleStream,
     // ---- turns ----------------------------------------------------------------
     GetSessionTurns,
     GetSessionTurn,
@@ -607,12 +716,12 @@ const fn operations(
     items
 }
 
-/// The route table: all 52 generated templates and all 74 declared operations.
+/// The route table: all 55 generated templates and all 77 declared operations.
 ///
 /// ORDER IS LOAD-BEARING: `matchRoute` (`api.ts:657-687`) returns the FIRST pattern whose segment
 /// count and literal segments fit, in template-table order, so an ambiguous pair resolves the way
 /// the generated table lists it. The table below is in that exact order.
-pub static ROUTES: [Route; 52] = [
+pub static ROUTES: [Route; 55] = [
     Route {
         id: "root",
         template: contract::HARNESS_API_ROOT,
@@ -896,6 +1005,23 @@ pub static ROUTES: [Route; 52] = [
         id: "sessionsBySessionIdThreadsByThreadIdTranscriptDocument",
         template: "/v1/harness/sessions/{session_id}/threads/{thread_id}/transcript/document",
         operations: operations(&[("GET", Operation::GetTranscriptDocument)]),
+    },
+    // T27: the three Host-extension routes, at the contract's own position (`harness-api.ts:99-101`
+    // - between the transcript-document read and the turns roster).
+    Route {
+        id: "sessionsBySessionIdThreadsByThreadIdRegenerate",
+        template: "/v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate",
+        operations: operations(&[("POST", Operation::PostThreadRegenerate)]),
+    },
+    Route {
+        id: "sessionsBySessionIdSample",
+        template: "/v1/harness/sessions/{session_id}/sample",
+        operations: operations(&[("POST", Operation::PostSessionSample)]),
+    },
+    Route {
+        id: "sessionsBySessionIdSampleStream",
+        template: "/v1/harness/sessions/{session_id}/sample/stream",
+        operations: operations(&[("POST", Operation::PostSessionSampleStream)]),
     },
     Route {
         id: "sessionsBySessionIdTurns",
@@ -1335,9 +1461,14 @@ pub async fn handle_request(root: PathBuf, request: Request) -> Response {
     // The drain runs BEFORE the answer is flushed, which is the whole point of it.
     drain_unread_body(&mut ctx.body).await;
 
-    outcome
-        .map(|response| write_response(&response, Some(&ctx_epoch(&ctx))))
-        .unwrap_or_else(|error| write_error(&error, &ctx_epoch(&ctx)))
+    match outcome {
+        ApiOutcome::Json(Ok(response)) => write_response(&response, Some(&ctx_epoch(&ctx))),
+        ApiOutcome::Json(Err(error)) => write_error(&error, &ctx_epoch(&ctx)),
+        // The streaming routes: their handler already read (and validated) the body, so the drain
+        // above is a no-op for them; the frames flow from the handler's own task.
+        ApiOutcome::Stream(Ok(stream)) => sse_response(stream),
+        ApiOutcome::Stream(Err(error)) => write_error(&error, &ctx_epoch(&ctx)),
+    }
 }
 
 /// The stream still sitting in a reader nobody consumed.
@@ -1381,111 +1512,202 @@ pub async fn handle_stream(root: PathBuf, request: Request) -> Response {
 
 /// Routes one matched operation to its handler. This is the only place a handler is named, so the
 /// table above stays data.
-async fn dispatch_operation(operation: Operation, ctx: &mut Ctx) -> ApiResult {
+async fn dispatch_operation(operation: Operation, ctx: &mut Ctx) -> ApiOutcome {
     match operation {
-        Operation::GetRoot => self::root::get_root(ctx).await,
-        Operation::GetHealth => self::root::get_health(ctx).await,
-        Operation::GetConfig => self::config::get_config(ctx).await,
-        Operation::PatchConfig => self::config::patch_config(ctx).await,
+        Operation::GetRoot => ApiOutcome::Json(self::root::get_root(ctx).await),
+        Operation::GetHealth => ApiOutcome::Json(self::root::get_health(ctx).await),
+        Operation::GetConfig => ApiOutcome::Json(self::config::get_config(ctx).await),
+        Operation::PatchConfig => ApiOutcome::Json(self::config::patch_config(ctx).await),
 
-        Operation::GetHarnesses => self::harnesses::get_harnesses(ctx).await,
-        Operation::PostHarness => self::harnesses::post_harness(ctx).await,
-        Operation::GetHarness => self::harnesses::get_harness(ctx).await,
-        Operation::PatchHarness => self::harnesses::patch_harness(ctx).await,
-        Operation::DeleteHarness => self::harnesses::delete_harness(ctx).await,
-        Operation::GetHarnessInstructions => self::harnesses::get_harness_instructions(ctx).await,
+        Operation::GetHarnesses => ApiOutcome::Json(self::harnesses::get_harnesses(ctx).await),
+        Operation::PostHarness => ApiOutcome::Json(self::harnesses::post_harness(ctx).await),
+        Operation::GetHarness => ApiOutcome::Json(self::harnesses::get_harness(ctx).await),
+        Operation::PatchHarness => ApiOutcome::Json(self::harnesses::patch_harness(ctx).await),
+        Operation::DeleteHarness => ApiOutcome::Json(self::harnesses::delete_harness(ctx).await),
+        Operation::GetHarnessInstructions => {
+            ApiOutcome::Json(self::harnesses::get_harness_instructions(ctx).await)
+        }
         Operation::GetHarnessInstructionText => {
-            self::harnesses::get_harness_instruction_text(ctx).await
+            ApiOutcome::Json(self::harnesses::get_harness_instruction_text(ctx).await)
         }
 
-        Operation::GetAgents => self::agents::get_agents(ctx).await,
-        Operation::GetAgent => self::agents::get_agent(ctx).await,
-        Operation::PatchAgent => self::agents::patch_agent(ctx).await,
-        Operation::DeleteAgent => self::agents::delete_agent(ctx).await,
+        Operation::GetAgents => ApiOutcome::Json(self::agents::get_agents(ctx).await),
+        Operation::GetAgent => ApiOutcome::Json(self::agents::get_agent(ctx).await),
+        Operation::PatchAgent => ApiOutcome::Json(self::agents::patch_agent(ctx).await),
+        Operation::DeleteAgent => ApiOutcome::Json(self::agents::delete_agent(ctx).await),
 
-        Operation::GetTools => self::tools::get_tools(ctx).await,
-        Operation::GetTool => self::tools::get_tool(ctx).await,
-        Operation::PatchTool => self::tools::patch_tool(ctx).await,
-        Operation::PostToolExecution => self::tools::post_tool_execution(ctx).await,
+        Operation::GetTools => ApiOutcome::Json(self::tools::get_tools(ctx).await),
+        Operation::GetTool => ApiOutcome::Json(self::tools::get_tool(ctx).await),
+        Operation::PatchTool => ApiOutcome::Json(self::tools::patch_tool(ctx).await),
+        Operation::PostToolExecution => {
+            ApiOutcome::Json(self::tools::post_tool_execution(ctx).await)
+        }
 
-        Operation::GetPlugins => self::plugins::get_plugins(ctx).await,
-        Operation::PatchPlugin => self::plugins::patch_plugin(ctx).await,
+        Operation::GetPlugins => ApiOutcome::Json(self::plugins::get_plugins(ctx).await),
+        Operation::PatchPlugin => ApiOutcome::Json(self::plugins::patch_plugin(ctx).await),
 
-        Operation::PostModels => self::models::post_models(ctx).await,
+        Operation::PostModels => ApiOutcome::Json(self::models::post_models(ctx).await),
 
-        Operation::GetSessions => self::sessions::get_sessions(ctx).await,
-        Operation::PostSession => self::sessions::post_session(ctx).await,
-        Operation::GetSession => self::sessions::get_session(ctx).await,
-        Operation::PatchSession => self::sessions::patch_session(ctx).await,
-        Operation::DeleteSession => self::sessions::delete_session(ctx).await,
-        Operation::GetSessionDefinition => self::sessions::get_session_definition(ctx).await,
-        Operation::GetSessionUsage => self::sessions::get_session_usage(ctx).await,
-        Operation::GetSessionCommands => self::sessions::get_session_commands(ctx).await,
-        Operation::GetSessionQueue => self::sessions::get_session_queue(ctx).await,
-        Operation::GetSessionRecords => self::records::get_session_records(ctx).await,
-        Operation::PostSessionTask => self::sessions::post_session_task(ctx).await,
-        Operation::PostSessionReset => self::sessions::post_session_reset(ctx).await,
-        Operation::PostSessionCancel => self::sessions::post_session_cancel(ctx).await,
+        Operation::GetSessions => ApiOutcome::Json(self::sessions::get_sessions(ctx).await),
+        Operation::PostSession => ApiOutcome::Json(self::sessions::post_session(ctx).await),
+        Operation::GetSession => ApiOutcome::Json(self::sessions::get_session(ctx).await),
+        Operation::PatchSession => ApiOutcome::Json(self::sessions::patch_session(ctx).await),
+        Operation::DeleteSession => ApiOutcome::Json(self::sessions::delete_session(ctx).await),
+        Operation::GetSessionDefinition => {
+            ApiOutcome::Json(self::sessions::get_session_definition(ctx).await)
+        }
+        Operation::GetSessionUsage => {
+            ApiOutcome::Json(self::sessions::get_session_usage(ctx).await)
+        }
+        Operation::GetSessionCommands => {
+            ApiOutcome::Json(self::sessions::get_session_commands(ctx).await)
+        }
+        Operation::GetSessionQueue => {
+            ApiOutcome::Json(self::sessions::get_session_queue(ctx).await)
+        }
+        Operation::GetSessionRecords => {
+            ApiOutcome::Json(self::records::get_session_records(ctx).await)
+        }
+        Operation::PostSessionTask => {
+            ApiOutcome::Json(self::sessions::post_session_task(ctx).await)
+        }
+        Operation::PostSessionReset => {
+            ApiOutcome::Json(self::sessions::post_session_reset(ctx).await)
+        }
+        Operation::PostSessionCancel => {
+            ApiOutcome::Json(self::sessions::post_session_cancel(ctx).await)
+        }
 
-        Operation::GetSessionActions => self::actions::get_session_actions(ctx).await,
-        Operation::PostActionAnswer => self::actions::post_action_answer(ctx).await,
+        Operation::GetSessionActions => {
+            ApiOutcome::Json(self::actions::get_session_actions(ctx).await)
+        }
+        Operation::PostActionAnswer => {
+            ApiOutcome::Json(self::actions::post_action_answer(ctx).await)
+        }
 
-        Operation::GetSessionAgents => self::session_agents::get_session_agents(ctx).await,
-        Operation::PostSessionAgent => self::session_agents::post_session_agent(ctx).await,
-        Operation::GetSessionAgent => self::session_agents::get_session_agent(ctx).await,
-        Operation::PatchSessionAgent => self::session_agents::patch_session_agent(ctx).await,
-        Operation::DeleteSessionAgent => self::session_agents::delete_session_agent(ctx).await,
+        Operation::GetSessionAgents => {
+            ApiOutcome::Json(self::session_agents::get_session_agents(ctx).await)
+        }
+        Operation::PostSessionAgent => {
+            ApiOutcome::Json(self::session_agents::post_session_agent(ctx).await)
+        }
+        Operation::GetSessionAgent => {
+            ApiOutcome::Json(self::session_agents::get_session_agent(ctx).await)
+        }
+        Operation::PatchSessionAgent => {
+            ApiOutcome::Json(self::session_agents::patch_session_agent(ctx).await)
+        }
+        Operation::DeleteSessionAgent => {
+            ApiOutcome::Json(self::session_agents::delete_session_agent(ctx).await)
+        }
         Operation::GetSessionAgentInstruction => {
-            self::session_agents::get_session_agent_instruction(ctx).await
+            ApiOutcome::Json(self::session_agents::get_session_agent_instruction(ctx).await)
         }
         Operation::PatchSessionAgentInstruction => {
-            self::session_agents::patch_session_agent_instruction(ctx).await
+            ApiOutcome::Json(self::session_agents::patch_session_agent_instruction(ctx).await)
         }
         Operation::GetSessionAgentPrefix => {
-            self::session_agents::get_session_agent_prefix(ctx).await
+            ApiOutcome::Json(self::session_agents::get_session_agent_prefix(ctx).await)
         }
 
-        Operation::GetSessionTools => self::session_tools::get_session_tools(ctx).await,
-        Operation::PostSessionTool => self::session_tools::post_session_tool(ctx).await,
-        Operation::GetSessionTool => self::session_tools::get_session_tool(ctx).await,
-        Operation::PatchSessionTool => self::session_tools::patch_session_tool(ctx).await,
-        Operation::DeleteSessionTool => self::session_tools::delete_session_tool(ctx).await,
-        Operation::GetSessionToolSource => self::session_tools::get_session_tool_source(ctx).await,
+        Operation::GetSessionTools => {
+            ApiOutcome::Json(self::session_tools::get_session_tools(ctx).await)
+        }
+        Operation::PostSessionTool => {
+            ApiOutcome::Json(self::session_tools::post_session_tool(ctx).await)
+        }
+        Operation::GetSessionTool => {
+            ApiOutcome::Json(self::session_tools::get_session_tool(ctx).await)
+        }
+        Operation::PatchSessionTool => {
+            ApiOutcome::Json(self::session_tools::patch_session_tool(ctx).await)
+        }
+        Operation::DeleteSessionTool => {
+            ApiOutcome::Json(self::session_tools::delete_session_tool(ctx).await)
+        }
+        Operation::GetSessionToolSource => {
+            ApiOutcome::Json(self::session_tools::get_session_tool_source(ctx).await)
+        }
         Operation::PostSessionToolExecution => {
-            self::session_tools::post_session_tool_execution(ctx).await
+            ApiOutcome::Json(self::session_tools::post_session_tool_execution(ctx).await)
         }
 
         // R1: the session-scoped plugin trio. Same handlers' rules as the two global plugin routes,
         // against THIS session's store (`api/plugins.rs`'s session section for the three differences:
         // the in-session 404 sentence, the stamped header on the list, and the per-session counter).
-        Operation::GetSessionPlugins => self::plugins::get_session_plugins(ctx).await,
-        Operation::GetSessionPlugin => self::plugins::get_session_plugin(ctx).await,
-        Operation::PatchSessionPlugin => self::plugins::patch_session_plugin(ctx).await,
+        Operation::GetSessionPlugins => {
+            ApiOutcome::Json(self::plugins::get_session_plugins(ctx).await)
+        }
+        Operation::GetSessionPlugin => {
+            ApiOutcome::Json(self::plugins::get_session_plugin(ctx).await)
+        }
+        Operation::PatchSessionPlugin => {
+            ApiOutcome::Json(self::plugins::patch_session_plugin(ctx).await)
+        }
 
-        Operation::GetSessionThreads => self::threads::get_session_threads(ctx).await,
-        Operation::PostSessionThread => self::threads::post_session_thread(ctx).await,
-        Operation::GetSessionThread => self::threads::get_session_thread(ctx).await,
-        Operation::DeleteSessionThread => self::threads::delete_session_thread(ctx).await,
-        Operation::PostThreadCancel => self::threads::post_thread_cancel(ctx).await,
+        Operation::GetSessionThreads => {
+            ApiOutcome::Json(self::threads::get_session_threads(ctx).await)
+        }
+        Operation::PostSessionThread => {
+            ApiOutcome::Json(self::threads::post_session_thread(ctx).await)
+        }
+        Operation::GetSessionThread => {
+            ApiOutcome::Json(self::threads::get_session_thread(ctx).await)
+        }
+        Operation::DeleteSessionThread => {
+            ApiOutcome::Json(self::threads::delete_session_thread(ctx).await)
+        }
+        Operation::PostThreadCancel => {
+            ApiOutcome::Json(self::threads::post_thread_cancel(ctx).await)
+        }
         // Wave 1: `postThreadResume` is a thread-lane write like its sibling above, but it lives
         // in `turns.rs` because that is the file this wave owns (see the note at its top).
-        Operation::PostThreadResume => self::turns::post_thread_resume(ctx).await,
+        Operation::PostThreadResume => ApiOutcome::Json(self::turns::post_thread_resume(ctx).await),
+        // T27: the one REST route that streams (W1's regenerate, `api.ts:5671`).
+        Operation::PostThreadRegenerate => {
+            ApiOutcome::Stream(self::regenerate::post_thread_regenerate(ctx).await)
+        }
 
-        Operation::GetTranscriptMetadata => self::transcript::get_transcript_metadata(ctx).await,
-        Operation::PutTranscript => self::transcript::put_transcript(ctx).await,
-        Operation::GetTranscriptMessages => self::transcript::get_transcript_messages(ctx).await,
-        Operation::GetTranscriptDocument => self::transcript::get_transcript_document(ctx).await,
+        Operation::GetTranscriptMetadata => {
+            ApiOutcome::Json(self::transcript::get_transcript_metadata(ctx).await)
+        }
+        Operation::PutTranscript => ApiOutcome::Json(self::transcript::put_transcript(ctx).await),
+        Operation::GetTranscriptMessages => {
+            ApiOutcome::Json(self::transcript::get_transcript_messages(ctx).await)
+        }
+        Operation::GetTranscriptDocument => {
+            ApiOutcome::Json(self::transcript::get_transcript_document(ctx).await)
+        }
+        // T27: the two no-write sample routes (R4, `api.ts:6124` / `:6173`).
+        Operation::PostSessionSample => {
+            ApiOutcome::Json(self::sample::post_session_sample(ctx).await)
+        }
+        Operation::PostSessionSampleStream => {
+            ApiOutcome::Stream(self::sample::post_session_sample_stream(ctx).await)
+        }
 
-        Operation::GetSessionTurns => self::turns::get_session_turns(ctx).await,
-        Operation::GetSessionTurn => self::turns::get_session_turn(ctx).await,
-        Operation::GetSessionTurnDisplay => self::turns::get_session_turn_display(ctx).await,
-        Operation::GetSessionTurnEvents => self::turns::get_session_turn_events(ctx).await,
-        Operation::GetSessionTurnStep => self::turns::get_session_turn_step(ctx).await,
-        Operation::GetSessionTurnBlock => self::turns::get_session_turn_block(ctx).await,
-        Operation::PatchSessionTurnBlock => self::turns::patch_session_turn_block(ctx).await,
-        Operation::GetSessionTurnAttachment => self::turns::get_session_turn_attachment(ctx).await,
+        Operation::GetSessionTurns => ApiOutcome::Json(self::turns::get_session_turns(ctx).await),
+        Operation::GetSessionTurn => ApiOutcome::Json(self::turns::get_session_turn(ctx).await),
+        Operation::GetSessionTurnDisplay => {
+            ApiOutcome::Json(self::turns::get_session_turn_display(ctx).await)
+        }
+        Operation::GetSessionTurnEvents => {
+            ApiOutcome::Json(self::turns::get_session_turn_events(ctx).await)
+        }
+        Operation::GetSessionTurnStep => {
+            ApiOutcome::Json(self::turns::get_session_turn_step(ctx).await)
+        }
+        Operation::GetSessionTurnBlock => {
+            ApiOutcome::Json(self::turns::get_session_turn_block(ctx).await)
+        }
+        Operation::PatchSessionTurnBlock => {
+            ApiOutcome::Json(self::turns::patch_session_turn_block(ctx).await)
+        }
+        Operation::GetSessionTurnAttachment => {
+            ApiOutcome::Json(self::turns::get_session_turn_attachment(ctx).await)
+        }
 
-        Operation::StreamRoute => self::root::stream_route(ctx).await,
+        Operation::StreamRoute => ApiOutcome::Json(self::root::stream_route(ctx).await),
     }
 }
 
@@ -1525,7 +1747,13 @@ pub fn parse_query(raw: Option<&str>) -> Query {
             continue;
         }
 
-        query.insert(key, decode_component(value, true));
+        // THE REPEATED-KEY RULE: `URLSearchParams.get` answers the FIRST occurrence, so a key the
+        // map already holds is SKIPPED, never overwritten (`api.ts:455-479`'s `queryOf` keeps
+        // every occurrence in the URLSearchParams; `get` reads the first). This port kept the LAST
+        // until T27 closed the divergence.
+        query
+            .entry(key)
+            .or_insert_with(|| decode_component(value, true));
     }
 
     query

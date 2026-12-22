@@ -372,6 +372,13 @@ fn tool_ctx(ctx: &Ctx, name: String, arguments: Value) -> ToolExecCtx {
         name,
         arguments,
         call_id: ids::new_request_id(),
+        // THE UNRESOLVED IDENTITY (W6): a global manual call addresses no agent and no
+        // conversation — the empty name / lowest rank / empty thread / top-level depth the
+        // `AgentIdentity` default states, and no ledger handle (the session-bound doors refuse
+        // here with their baseline throw, exactly as `toolRequest`'s row does above).
+        agent: crate::ports::AgentIdentity::default(),
+        thread_id: String::new(),
+        run_depth: 0,
         session_id: None,
         cwd: ctx.runtime.store.cwd(),
         signal: tokio_util::sync::CancellationToken::new(),
@@ -381,6 +388,9 @@ fn tool_ctx(ctx: &Ctx, name: String, arguments: Value) -> ToolExecCtx {
         origin: ToolCallOrigin::Manual,
         action_host,
         task_host,
+        // The deployment's browser seam (W3), read lock-free from the store: a GLOBAL manual
+        // `screenshot` call runs the same body a session call does.
+        browser: ctx.runtime.store.browser_host(),
         // A GLOBAL manual call has no session and therefore no created-tool registry to read: the
         // catalogue-only reading is the honest one here (`api.ts:1856-1858`, "there is no session
         // field to reach another session's registry").
@@ -388,5 +398,12 @@ fn tool_ctx(ctx: &Ctx, name: String, arguments: Value) -> ToolExecCtx {
         // `toolRequest` is session-bound and this route refuses that row before it reaches the
         // runtime, so a global call never carries a discovery seam.
         discovery: None,
+        // The same refusal posture for the W6 agent doors: no session, no ledger handle.
+        agent_runs: None,
+        // The same posture for the W7 delegation door: a global call has no roster and no child
+        // machinery, so `delegate` answers its session-required refusal here.
+        delegation: None,
+        // A global manual call owns no run scope (the trace door keys on an empty one).
+        run_scope: String::new(),
     }
 }

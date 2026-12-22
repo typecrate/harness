@@ -550,12 +550,21 @@ pub fn merge_settings(
 }
 
 /// Applies one global `settings` patch, i.e. the `PATCH {root}/config` semantics of
-/// `api.ts:1338-1461`.
+/// `api.ts:2199-2311`.
 ///
 /// The patch is DECIDED on a candidate copy and only a fully valid candidate is committed
-/// (`api.ts:1355-1367`: a refused patch must mutate nothing), and the scope of a credential is
-/// assigned from the FINAL base URL, never from the order the body's keys arrived in
-/// (`api.ts:1368-1374`).
+/// (`api.ts:2231-2243`: a refused patch must mutate nothing), and the scope of a credential is
+/// assigned from the FINAL base URL, never from the order the body's keys arrived in.
+///
+/// `shipped` IS THE RESET TARGET - TS's separate shipped-default channel (`api.ts:2249-2258`:
+/// "`null` = \"back to the shipped default\" (the reset target is `defaults`)"). The LIVE settings
+/// (`current`) are the shipped defaults overlaid with every saved/injected patch; the reset goes
+/// to the SHIPPED pair, which is NOT the same value whenever the boot environment or an earlier
+/// patch moved it - the route path carries the same channel as `CredentialState`'s boot trio
+/// (`runtime.rs`, `api/config.rs`), and this pure helper takes it as an argument instead. The
+/// credential reset restores the shipped key (`bootCredential.apiKey`, `api.ts:2254-2256`); the
+/// provider-scope half of that reset (`credentialBaseURL`) lives on the route's channel and has no
+/// value here to move.
 ///
 /// THE CREDENTIAL RULE IN THIS FORM: when the patch moves `base_url` to a DIFFERENT provider
 /// and does not supply a key in the same body, the effective key becomes empty - the shipped
@@ -564,9 +573,10 @@ pub fn merge_settings(
 /// # Errors
 ///
 /// [`ApiError::bad_request`] for an unknown field, an empty patch, a non-string non-null value,
-/// an over-long value, or an empty base URL.
+/// or an empty base URL.
 pub fn apply_settings_patch(
     current: &HarnessRuntimeSettings,
+    shipped: &HarnessRuntimeSettings,
     patch: &serde_json::Value,
 ) -> Result<HarnessRuntimeSettings, ApiError> {
     let fields = match patch {
@@ -578,8 +588,8 @@ pub fn apply_settings_patch(
         }
     };
 
-    // `api.ts:1349` allows exactly these three keys; a runtime knob is refused by the same call
-    // because it is not in the set, and `api.ts:1376-1378` explains that a deployment-only knob
+    // `api.ts:2246` allows exactly these three keys; a runtime knob is refused by the same call
+    // because it is not in the set, and `api.ts:2247-2248` explains that a deployment-only knob
     // stays enforceable rather than being prose.
     require_known_fields(patch, &["base_url", "model", "api_key"])?;
 
@@ -594,17 +604,16 @@ pub fn apply_settings_patch(
     let mut next_api_key = current.api_key.clone();
     let mut issued_key = false;
 
-    // `null` means "back to the shipped default" (`api.ts:1382-1391`). The Rust settings struct
-    // carries no separate shipped-default channel, so a `null` writes this crate's built-in
-    // default - see knowledge.md "Deviations".
+    // `null` means "back to the shipped default" (`api.ts:2249-2258`), and the reset target is
+    // the SHIPPED channel the caller hands in - not this crate's built-in constants, which are
+    // only the shipped values when the boot environment stated nothing.
     for (key, value) in fields {
         match value {
             serde_json::Value::Null => match key.as_str() {
-                "base_url" => next_base_url = DEFAULT_BASE_URL.to_string(),
-                "model" => next_model = DEFAULT_MODEL.to_string(),
-                // Resetting the key restores the shipped credential, which in a single-settings
-                // model is the key the process booted with, i.e. "leave it".
-                _ => {}
+                "base_url" => next_base_url = shipped.base_url.clone(),
+                "model" => next_model = shipped.model.clone(),
+                // Resetting the key restores the SHIPPED credential (`api.ts:2254-2256`).
+                _ => next_api_key = shipped.api_key.clone(),
             },
             serde_json::Value::String(text) => match key.as_str() {
                 "base_url" => next_base_url = text.trim().to_string(),
@@ -614,7 +623,7 @@ pub fn apply_settings_patch(
                     issued_key = true;
                 }
             },
-            // `"settings.<key>" must be a string or null.` (`api.ts:1394-1396`).
+            // `"settings.<key>" must be a string or null.` (`api.ts:2260-2262`).
             _ => {
                 return Err(ApiError::bad_request(format!(
                     "\"settings.{key}\" must be a string or null."
@@ -687,4 +696,419 @@ pub fn is_digits_only(value: &str) -> bool {
     DIGITS
         .get_or_init(|| Regex::new(r"\A[0-9]+\z").expect("the static digits pattern must compile"))
         .is_match(value)
+}
+
+// ---------------------------------------------------------------------------
+// The browser dependency posture (T10/W2): `HARNESS_BROWSER_*` settings
+// ---------------------------------------------------------------------------
+//
+// Spec: `docs/tasks/2026-11-28-screenshot-tool.md` §8's env table, with the two defaults the
+// task brief corrects against the TS reference (`max_concurrency` 2 — TS
+// `DEFAULT_BROWSER_MAX_CONCURRENCY`; `max_tiles` 4 — TS `MAX_TILES`).
+//
+// There is no enable/disable variable: these settings describe the engine dependency, while the
+// tool's registration/availability is decided by the per-tool UI policy. Executable and endpoint
+// discovery remain lazy at first use.
+
+/// Pool concurrency default (TS `playwright.ts:120`).
+pub const DEFAULT_BROWSER_MAX_CONCURRENCY: u64 = 2;
+/// Per-session instance-cap default (TS `DEFAULT_BROWSER_MAX_INSTANCES`, `instances.ts:78`).
+/// Restated here the way the canvas posture restates its scene default; the engine's own
+/// constant (`tools::browser::instances::DEFAULT_MAX_INSTANCES`) is the source of the number.
+pub const DEFAULT_BROWSER_MAX_INSTANCES: u64 =
+    crate::tools::browser::instances::DEFAULT_MAX_INSTANCES as u64;
+/// Tile cap default (TS `MAX_TILES`; the spec's `0 = no cap` reading is W3's, not the
+/// deployment default the brief pins).
+pub const DEFAULT_BROWSER_MAX_TILES: u64 = 4;
+/// Op-timeout default (TS `DEFAULT_INSTANCE_TIMEOUT_MS`).
+pub const DEFAULT_BROWSER_TIMEOUT_MS: u64 = 30_000;
+/// The op-timeout bounds (the tool schema's `timeoutMs` range).
+pub const BROWSER_TIMEOUT_MS_MIN: u64 = 1_000;
+/// The op-timeout ceiling.
+pub const BROWSER_TIMEOUT_MS_MAX: u64 = 120_000;
+/// Concurrency ceiling (a typo cannot fork a hundred Chromiums).
+pub const BROWSER_MAX_CONCURRENCY_MAX: u64 = 32;
+/// Instance-cap ceiling (same reasoning: a typo cannot make the per-session cap unbounded —
+/// TS floors a non-positive value to 1, and this family's strict loader names the bound
+/// instead of clamping silently).
+pub const BROWSER_MAX_INSTANCES_MAX: u64 = 32;
+/// Tile-cap ceiling.
+pub const BROWSER_MAX_TILES_MAX: u64 = 16;
+/// Max-bytes ceiling (1 GiB; the attachment profile is the real bound — this only stops a
+/// typo).
+pub const BROWSER_MAX_BYTES_MAX: u64 = 1_073_741_824;
+
+/// The browser dependency posture, resolved once from the environment. W3/W4 consume it through
+/// [`crate::tools::browser`]. [`load_browser_config`] always returns options when the remaining
+/// settings parse; executable and endpoint are optional until first use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserOptions {
+    /// `HARNESS_BROWSER_EXECUTABLE`: the Chromium/Chrome path; absent means auto-detect.
+    pub executable: Option<String>,
+    /// `HARNESS_BROWSER_ENDPOINT`: a CDP endpoint (ws://, or http resolved via
+    /// `/json/version`). WINS over the executable (TS `playwright.ts:2255-2278`).
+    pub endpoint: Option<String>,
+    /// `HARNESS_BROWSER_HEADLESS`, default true.
+    pub headless: bool,
+    /// `HARNESS_BROWSER_NO_SANDBOX`, default false (containers may opt in).
+    pub no_sandbox: bool,
+    /// `HARNESS_BROWSER_ALLOW_PRIVATE`, default false.
+    pub allow_private_hosts: bool,
+    /// `HARNESS_BROWSER_ALLOWED_HOSTS`: comma-separated exact hosts / `*.suffix`.
+    pub allowed_hosts: Vec<String>,
+    /// `HARNESS_BROWSER_MAX_BYTES`, default 0 (the attachment profile is the bound).
+    pub max_bytes: u64,
+    /// `HARNESS_BROWSER_MAX_TILES`, default 4 (TS `MAX_TILES`).
+    pub max_tiles: u64,
+    /// `HARNESS_BROWSER_TIMEOUT_MS`, default 30000.
+    pub timeout_ms: u64,
+    /// `HARNESS_BROWSER_MAX_CONCURRENCY`, default 2 (TS `DEFAULT_BROWSER_MAX_CONCURRENCY`).
+    pub max_concurrency: u64,
+    /// `HARNESS_BROWSER_MAX_INSTANCES`, default 4 (TS `configuration.browser.maxInstances` /
+    /// `DEFAULT_BROWSER_MAX_INSTANCES`): the per-session live-instance cap the registry
+    /// mints with (W2/W4b). TS reads it off the configuration card; this family's spelling
+    /// is the env knob, and [`crate::tools::browser::BrowserHostMap::new`] wires it.
+    pub max_instances: u64,
+}
+
+impl BrowserOptions {
+    /// The lenient read for [`crate::tools::Options::default`]: `None` only when a remaining
+    /// dependency setting is unusable (a library/test posture — the DEPLOYMENT path is
+    /// [`load_browser_config`], which refuses with every issue named).
+    #[must_use]
+    pub fn from_environment() -> Option<Self> {
+        let env = std::env::vars().collect::<BTreeMap<String, String>>();
+
+        load_browser_config(&env).ok().flatten()
+    }
+}
+
+/// THE STRICT DEPLOYMENT LOADER: every problem collected into one refusal, the same shape
+/// [`load_server_config`] uses.
+///
+/// # Errors
+///
+/// [`ApiError::bad_request`] prefixed [`RUNTIME_ISSUE_PREFIX`] listing each unusable
+/// `HARNESS_BROWSER_*` dependency setting. This function never consumes a family enable switch.
+pub fn load_browser_config(
+    env: &BTreeMap<String, String>,
+) -> Result<Option<BrowserOptions>, ApiError> {
+    let mut issues: Vec<String> = Vec::new();
+
+    let executable = non_empty_trimmed(env.get("HARNESS_BROWSER_EXECUTABLE"));
+    let endpoint = non_empty_trimmed(env.get("HARNESS_BROWSER_ENDPOINT"));
+
+    let headless = parse_bool_env(
+        env.get("HARNESS_BROWSER_HEADLESS"),
+        "HARNESS_BROWSER_HEADLESS",
+        true,
+        &mut issues,
+    );
+    let no_sandbox = parse_bool_env(
+        env.get("HARNESS_BROWSER_NO_SANDBOX"),
+        "HARNESS_BROWSER_NO_SANDBOX",
+        false,
+        &mut issues,
+    );
+    let allow_private_hosts = parse_bool_env(
+        env.get("HARNESS_BROWSER_ALLOW_PRIVATE"),
+        "HARNESS_BROWSER_ALLOW_PRIVATE",
+        false,
+        &mut issues,
+    );
+
+    let allowed_hosts = env
+        .get("HARNESS_BROWSER_ALLOWED_HOSTS")
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default();
+
+    let max_bytes = integer_within(
+        env.get("HARNESS_BROWSER_MAX_BYTES"),
+        "HARNESS_BROWSER_MAX_BYTES",
+        0,
+        BROWSER_MAX_BYTES_MAX,
+        0,
+        &mut issues,
+    );
+    let max_tiles = integer_within(
+        env.get("HARNESS_BROWSER_MAX_TILES"),
+        "HARNESS_BROWSER_MAX_TILES",
+        1,
+        BROWSER_MAX_TILES_MAX,
+        DEFAULT_BROWSER_MAX_TILES,
+        &mut issues,
+    );
+    let timeout_ms = integer_within(
+        env.get("HARNESS_BROWSER_TIMEOUT_MS"),
+        "HARNESS_BROWSER_TIMEOUT_MS",
+        BROWSER_TIMEOUT_MS_MIN,
+        BROWSER_TIMEOUT_MS_MAX,
+        DEFAULT_BROWSER_TIMEOUT_MS,
+        &mut issues,
+    );
+    let max_concurrency = integer_within(
+        env.get("HARNESS_BROWSER_MAX_CONCURRENCY"),
+        "HARNESS_BROWSER_MAX_CONCURRENCY",
+        1,
+        BROWSER_MAX_CONCURRENCY_MAX,
+        DEFAULT_BROWSER_MAX_CONCURRENCY,
+        &mut issues,
+    );
+    let max_instances = integer_within(
+        env.get("HARNESS_BROWSER_MAX_INSTANCES"),
+        "HARNESS_BROWSER_MAX_INSTANCES",
+        1,
+        BROWSER_MAX_INSTANCES_MAX,
+        DEFAULT_BROWSER_MAX_INSTANCES,
+        &mut issues,
+    );
+
+    if !issues.is_empty() {
+        return Err(ApiError::bad_request(format_server_runtime_issues(&issues)));
+    }
+
+    Ok(Some(BrowserOptions {
+        executable,
+        endpoint,
+        headless,
+        no_sandbox,
+        allow_private_hosts,
+        allowed_hosts,
+        max_bytes,
+        max_tiles,
+        timeout_ms,
+        max_concurrency,
+        max_instances,
+    }))
+}
+
+/// A boolean env value: `1/true/yes` and `0/false/no` (case-insensitive), blank means
+/// "not supplied" (the default stands), anything else is an issue naming the variable.
+fn parse_bool_env(
+    raw: Option<&String>,
+    variable: &str,
+    default: bool,
+    issues: &mut Vec<String>,
+) -> bool {
+    let Some(value) = raw.map(|raw| raw.trim().to_lowercase()) else {
+        return default;
+    };
+
+    if value.is_empty() {
+        return default;
+    }
+
+    match value.as_str() {
+        "1" | "true" | "yes" => true,
+        "0" | "false" | "no" => false,
+        _ => {
+            issues.push(format!(
+                "{variable} must be \"1\" or \"0\"; received \"{value}\"."
+            ));
+
+            default
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The canvas dependency posture (T22/W11): `HARNESS_CANVAS_*` settings
+// ---------------------------------------------------------------------------
+//
+// TS origin: `HarnessConfiguration.canvas` (`CanvasToolConfiguration`) with its nested
+// `canvas.browser` launch posture (`executablePath | endpoint | headless | maxConcurrency | dns`).
+// The env spelling mirrors the browser family's `HARNESS_BROWSER_*` surface: the nested posture
+// reads `HARNESS_CANVAS_BROWSER_*`. There is no family enable switch; a missing launch target is
+// an invocation-time dependency condition, not a registration decision.
+
+/// Max-instances ceiling (a typo cannot make the cap unbounded).
+pub const CANVAS_MAX_INSTANCES_MAX: u64 = 256;
+/// The geometry-ceiling ceiling (the capture ceiling is the honest bound — a canvas over
+/// it could tile, and the family promises it never does).
+pub const CANVAS_MAX_DIMENSION_MAX: u64 = 4_096;
+/// The batch-ceiling ceiling.
+pub const CANVAS_MAX_OPS_PER_CALL_MAX: u64 = 4_096;
+/// The scene-op ceiling.
+pub const CANVAS_MAX_SCENE_OPS_MAX: u64 = 65_536;
+/// The scene-byte ceiling (16 MiB; the serialized scene is the SVG's size class).
+pub const CANVAS_MAX_SCENE_BYTES_MAX: u64 = 16 * 1024 * 1024;
+/// The encoding-target ceiling (the browser posture's own bound).
+pub const CANVAS_MAX_BYTES_MAX: u64 = BROWSER_MAX_BYTES_MAX;
+
+/// The canvas dependency posture, resolved once from the environment. W11 consumes it through
+/// [`crate::tools::canvas`]. [`load_canvas_config`] always returns options when the remaining
+/// settings parse; a missing launch target is resolved at `userView` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasOptions {
+    /// `HARNESS_CANVAS_MAX_INSTANCES`, default 8, floored 1.
+    pub max_instances: u64,
+    /// `HARNESS_CANVAS_MAX_WIDTH`, default 4096, floored 64.
+    pub max_width: u64,
+    /// `HARNESS_CANVAS_MAX_HEIGHT`, default 4096, floored 64.
+    pub max_height: u64,
+    /// `HARNESS_CANVAS_MAX_OPS_PER_CALL`, default 256.
+    pub max_ops_per_call: u64,
+    /// `HARNESS_CANVAS_MAX_SCENE_OPS`, default 4096.
+    pub max_scene_ops: u64,
+    /// `HARNESS_CANVAS_MAX_SCENE_BYTES`, default 1 MiB.
+    pub max_scene_bytes: u64,
+    /// `HARNESS_CANVAS_MAX_BYTES` — the middle clause of the `clamp_target` formula;
+    /// 0/absent means "no tool target beyond the media profile".
+    pub max_bytes: u64,
+    /// `HARNESS_CANVAS_BROWSER_EXECUTABLE`: the Chromium/Chrome path; absent means
+    /// auto-detect.
+    pub executable: Option<String>,
+    /// `HARNESS_CANVAS_BROWSER_ENDPOINT`: a CDP endpoint. WINS over the executable.
+    pub endpoint: Option<String>,
+    /// `HARNESS_CANVAS_BROWSER_HEADLESS`, default true.
+    pub headless: bool,
+    /// `HARNESS_CANVAS_BROWSER_MAX_CONCURRENCY`, default 2.
+    pub max_concurrency: u64,
+    /// `HARNESS_CANVAS_BROWSER_ALLOW_PRIVATE`, default false (the gate's blunt override).
+    pub allow_private_hosts: bool,
+    /// `HARNESS_CANVAS_BROWSER_ALLOWED_HOSTS`: comma-separated exact hosts / `*.suffix`.
+    pub allowed_hosts: Vec<String>,
+}
+
+impl CanvasOptions {
+    /// The lenient read for [`crate::tools::Options::default`]: `None` only when a remaining
+    /// dependency setting is unusable (a library/test posture — the DEPLOYMENT path is
+    /// [`load_canvas_config`], which refuses with every issue named).
+    #[must_use]
+    pub fn from_environment() -> Option<Self> {
+        let env = std::env::vars().collect::<BTreeMap<String, String>>();
+
+        load_canvas_config(&env).ok().flatten()
+    }
+}
+
+/// THE STRICT DEPLOYMENT LOADER: every problem collected into one refusal, the same shape
+/// [`load_browser_config`] uses.
+///
+/// # Errors
+///
+/// [`ApiError::bad_request`] prefixed [`RUNTIME_ISSUE_PREFIX`] listing each unusable
+/// `HARNESS_CANVAS_*` dependency setting. This function never consumes a family enable switch.
+pub fn load_canvas_config(
+    env: &BTreeMap<String, String>,
+) -> Result<Option<CanvasOptions>, ApiError> {
+    let mut issues: Vec<String> = Vec::new();
+
+    let executable = non_empty_trimmed(env.get("HARNESS_CANVAS_BROWSER_EXECUTABLE"));
+    let endpoint = non_empty_trimmed(env.get("HARNESS_CANVAS_BROWSER_ENDPOINT"));
+
+    let headless = parse_bool_env(
+        env.get("HARNESS_CANVAS_BROWSER_HEADLESS"),
+        "HARNESS_CANVAS_BROWSER_HEADLESS",
+        true,
+        &mut issues,
+    );
+    let allow_private_hosts = parse_bool_env(
+        env.get("HARNESS_CANVAS_BROWSER_ALLOW_PRIVATE"),
+        "HARNESS_CANVAS_BROWSER_ALLOW_PRIVATE",
+        false,
+        &mut issues,
+    );
+
+    let allowed_hosts = env
+        .get("HARNESS_CANVAS_BROWSER_ALLOWED_HOSTS")
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default();
+
+    let max_instances = integer_within(
+        env.get("HARNESS_CANVAS_MAX_INSTANCES"),
+        "HARNESS_CANVAS_MAX_INSTANCES",
+        1,
+        CANVAS_MAX_INSTANCES_MAX,
+        crate::tools::canvas::scene::DEFAULT_CANVAS_MAX_INSTANCES,
+        &mut issues,
+    );
+    let max_width = integer_within(
+        env.get("HARNESS_CANVAS_MAX_WIDTH"),
+        "HARNESS_CANVAS_MAX_WIDTH",
+        crate::tools::canvas::scene::CANVAS_MIN_DIMENSION,
+        CANVAS_MAX_DIMENSION_MAX,
+        crate::tools::canvas::scene::DEFAULT_CANVAS_MAX_WIDTH,
+        &mut issues,
+    );
+    let max_height = integer_within(
+        env.get("HARNESS_CANVAS_MAX_HEIGHT"),
+        "HARNESS_CANVAS_MAX_HEIGHT",
+        crate::tools::canvas::scene::CANVAS_MIN_DIMENSION,
+        CANVAS_MAX_DIMENSION_MAX,
+        crate::tools::canvas::scene::DEFAULT_CANVAS_MAX_HEIGHT,
+        &mut issues,
+    );
+    let max_ops_per_call = integer_within(
+        env.get("HARNESS_CANVAS_MAX_OPS_PER_CALL"),
+        "HARNESS_CANVAS_MAX_OPS_PER_CALL",
+        1,
+        CANVAS_MAX_OPS_PER_CALL_MAX,
+        crate::tools::canvas::scene::DEFAULT_CANVAS_MAX_OPS_PER_CALL,
+        &mut issues,
+    );
+    let max_scene_ops = integer_within(
+        env.get("HARNESS_CANVAS_MAX_SCENE_OPS"),
+        "HARNESS_CANVAS_MAX_SCENE_OPS",
+        1,
+        CANVAS_MAX_SCENE_OPS_MAX,
+        crate::tools::canvas::scene::DEFAULT_CANVAS_MAX_SCENE_OPS,
+        &mut issues,
+    );
+    let max_scene_bytes = integer_within(
+        env.get("HARNESS_CANVAS_MAX_SCENE_BYTES"),
+        "HARNESS_CANVAS_MAX_SCENE_BYTES",
+        1,
+        CANVAS_MAX_SCENE_BYTES_MAX,
+        crate::tools::canvas::scene::DEFAULT_CANVAS_MAX_SCENE_BYTES,
+        &mut issues,
+    );
+    let max_bytes = integer_within(
+        env.get("HARNESS_CANVAS_MAX_BYTES"),
+        "HARNESS_CANVAS_MAX_BYTES",
+        0,
+        CANVAS_MAX_BYTES_MAX,
+        0,
+        &mut issues,
+    );
+    let max_concurrency = integer_within(
+        env.get("HARNESS_CANVAS_BROWSER_MAX_CONCURRENCY"),
+        "HARNESS_CANVAS_BROWSER_MAX_CONCURRENCY",
+        1,
+        BROWSER_MAX_CONCURRENCY_MAX,
+        DEFAULT_BROWSER_MAX_CONCURRENCY,
+        &mut issues,
+    );
+
+    if !issues.is_empty() {
+        return Err(ApiError::bad_request(format_server_runtime_issues(&issues)));
+    }
+
+    Ok(Some(CanvasOptions {
+        max_instances,
+        max_width,
+        max_height,
+        max_ops_per_call,
+        max_scene_ops,
+        max_scene_bytes,
+        max_bytes,
+        executable,
+        endpoint,
+        headless,
+        max_concurrency,
+        allow_private_hosts,
+        allowed_hosts,
+    }))
 }

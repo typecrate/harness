@@ -87,8 +87,8 @@ pub const MAX_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 /// The provider key set, in the documented preference order
 /// (`harnesses/websearch.ts:33` `WEBSEARCH_ENVIRONMENT`).
 pub const SEARCH_ENVIRONMENT: [&str; 3] = ["EXA_API_KEY", "TAVILY_API_KEY", "LINKUP_API_KEY"];
-/// The search row's hint when no key exists (`harnesses/websearch.ts:38`).
-pub const WEBSEARCH_UNCONFIGURED_HINT: &str = "Web search is not configured on this server. Set EXA_API_KEY, TAVILY_API_KEY or LINKUP_API_KEY in packages/underload/harness/.env (or the process environment) and restart the harness server.";
+/// The invocation-time dependency answer when search is enabled but no provider key exists.
+pub const WEBSEARCH_UNCONFIGURED_HINT: &str = "Web search has no provider key. Set EXA_API_KEY, TAVILY_API_KEY, or LINKUP_API_KEY in packages/typecrate/harness/.env (or the process environment), then restart the harness server.";
 
 /// The credentials a web capability may use, resolved ONCE when the registry is built
 /// (`harnesses/websearch.ts:63-69` reads the environment at catalogue-construction time,
@@ -2856,8 +2856,8 @@ fn fit_to_delivery_budget(result: Value) -> Value {
 ///
 /// # Errors
 ///
-/// The unconfigured hint when no key exists, a validation refusal, or one of the reference's
-/// fixed provider sentences.
+/// The provider-key dependency instruction when no key exists, a validation refusal, or one of the
+/// reference's fixed provider sentences.
 pub(crate) async fn search(
     client: &reqwest::Client,
     arguments: &Value,

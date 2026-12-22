@@ -465,6 +465,48 @@ pub async fn post_session_tool_execution(ctx: &mut Ctx) -> ApiResult {
         store.tool_ctx(state, &name, parameters, &ids::new_request_id())
     };
 
+    // THE MACHINE CHANNEL (T28/W14a — `toolText`'s API contract): `knowledge` is this crate's
+    // one `toolText` tool, and the manual response keeps the FULL engine result (TS's
+    // `successfulToolResult` bounds the tool's actual value; the transcript's prose is the
+    // projection side the model path pays). The dispatch arm serves the model path, so this
+    // route reads the door directly — the same gates the arm would run (a Manual call passes
+    // the launch gates, the row has no required property, and the door owns its own unwrap and
+    // `expects` ceiling) — and the measured span stays this route's own.
+    if name == crate::tools::knowledge::NAME {
+        let duration_ms = now_millis().saturating_sub(started);
+
+        return Ok(api::json(
+            200,
+            match crate::tools::knowledge::manual(&call, &call.arguments) {
+                Ok(machine) => {
+                    let mut map = Map::new();
+
+                    map.insert("ok".to_owned(), json!(true));
+                    map.insert("result".to_owned(), machine);
+                    map.insert("duration_ms".to_owned(), json!(duration_ms));
+
+                    Value::Object(map)
+                }
+                Err(failure) => {
+                    let message = failure.message().trim().to_string();
+
+                    serde_json::to_value(contract::ToolCallFailure {
+                        ok: false,
+                        error: contract::HarnessErrorInfo {
+                            message: if message.is_empty() {
+                                format!("Tool \"{name}\" failed.")
+                            } else {
+                                message
+                            },
+                        },
+                        duration_ms,
+                    })
+                    .unwrap_or(Value::Null)
+                }
+            },
+        ));
+    }
+
     let outcome = ctx.runtime.tools.execute(call).await;
     let duration_ms = now_millis().saturating_sub(started);
 

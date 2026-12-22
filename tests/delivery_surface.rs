@@ -1246,12 +1246,11 @@ async fn the_manifest_subcommand_writes_the_table_the_router_mounts() {
     let text = fs::read_to_string(&out).expect("the file was written");
     let parsed: Value = serde_json::from_str(&text).expect("the manifest is JSON");
 
-    // The counts are the dispatcher's own, from the table `src/api/mod.rs` owns. They stay 52/74
-    // after W1: the TypeScript contract grew to 53/75 with the regenerate SSE operation, which this
-    // crate deliberately does not mount (it needs a live agent fork and a provider stream; see
-    // tests/routes.rs, which pins that one held-back row explicitly).
-    assert_eq!(parsed["counts"]["templates"], Value::Number(52.into()));
-    assert_eq!(parsed["counts"]["operations"], Value::Number(74.into()));
+    // The counts are the dispatcher's own, from the table `src/api/mod.rs` owns. T27 mounted the
+    // last three held-back operations (regenerate, sample, sample/stream), so the manifest and the
+    // TypeScript contract now agree at 55/77 - tests/routes.rs pins the held-back set EMPTY.
+    assert_eq!(parsed["counts"]["templates"], Value::Number(55.into()));
+    assert_eq!(parsed["counts"]["operations"], Value::Number(77.into()));
     assert_eq!(parsed["api_root"], Value::String("/v1/harness".to_owned()));
     assert_eq!(
         parsed["version"],
@@ -1307,7 +1306,7 @@ async fn the_manifest_subcommand_writes_the_table_the_router_mounts() {
     assert_eq!(
         serde_json::from_str::<Value>(&String::from_utf8_lossy(&stdout_form.stdout))
             .expect("stdout carries the same document")["counts"]["templates"],
-        Value::Number(52.into())
+        Value::Number(55.into())
     );
 
     // And the library's own document is the one the bin wrote: no second table anywhere.

@@ -889,7 +889,10 @@ fn transcript_entry_of_reasoning(messages: &[HarnessMessage], text: &str) -> Opt
 /// is the ONLY stored value and switching a unit back on REMOVES the key. Writing `included: true` would
 /// put a value on the wire that the snapshot reader drops, and a document diff would show a change that
 /// never happened.
-fn messages_with_unit_inclusion(
+// `pub(crate)` since W12a: the production `TurnControls` inclusion writes
+// (`store/plugin_runtime.rs`) reuse this core - the plugin write is the same one-flag copy the
+// block route runs, addressed by entry (R8: a unit list of ONE index) instead of by block join.
+pub(crate) fn messages_with_unit_inclusion(
     messages: &[HarnessMessage],
     unit: &[usize],
     included: bool,
@@ -922,7 +925,9 @@ fn messages_with_unit_inclusion(
 /// NOTHING cascades here, unlike the unit write: the flag lands on the one assistant entry, its
 /// `reasoning` text is never touched, and its `included` axis is never touched - the entry keeps
 /// travelling, only its thinking stops riding.
-fn messages_with_reasoning_inclusion(
+// `pub(crate)` since W12a, for the same reason as `messages_with_unit_inclusion` above: the
+// plugin's `set_reasoning_included` is this copy with a resolved entry index.
+pub(crate) fn messages_with_reasoning_inclusion(
     messages: &[HarnessMessage],
     entry: usize,
     included: bool,

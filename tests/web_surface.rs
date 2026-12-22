@@ -36,6 +36,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -281,6 +283,10 @@ async fn call(
 ) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            agent: Default::default(),
+            thread_id: String::new(),
+            run_depth: 0,
+            agent_runs: None,
             name: name.to_owned(),
             arguments,
             call_id: format!("call-{name}"),
@@ -290,9 +296,12 @@ async fn call(
             policy: ToolPolicy::default(),
             action_host: None,
             task_host: None,
+            browser: None,
             ledger: None,
             origin: ToolCallOrigin::Manual,
             discovery: None,
+            delegation: None,
+            run_scope: String::new(),
         })
         .await
 }
@@ -543,6 +552,54 @@ async fn a_download_reports_a_summary_and_carries_the_bytes_as_media() {
         committed <= MODEL_TOOL_RESULT_BUDGET_BYTES / 8,
         "the summary is a report, not the payload: {committed} bytes"
     );
+    server.abort();
+}
+
+/// THE P0 REGRESSION AT THE BOUNDARY (spec `2026-11-28-screenshot-tool.md` §2/§9): a 5 MiB
+/// download - inside the download profile's 80 MiB per-message grouping figure, so the wire
+/// flushes it as ONE synthetic user message - delivers its bytes on the outcome's
+/// `attachments`, the transcript/model channel, while the summary and the event descriptor stay
+/// byte-free exactly as before.
+#[tokio::test]
+async fn a_five_mebibyte_download_delivers_its_bytes_on_the_outcome() {
+    let body = "x".repeat(5 * 1024 * 1024);
+    let (base, _seen, server) = stub_origin(|_base| {
+        vec![Reply::text(
+            &[
+                ("content-type", "image/png"),
+                ("content-length", &body.len().to_string()),
+            ],
+            &body,
+        )]
+    })
+    .await;
+    let fixture = Fixture::new("download-five-meb");
+
+    let outcome = call(
+        &registry(download_keys(&base), Some(&fixture.sessions_root())),
+        "download",
+        json!({ "url": public_url(&base, "/big.png") }),
+        Some("session-1"),
+    )
+    .await;
+
+    assert!(outcome.ok, "{:?}", outcome.error);
+
+    // The bytes: one attachment, the reference's deterministic id, the decoded size, and the
+    // canonical base64 of EXACTLY the transferred body.
+    assert_eq!(outcome.attachments.len(), 1);
+    assert_eq!(outcome.attachments[0].id, "dl-1");
+    assert_eq!(outcome.attachments[0].size, 5 * 1024 * 1024);
+    assert_eq!(outcome.attachments[0].data, BASE64.encode(body.as_bytes()));
+
+    // The descriptor channel is unchanged: identity, kind, name, MIME and size - byte-free.
+    let media = outcome.media.as_ref().expect("the attachment descriptor");
+
+    assert_eq!(media[0]["id"], json!("dl-1"));
+    assert_eq!(media[0]["kind"], json!("image"));
+    assert_eq!(media[0]["size"], json!(5 * 1024 * 1024));
+    assert!(media[0].get("data").is_none());
+
     server.abort();
 }
 

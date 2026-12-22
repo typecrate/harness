@@ -246,6 +246,7 @@ impl ToolRuntime for Runtime {
                 content: ctx.name,
                 panels: None,
                 media: None,
+                attachments: Vec::new(),
                 error: None,
                 duration_ms: 0,
             }
@@ -348,14 +349,29 @@ impl Fixture {
             Some(Arc::new(StoreTaskHost::new())),
         )
     }
+}
 
-    /// The durable document's path, for the tests that edit what the next boot will read.
-    fn document(&self, store: &Store) -> PathBuf {
-        store
-            .config()
-            .state_dir()
-            .join(persistence::HARNESS_DATABASE_FILE)
+/// The durable tree as TEXT: `index.json` plus every `session.json` shard, concatenated. A test
+/// that asserts what the bytes say (a credential never entering the tree) reads the tree rather
+/// than making another round trip, because the point is that the bytes landed.
+fn durable_text(fixture: &Fixture) -> String {
+    let mut text = std::fs::read_to_string(persistence::index_file_path(&fixture.directory))
+        .expect("the index is text");
+
+    let sessions = persistence::sessions_dir(&fixture.directory);
+
+    if let Ok(entries) = std::fs::read_dir(&sessions) {
+        for entry in entries.flatten() {
+            let file = entry.path().join(persistence::HARNESS_SESSION_FILE);
+
+            if let Ok(shard) = std::fs::read_to_string(&file) {
+                text.push('\n');
+                text.push_str(&shard);
+            }
+        }
     }
+
+    text
 }
 
 impl Drop for Fixture {
@@ -769,30 +785,9 @@ async fn a_running_turn_is_repaired_into_an_error_row_on_restart() {
 
     // Edit what the next boot will read: the turn is `running`, its session says the same, and one
     // tool call never got a result. This is exactly the state a killed process leaves behind.
-    let path = fixture.document(&typecrate_harness::store::Store::open(
-        StoreConfig::at(&fixture.directory),
-        HarnessRuntimeSettings {
-            base_url: "http://localhost:8800/providers/private/v1".to_owned(),
-            api_key: String::new(),
-            model: "merge/ds4-flash".to_owned(),
-        },
-        Arc::new(AgentCatalogue::builtin()),
-        Arc::new(Runtime),
-        Arc::new(Executor::new(Vec::new())),
-        Arc::new(FoldFactory),
-        Arc::new(HarnessRegistry::shipped(
-            &HarnessRuntimeSettings {
-                base_url: "http://localhost:8800/providers/private/v1".to_owned(),
-                api_key: String::new(),
-                model: "merge/ds4-flash".to_owned(),
-            },
-            Vec::new(),
-        )),
-        Arc::new(EventHub::new()),
-        Some(Arc::new(StoreTaskHost::new())),
-    ));
-    let mut database =
-        persistence::read_harness_database_file(&path).expect("the document reads back");
+    let mut database = persistence::read_harness_database(&fixture.directory)
+        .expect("the document reads back")
+        .expect("a document was written");
     {
         let record = database
             .sessions
@@ -863,6 +858,269 @@ async fn a_running_turn_is_repaired_into_an_error_row_on_restart() {
     assert_eq!(page.items[0].thread_count, 1);
 }
 
+/// THE RESTORE-PATH RESIDUAL AT THE BOOT DOOR: `tolerateThreadTranscripts`
+/// (`sessions.ts:4690-4733`) runs the shared reader's attachment leg (`core/snapshot.ts:859-871`)
+/// over every restored transcript - tool media on the DOWNLOAD profile - and a thread whose media
+/// breaks it keeps its roster entry, becomes the unreadable placeholder, and records the raw
+/// stored value plus the refusal in `invalidThreads`. A restart must not restore bytes the wire
+/// would refuse.
+#[tokio::test]
+async fn a_restart_marks_a_thread_whose_tool_media_breaks_the_download_profile_unreadable() {
+    let fixture = Fixture::new("tool-media-restore");
+    let first = fixture.open(vec![Scripted::new("settled", 1, 1)], "");
+    let id = session(&first, None).await;
+    let thread = host_thread(&first, &id).await;
+    drop(first);
+
+    // Edit what the next boot will read: the conversation's transcript is ONE tool message
+    // carrying five structurally valid attachments - each passes the grammar leg, and the
+    // download profile's COUNT gate is what refuses the list.
+    let mut database = persistence::read_harness_database(&fixture.directory)
+        .expect("the document reads back")
+        .expect("a document was written");
+    let attachments: Vec<Value> = (1..=5)
+        .map(|index| {
+            json!({
+                "id": format!("att-{index}"),
+                "kind": "image",
+                "marker": format!("[Image {index}]"),
+                "name": "shot.png",
+                "mime": "image/png",
+                "size": 8,
+                "data": "iVBORw0KGgo=",
+            })
+        })
+        .collect();
+    let messages = json!([{
+        "role": "tool",
+        "content": "saved",
+        "toolCallId": "call-1",
+        "name": "download",
+        "attachments": attachments,
+    }]);
+
+    {
+        let record = database
+            .sessions
+            .iter_mut()
+            .find(|record| record.id == id)
+            .expect("the session is in the document");
+        let thread_entry = record
+            .core
+            .get_mut("threads")
+            .and_then(Value::as_array_mut)
+            .and_then(|threads| {
+                threads
+                    .iter_mut()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some(thread.as_str()))
+            })
+            .expect("the conversation is in the document");
+
+        thread_entry["messages"] = messages.clone();
+    }
+    persistence::write_harness_database(&fixture.directory, &database, "restored-by-test")
+        .expect("the edited document is durable");
+
+    // Boot on top of it.
+    let second = fixture.open(Vec::new(), "");
+    let refusal = format!(
+        "thread \"{thread}\" messages[0].attachments attachments may contain at most 4 entries; received 5."
+    );
+    let (placeholder, invalid) = {
+        let inner = second.lock();
+        let state = inner.session(&id).expect("the session booted");
+
+        assert!(state.transcript_is_unreadable(&thread));
+
+        (
+            state
+                .transcript_messages(&thread)
+                .expect("the conversation"),
+            state
+                .invalid_threads
+                .get(&thread)
+                .cloned()
+                .expect("the refusal is recorded"),
+        )
+    };
+
+    // The thread survives its roster entry as the placeholder, carrying the reader's own
+    // sentence: entry label, the field, then the validator's detail.
+    assert_eq!(placeholder.len(), 1);
+    match &placeholder[0] {
+        HarnessMessage::System { content, .. } => {
+            assert_eq!(
+                content.as_str(),
+                format!("[transcript unreadable: {refusal}]")
+            )
+        }
+        other => panic!("the placeholder is a system entry, got {other:?}"),
+    }
+    assert_eq!(invalid.error, refusal);
+    // The RAW document is kept exactly as stored, so the editor shows what the user wrote.
+    assert_eq!(invalid.messages, messages);
+}
+
+/// T28/W14a — TS `mergeInvalidTranscripts`'s DROP leg (`sessions.ts:4760-4805`): a persisted
+/// `invalidThreads` entry survives a restart only while its conversation is STILL unreadable.
+/// A thread the operator REPAIRED by hand (valid transcript, not the placeholder) loses its
+/// stale raw entry, and an entry whose conversation the document no longer carries is dropped
+/// with it — the overwrite-by-id restore kept both forever, and the editor then showed the
+/// user the broken text of a transcript they had already fixed.
+#[tokio::test]
+async fn a_repair_or_an_orphan_drops_the_persisted_invalid_entry_at_the_next_boot() {
+    let fixture = Fixture::new("invalid-drop-on-repair");
+    let first = fixture.open(vec![Scripted::new("settled", 1, 1)], "");
+    let id = session(&first, None).await;
+    let thread = host_thread(&first, &id).await;
+    drop(first);
+
+    let refusal = format!(
+        "thread \"{thread}\" messages[0].attachments attachments may contain at most 4 entries; received 5."
+    );
+    let attachments: Vec<Value> = (1..=5)
+        .map(|index| {
+            json!({
+                "id": format!("att-{index}"),
+                "kind": "image",
+                "marker": format!("[Image {index}]"),
+                "name": "shot.png",
+                "mime": "image/png",
+                "size": 8,
+                "data": "iVBORw0KGgo=",
+            })
+        })
+        .collect();
+    let broken = json!([{
+        "role": "tool",
+        "content": "saved",
+        "toolCallId": "call-1",
+        "name": "download",
+        "attachments": attachments,
+    }]);
+
+    // The document carries BOTH carriers of one unreadable conversation — the raw transcript
+    // in the thread row AND the recorded entries (the real one plus an orphan for a
+    // conversation the roster no longer holds).
+    {
+        let mut database = persistence::read_harness_database(&fixture.directory)
+            .expect("the document reads back")
+            .expect("a document was written");
+        let record = database
+            .sessions
+            .iter_mut()
+            .find(|record| record.id == id)
+            .expect("the session is in the document");
+        let thread_entry = record
+            .core
+            .get_mut("threads")
+            .and_then(Value::as_array_mut)
+            .and_then(|threads| {
+                threads
+                    .iter_mut()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some(thread.as_str()))
+            })
+            .expect("the conversation is in the document");
+
+        thread_entry["messages"] = broken.clone();
+
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            thread.clone(),
+            persistence::HarnessInvalidThreadRecord {
+                error: refusal.clone(),
+                messages: broken.clone(),
+                label: None,
+                agent: Some("instruct".to_owned()),
+                extra: serde_json::Map::new(),
+            },
+        );
+        entries.insert(
+            "thread-999".to_owned(),
+            persistence::HarnessInvalidThreadRecord {
+                error: "thread \"thread-999\" messages is not a transcript.".to_owned(),
+                messages: json!("the orphan's raw value"),
+                label: None,
+                agent: None,
+                extra: serde_json::Map::new(),
+            },
+        );
+        record.invalid_threads = Some(entries);
+
+        persistence::write_harness_database(&fixture.directory, &database, "restored-by-test")
+            .expect("the edited document is durable");
+    }
+
+    // Boot 2: the conversation is STILL broken, so its entry stands (re-captured, raw value
+    // intact); the orphan — a conversation the roster no longer carries — is dropped HERE,
+    // the first boot that can tell.
+    let second = fixture.open(Vec::new(), "");
+    {
+        let inner = second.lock();
+        let state = inner.session(&id).expect("the session booted");
+
+        assert!(state.transcript_is_unreadable(&thread));
+        assert_eq!(
+            state.invalid_threads.len(),
+            1,
+            "the orphan is gone at the first boot"
+        );
+        assert!(state.invalid_threads.contains_key(&thread));
+        assert_eq!(state.invalid_threads[&thread].messages, broken);
+    }
+    drop(second);
+
+    // The operator REPAIRS the transcript by hand: a valid document transcript, the recorded
+    // entries untouched (the shape a hand edit leaves behind).
+    {
+        let mut database = persistence::read_harness_database(&fixture.directory)
+            .expect("the document reads back")
+            .expect("a document was written");
+        let record = database
+            .sessions
+            .iter_mut()
+            .find(|record| record.id == id)
+            .expect("the session is in the document");
+        let thread_entry = record
+            .core
+            .get_mut("threads")
+            .and_then(Value::as_array_mut)
+            .and_then(|threads| {
+                threads
+                    .iter_mut()
+                    .find(|entry| entry.get("id").and_then(Value::as_str) == Some(thread.as_str()))
+            })
+            .expect("the conversation is in the document");
+
+        thread_entry["messages"] = json!([{ "role": "user", "content": "repaired by hand" }]);
+
+        persistence::write_harness_database(&fixture.directory, &database, "restored-by-test")
+            .expect("the repaired document is durable");
+    }
+
+    // Boot 3: the repair drops the stale raw entry — the transcript is valid and NOT the
+    // placeholder, so the recorded value is no longer what the conversation says.
+    let third = fixture.open(Vec::new(), "");
+    {
+        let inner = third.lock();
+        let state = inner.session(&id).expect("the session booted");
+
+        assert!(
+            state.invalid_threads.is_empty(),
+            "the repaired conversation drops its stale entry"
+        );
+
+        let repaired = state
+            .transcript_messages(&thread)
+            .expect("the conversation");
+        assert_eq!(repaired.len(), 1);
+        match &repaired[0] {
+            HarnessMessage::User { content, .. } => assert_eq!(content, "repaired by hand"),
+            other => panic!("the repaired transcript is the user's own entry, got {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_provider_credential_is_never_persisted() {
     let fixture = Fixture::new("credential");
@@ -884,7 +1142,7 @@ async fn the_provider_credential_is_never_persisted() {
 
     // The document on disk has no key field at all - `HarnessSessionSettingsRecord` has no such
     // member, and a document that grows one is REFUSED (`persistence.ts:889-893`).
-    let text = std::fs::read_to_string(fixture.document(&first)).expect("the document is text");
+    let text = durable_text(&fixture);
     assert!(
         !text.contains("server-key-that-must-not-hit-disk"),
         "the credential never enters the durable document"
@@ -999,9 +1257,10 @@ fn session_plugin_value(store: &Store, id: &str, plugin: &str, key: &str) -> Val
 /// Replaces ONE session record's `pluginSettings` member in the durable document and writes it back,
 /// which is how a test becomes the thing the next boot reads. Everything else in the document is the
 /// bytes the previous boot produced, so the case under test is the only variable.
-fn restamp_slot(fixture: &Fixture, store: &Store, id: &str, slot: Option<Value>) {
-    let mut database = persistence::read_harness_database_file(&fixture.document(store))
-        .expect("the document reads back");
+fn restamp_slot(fixture: &Fixture, id: &str, slot: Option<Value>) {
+    let mut database = persistence::read_harness_database(&fixture.directory)
+        .expect("the document reads back")
+        .expect("a document was written");
     let record = database
         .sessions
         .iter_mut()
@@ -1016,13 +1275,9 @@ fn restamp_slot(fixture: &Fixture, store: &Store, id: &str, slot: Option<Value>)
 
 /// The `pluginSettings` member one session record carries on DISK, after the next boot wrote it.
 fn persisted_slot(store: &Store, id: &str) -> Option<Value> {
-    let path = store
-        .config()
-        .state_dir()
-        .join(persistence::HARNESS_DATABASE_FILE);
-
-    persistence::read_harness_database_file(&path)
+    persistence::read_harness_database(&store.config().root)
         .expect("the document is readable")
+        .expect("the tree exists")
         .sessions
         .into_iter()
         .find(|record| record.id == id)
@@ -1088,7 +1343,7 @@ async fn a_malformed_session_plugin_slot_costs_the_slot_and_nothing_else() {
         ),
     ] {
         let editor = fixture.open(Vec::new(), "");
-        restamp_slot(&fixture, &editor, &id, Some(submitted));
+        restamp_slot(&fixture, &id, Some(submitted));
         drop(editor);
 
         let booted = fixture.open(Vec::new(), "");
@@ -1178,8 +1433,9 @@ async fn a_record_without_the_plugin_slot_boots_empty_and_gains_it_on_the_first_
     // load rather than a refusal, so an upgrade needs no migration step.
     let editor = fixture.open(Vec::new(), "");
     {
-        let mut database = persistence::read_harness_database_file(&fixture.document(&editor))
-            .expect("the document reads back");
+        let mut database = persistence::read_harness_database(&fixture.directory)
+            .expect("the document reads back")
+            .expect("a document was written");
         for record in &mut database.sessions {
             record.plugin_settings = None;
         }

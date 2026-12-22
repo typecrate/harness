@@ -1,27 +1,23 @@
-//! The route table, pinned against the TypeScript contract (T9).
+//! The route table, pinned against the TypeScript contract (T9; the held-back set closed by T27).
 //!
-//! `crate::api::ROUTES` is the HTTP surface of this build: **52 generated templates and 74
+//! `crate::api::ROUTES` is the HTTP surface of this build: **55 generated templates and 77
 //! operations**. The session plugin trio that used to be held back closed as of C3 (the per-session
-//! settings store is `Store::session_plugin_rows` and friends in `src/store/mod.rs`).
+//! settings store is `Store::session_plugin_rows` and friends in `src/store/mod.rs`), and T27
+//! closed the LAST three - the Host EXTENSIONS this file used to pin as held:
 //!
-//! THREE operations the TypeScript contract declares are deliberately NOT mounted by this build, so
-//! `ROUTES` stays at 52/74 while the contract source of record is 55/77. All are Host EXTENSIONS -
-//! routes that need a provider/agent runtime this crate does not own - and the last test below pins
-//! exactly those three held-back `(template, POST)` rows, in contract order:
-//!
-//! * `POST /v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate` (W1, 2026-12-06): forks
-//!   a live agent and streams a provider generation over SSE.
-//! * `POST /v1/harness/sessions/{session_id}/sample` (R4) - `sessionsBySessionIdSample`: runs a
-//!   write-free completion against an existing conversation's history, with no engine here to run it.
-//!   It is a TypeScript host extension (JSON in, JSON out, no revision) and is NOT part of the
-//!   currently mounted Rust contract; no Rust sample engine is introduced alongside this pin.
+//! * `POST /v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate` (W1, 2026-12-06):
+//!   mounts as `api::regenerate::post_thread_regenerate` - a preview generation over the crate's own
+//!   turn engine (`store/turns.rs` `preview_turn_input`) plus the SSE writer (`api/mod.rs`
+//!   `SseStream`), ending in the guarded single-entry write (`replace_thread_transcript_entry`).
+//! * `POST /v1/harness/sessions/{session_id}/sample` (R4) - `sessionsBySessionIdSample`: the
+//!   write-free JSON sample (`api::sample::post_session_sample`), running a real turn over the
+//!   conversation's history through the same preview seam.
 //! * `POST /v1/harness/sessions/{session_id}/sample/stream` (R4, `harness-api.ts:101`) -
-//!   `sessionsBySessionIdSampleStream`: the SSE arm of the same write-free sample
-//!   (`SampleStreamFrame`), needing the same provider stream and likewise held back here.
+//!   `sessionsBySessionIdSampleStream`: the SSE arm of the same sample (`SampleStreamFrame`).
 //!
-//! The three held-back rows are listed in contract order and every other template and operation is
-//! still mounted in `ROUTES`; the gap assertion is a checked fact: dropping any row from the
-//! expected list fails the same test a new contract route would.
+//! The held-back set is now EMPTY: every template and operation of the contract is mounted in
+//! `ROUTES`, and the last test below re-reads both TypeScript files and pins exactly that - a new
+//! contract route (or a gap that reopens) still fails it.
 //!
 //! Every number and every path below is copied from the TypeScript source of record
 //! (`packages/underload/harness/src/engine/shared/harness-api.ts:54`, the `HARNESS_PATH_TEMPLATES`
@@ -41,8 +37,8 @@ use std::collections::BTreeSet;
 use typecrate_harness::api::ROUTES;
 use typecrate_harness::contract;
 
-/// The 52 `(route id, template)` pairs of `HARNESS_PATH_TEMPLATES`
-/// (`shared/harness-api.ts:54-104`), in the order the generated table lists them. The order is part
+/// The 55 `(route id, template)` pairs of `HARNESS_PATH_TEMPLATES`
+/// (`shared/harness-api.ts:54-108`), in the order the generated table lists them. The order is part
 /// of the contract, so the expected value is an ORDERED list and the comparison is positional.
 ///
 /// `plugins` and `pluginsByPluginId` are the T10 uplift: the Harness Plugin System's two routes,
@@ -53,7 +49,11 @@ use typecrate_harness::contract;
 /// `sessionsBySessionIdToolsByToolIdExecutions` and before `sessionsBySessionIdThreads`. They sit in
 /// that exact position in `ROUTES` for the same reason `matchRoute` uses it - template order is the
 /// tie-break, so a session route moved past a more specific one is a different router.
-const EXPECTED_TEMPLATES: [(&str, &str); 52] = [
+///
+/// The last three - regenerate, sample and its stream arm - are the T27 uplift, at the contract's
+/// own position (`harness-api.ts:99-101`): between `sessionsBySessionIdThreadsByThreadIdTranscriptDocument`
+/// and `sessionsBySessionIdTurns`.
+const EXPECTED_TEMPLATES: [(&str, &str); 55] = [
     ("root", "/v1/harness"),
     ("health", "/v1/harness/health"),
     ("config", "/v1/harness/config"),
@@ -193,6 +193,20 @@ const EXPECTED_TEMPLATES: [(&str, &str); 52] = [
         "sessionsBySessionIdThreadsByThreadIdTranscriptDocument",
         "/v1/harness/sessions/{session_id}/threads/{thread_id}/transcript/document",
     ),
+    // T27: the three Host-extension routes, at the contract's position
+    // (`harness-api.ts:99-101` - after the transcript-document read, before the turns roster).
+    (
+        "sessionsBySessionIdThreadsByThreadIdRegenerate",
+        "/v1/harness/sessions/{session_id}/threads/{thread_id}/regenerate",
+    ),
+    (
+        "sessionsBySessionIdSample",
+        "/v1/harness/sessions/{session_id}/sample",
+    ),
+    (
+        "sessionsBySessionIdSampleStream",
+        "/v1/harness/sessions/{session_id}/sample/stream",
+    ),
     (
         "sessionsBySessionIdTurns",
         "/v1/harness/sessions/{session_id}/turns",
@@ -224,7 +238,7 @@ const EXPECTED_TEMPLATES: [(&str, &str); 52] = [
     ("stream", "/v1/harness/stream"),
 ];
 
-/// The 74 operations counted BY VERB, i.e. the row a reader should be able to check against the
+/// The 77 operations counted BY VERB, i.e. the row a reader should be able to check against the
 /// TypeScript table without re-deriving it: `Object.keys(table)` of every route is what the 405
 /// sentence prints (`api.ts:4007`), so the per-verb totals are wire-visible facts. The plugin pair
 /// is the T10 uplift: one more GET (the catalogue) and one more PATCH (the settings write). The
@@ -232,10 +246,11 @@ const EXPECTED_TEMPLATES: [(&str, &str); 52] = [
 /// `PATCH /tools/{tool_id}` plus `PATCH .../blocks/{block_id}` writes (two more PATCHes). The C3
 /// uplift is the SESSION plugin trio: `GET .../sessions/{id}/plugins` and
 /// `GET .../sessions/{id}/plugins/{plugin_id}` (two more GETs) and
-/// `PATCH .../sessions/{id}/plugins/{plugin_id}` (one more PATCH), which closes the gap.
+/// `PATCH .../sessions/{id}/plugins/{plugin_id}` (one more PATCH), which closes the gap. The T27
+/// uplift is the three extension POSTs: regenerate, sample and its stream arm (three more POSTs).
 const OPERATIONS_BY_METHOD: [(&str, usize); 5] = [
     ("GET", 42),
-    ("POST", 14),
+    ("POST", 17),
     ("PATCH", 11),
     ("DELETE", 6),
     ("PUT", 1),
@@ -243,13 +258,13 @@ const OPERATIONS_BY_METHOD: [(&str, usize); 5] = [
 
 /// 1. Every generated template is present, with the contract's id, at the contract's position.
 #[test]
-fn the_table_carries_the_52_contract_templates_in_the_contracts_order() {
+fn the_table_carries_the_55_contract_templates_in_the_contracts_order() {
     let actual: Vec<(&str, &str)> = ROUTES
         .iter()
         .map(|route| (route.id, route.template))
         .collect();
 
-    assert_eq!(ROUTES.len(), 52, "the contract has 52 path templates");
+    assert_eq!(ROUTES.len(), 55, "the contract has 55 path templates");
     assert_eq!(actual.len(), EXPECTED_TEMPLATES.len());
 
     // Positional: a reordered table is a different router, not an equivalent one.
@@ -264,7 +279,7 @@ fn the_table_carries_the_52_contract_templates_in_the_contracts_order() {
 
 /// 2. The operation count and its per-verb split, exactly as the TypeScript table adds up.
 #[test]
-fn the_table_declares_seventy_four_operations_with_the_contracts_verb_split() {
+fn the_table_declares_seventy_seven_operations_with_the_contracts_verb_split() {
     let mut per_method: BTreeMap<&str, usize> = BTreeMap::new();
 
     for route in ROUTES.iter() {
@@ -275,7 +290,7 @@ fn the_table_declares_seventy_four_operations_with_the_contracts_verb_split() {
 
     let total: usize = per_method.values().sum();
 
-    assert_eq!(total, 74, "the contract declares 74 operations");
+    assert_eq!(total, 77, "the contract declares 77 operations");
 
     // Exactly the five verbs the contract's `MethodTable` allows (`api.ts:3923`).
     let verbs: Vec<&&str> = per_method.keys().collect();
@@ -297,10 +312,10 @@ fn the_table_declares_seventy_four_operations_with_the_contracts_verb_split() {
     // the table without this line moving too.
     let declared: usize = ROUTES.iter().map(|route| route.operations.len()).sum();
 
-    assert_eq!(declared, 74);
+    assert_eq!(declared, 77);
 }
 
-/// 3. All 74 operations are reachable from the table, each exactly once: no variant is dead, no
+/// 3. All 77 operations are reachable from the table, each exactly once: no variant is dead, no
 ///    variant is mounted twice, and no `(path, method)` pair is declared twice.
 #[test]
 fn every_operation_is_reachable_from_the_table_exactly_once() {
@@ -335,15 +350,15 @@ fn every_operation_is_reachable_from_the_table_exactly_once() {
 
     assert_eq!(
         names.len(),
-        74,
-        "the table must reach 74 distinct operations"
+        77,
+        "the table must reach 77 distinct operations"
     );
-    assert_eq!(mentions, 74, "and reach each of them exactly once");
-    assert_eq!(mounts.len(), 74, "no path is mounted twice for one verb");
+    assert_eq!(mentions, 77, "and reach each of them exactly once");
+    assert_eq!(mounts.len(), 77, "no path is mounted twice for one verb");
     assert_eq!(
         ids.len(),
-        52,
-        "and the 52 template ids are all different (a duplicate id would shadow a route)"
+        55,
+        "and the 55 template ids are all different (a duplicate id would shadow a route)"
     );
 }
 
@@ -426,10 +441,10 @@ fn every_template_is_mount_relative_with_snake_case_parameters() {
     }
 }
 
-/// 6. The operation enum's variant names are pinned as a set, so "74 variants" is a checkable
+/// 6. The operation enum's variant names are pinned as a set, so "77 variants" is a checkable
 ///    statement rather than a comment. One variant per operation, and no variant without an operation.
 #[test]
-fn the_seventy_four_operation_names_are_the_ones_the_contract_describes() {
+fn the_seventy_seven_operation_names_are_the_ones_the_contract_describes() {
     let expected: BTreeSet<String> = [
         // host: root / health / config
         "GetRoot",
@@ -506,11 +521,16 @@ fn the_seventy_four_operation_names_are_the_ones_the_contract_describes() {
         "DeleteSessionThread",
         "PostThreadCancel",
         "PostThreadResume",
+        // T27: the one REST route that streams (W1's regenerate).
+        "PostThreadRegenerate",
         // transcripts
         "GetTranscriptMetadata",
         "PutTranscript",
         "GetTranscriptMessages",
         "GetTranscriptDocument",
+        // T27: the two no-write sample routes (R4).
+        "PostSessionSample",
+        "PostSessionSampleStream",
         // turns
         "GetSessionTurns",
         "GetSessionTurn",
@@ -533,7 +553,7 @@ fn the_seventy_four_operation_names_are_the_ones_the_contract_describes() {
         .map(|(_, operation)| format!("{operation:?}"))
         .collect();
 
-    assert_eq!(expected.len(), 74);
+    assert_eq!(expected.len(), 77);
     assert_eq!(
         mounted, expected,
         "the table must reach exactly the operations the contract describes"
@@ -546,7 +566,7 @@ fn the_seventy_four_operation_names_are_the_ones_the_contract_describes() {
         .flat_map(|route| route.operations.iter())
         .count();
 
-    assert_eq!(one_operation_per_name, 74);
+    assert_eq!(one_operation_per_name, 77);
 }
 
 // ---------------------------------------------------------------------------
@@ -664,17 +684,14 @@ fn contract_operations() -> Vec<(String, String)> {
     rows
 }
 
-/// 7. The contract, re-read: this build mounts every contract template under the contract's id, and
-///    holds back EXACTLY the three Host-extension operations (W1 regenerate, R4 sample and its
-///    sample/stream SSE arm). The session plugin trio closed when the per-session settings store
-///    landed (`src/store/mod.rs` `session_plugin_rows` and friends). Regenerate needs a live agent
-///    fork and a provider stream; sample and its stream arm need a provider completion over the
-///    conversation's history. Neither runtime exists in this crate, so all three stay explicit gaps -
-///    a TypeScript host extension surface rather than part of the currently mounted Rust contract.
-///    Both lists below name them exactly, so a NEW contract route (or a gap that reopens) still
-///    fails here.
+/// 7. The contract, re-read: this build mounts EVERY contract template under the contract's id.
+///    The held-back set is EMPTY - the session plugin trio closed with the per-session settings
+///    store, and T27 closed the last three Host extensions (W1 regenerate, R4 sample and its
+///    sample/stream SSE arm) with the crate's own turn engine (the preview-run seam in
+///    `store/turns.rs`) and the SSE writer in `api/mod.rs`. Both lists below are the EMPTY set, so
+///    a NEW contract route (or a gap that reopens) still fails here.
 #[test]
-fn this_build_mounts_every_contract_operation_except_the_held_back_extension_routes() {
+fn this_build_mounts_every_contract_operation() {
     let templates = contract_templates();
     let operations = contract_operations();
 
@@ -705,7 +722,7 @@ fn this_build_mounts_every_contract_operation_except_the_held_back_extension_rou
             ("GET", 42),
             ("PATCH", 11),
             // 17, not 14: W1's regenerate POST plus R4's write-free sample POST and its
-            // sample/stream SSE POST.
+            // sample/stream SSE POST - all three mounted as of T27.
             ("POST", 17),
             ("PUT", 1),
         ]),
@@ -728,8 +745,9 @@ fn this_build_mounts_every_contract_operation_except_the_held_back_extension_rou
         );
     }
 
-    // The held-back templates, in contract order (`harness-api.ts:99-101`): regenerate, then sample
-    // and its stream arm.
+    // THE HELD-BACK SET, in contract order (`harness-api.ts:99-101` when it was non-empty:
+    // regenerate, then sample and its stream arm). T27 mounted all three, so the set is EMPTY:
+    // the two assertions below fail on any template or operation this build stops mounting.
     let mounted_ids: BTreeSet<&str> = ROUTES.iter().map(|route| route.id).collect();
     let missing_templates: Vec<&str> = templates
         .iter()
@@ -739,21 +757,14 @@ fn this_build_mounts_every_contract_operation_except_the_held_back_extension_rou
 
     assert_eq!(
         missing_templates,
-        vec![
-            "sessionsBySessionIdThreadsByThreadIdRegenerate",
-            "sessionsBySessionIdSample",
-            "sessionsBySessionIdSampleStream",
-        ],
-        "the three TypeScript Host-extension routes are the ONLY deliberate gaps: regenerate needs \
-         a live agent fork and a provider stream, sample and its stream arm need a provider \
-         completion, and this crate owns neither runtime. Every other template the contract \
-         declares is mounted."
+        Vec::<&str>::new(),
+        "every template the contract declares is mounted: the held-back set (regenerate, sample, \
+         sample/stream - closed by T27 with the crate's own turn engine and the SSE writer) is EMPTY."
     );
 
-    // The held-back operations, in contract order: exactly the three extension POSTs. Two GETs and
-    // one PATCH used to sit here (the session plugin trio) and closed with the per-session settings
-    // store; the delta between the contract's 77 and this build's 74 is these three
-    // streaming/extension operations.
+    // The held-back operations, in contract order. Two GETs and one PATCH used to sit here (the
+    // session plugin trio) and closed with the per-session settings store; the three extension
+    // POSTs closed with T27, so the mounted 77 IS the contract's 77.
     let mounted_rows: BTreeSet<(&str, &str)> = ROUTES
         .iter()
         .flat_map(|route| {
@@ -772,11 +783,7 @@ fn this_build_mounts_every_contract_operation_except_the_held_back_extension_rou
 
     assert_eq!(
         missing_operations,
-        vec![
-            ("sessionsBySessionIdThreadsByThreadIdRegenerate", "POST"),
-            ("sessionsBySessionIdSample", "POST"),
-            ("sessionsBySessionIdSampleStream", "POST"),
-        ],
-        "the mounted 74 plus the three held-back extension POSTs must equal the contract's 77"
+        Vec::<(&str, &str)>::new(),
+        "the mounted 77 equals the contract's 77: every operation is mounted"
     );
 }

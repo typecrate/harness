@@ -86,8 +86,10 @@ use crate::store::tools::CreatedTool;
 pub mod actions;
 pub mod agents;
 pub mod commands;
+pub mod knowledge;
 pub mod plugin_runtime;
 pub mod read;
+pub mod records;
 pub mod session;
 pub mod threads;
 pub mod tools;
@@ -345,6 +347,11 @@ pub struct TurnState {
     /// (`record.turnInstructionSources[turnId]`). Held on the runtime because the fold consumes them and
     /// T1 persists the map as opaque JSON.
     pub instruction_sources: Vec<Value>,
+    /// THE RUN SEED (W7): the nested-run carrier a delegated child's turn was opened with
+    /// (`SessionDelegationHost::run_child` sets it after seeding; the claim TAKES it into the
+    /// [`TurnInput`](crate::ports::TurnInput)). `None` on every root turn — the store never
+    /// persists a seed, so a restored turn is root by construction.
+    pub run_seed: Option<crate::ports::RunSeed>,
     pub extra: Map<String, Value>,
 }
 
@@ -389,6 +396,7 @@ impl TurnState {
             folded: 0,
             seed,
             instruction_sources: Vec::new(),
+            run_seed: None,
             extra: Map::new(),
         }
     }
@@ -403,6 +411,7 @@ impl TurnState {
             folded: 0,
             seed,
             instruction_sources: Vec::new(),
+            run_seed: None,
             extra: Map::new(),
         }
     }
@@ -677,6 +686,25 @@ pub struct SessionAgentEntry {
     pub created_at: u64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// The binding's delegation opt-out key (W7, TS's `addAgent(…, { delegate: false })` —
+/// `nonDelegatable`, `harness.ts:7167-7176`). The EXTRA pattern [`crate::store::agents::EXTRA_RANK`]
+/// keeps: the value is written as a plain `false` boolean and read on demand, so a binding that
+/// never states it is delegatable by default and a durable document without the key restores
+/// unchanged.
+pub const EXTRA_DELEGATE: &str = "delegate";
+
+/// Whether one binding opted OUT of delegation ([`EXTRA_DELEGATE`]): only a stated `false`
+/// refuses (TS adds the name to `nonDelegatable` when the option is exactly `false`); every
+/// other reading — absent, `true`, a non-boolean — is delegatable.
+#[must_use]
+pub fn entry_delegatable(entry: &SessionAgentEntry) -> bool {
+    !entry
+        .extra
+        .get(EXTRA_DELEGATE)
+        .and_then(Value::as_bool)
+        .is_some_and(|delegate| !delegate)
 }
 
 /// A session that is no longer live but was real, kept so `GET /sessions?includeExpired=true` can name
@@ -985,6 +1013,18 @@ pub struct SessionState {
     /// Conversations whose stored transcript could not be read (`record.invalidThreads`).
     pub invalid_threads: HashMap<String, HarnessInvalidThreadRecord>,
 
+    /// THE BRANCH LEDGER (W7b): retained `threadFork` branch records, oldest first, bounded by
+    /// `MAX_BRANCH_RECORDS` with active records never evicted (`prune_branch_records`).
+    /// EPHEMERAL — TS excludes branches from `HarnessSnapshot` v1 (`core/branch.ts:28-29`), and
+    /// `write_core_into` filters [`SessionState::branch_threads`] out of the document for the
+    /// same reason: a restart replays no fork's transport or pending answer.
+    pub branch_records: Vec<crate::store::session::BranchRecord>,
+    /// The id set of the EPHEMERAL branch thread rows (`create_branch_thread`): the roster's
+    /// rows a running branch mints. They ride `thread_order`/`threads` like any conversation
+    /// (W8's `threadList` reads them as RUNNING branch rows), but the durable writer skips
+    /// every one of them, and `detach_thread` drops the marker with the row.
+    pub branch_threads: HashSet<String>,
+
     /// The legacy (threadless) queue: turn ids in FIFO order (`record.queue`).
     pub queue: Vec<String>,
     /// Per-conversation lanes, the pump's unit of concurrency.
@@ -1053,9 +1093,34 @@ pub struct SessionState {
     /// instruction ladder's `session` layer a one-line lookup.
     pub agent_instructions: BTreeMap<String, String>,
 
+    /// THE INVOCATION LEDGER RING (W6, `engine/harness.ts` `invocationRecords`): every
+    /// invocation this session has run, in REGISTRATION order, bounded to
+    /// [`session::AGENT_RESULT_RETENTION`] terminal rows (running rows are never evicted).
+    /// `registerInvocation`/`finishInvocation` live on [`SessionState`] (the store lock serializes
+    /// every writer) and `agentManage`/`agentResult` read it through
+    /// [`session::agent_manage_view`] / [`session::agent_result_for`]. The durable half is the
+    /// `core.agentResults` key (`write_core_into` writes the TERMINAL rows only — TS's snapshot
+    /// excludes running runs — and `restore_session` re-seeds this ring from it).
+    pub agent_results: Vec<session::AgentInvocationRecord>,
+    /// Run-sequence high-water (`sequence`): stamped at register, never reused, restored as the
+    /// max of the ring so a restarted ledger's newest row always sorts above every archived one.
+    pub agent_sequence: u64,
+    /// Completion-order high-water (`completedOrder`): stamped at every terminal transition, so
+    /// "latest finished" stays correct across a restart (`agentResult`'s default selector sorts
+    /// by it, never by start order).
+    pub agent_completed_order: u64,
+
     /// The session's task rows, mirrored from the task board so a view read costs nothing
     /// (`api-reads.ts:460 tasks: taskPage.tasks`).
     pub tasks: Vec<TaskRow>,
+
+    /// THE RECORD ENGINE (W9a/T19): one per session — the TS engine is one per harness
+    /// (`harness.ts:5040-5047`) and this crate serves each conversation through its own
+    /// session. The four built-in collections, anything an agent `define`s, the ONE id
+    /// counter and the per-collection change windows all live here; the durable half is the
+    /// ONE `core.records` key (`write_core_into` writes it on every commit, `restore_session`
+    /// re-seeds it, and a reset clears it with the conversation).
+    pub records: crate::store::records::RecordsStore,
 
     /// THIS SESSION'S OWN plugin settings store (`sessions.ts:864-876 Session.plugins`, the R4
     /// copy-down), and the ONLY store the three session plugin routes read or write.
@@ -1120,6 +1185,36 @@ pub struct Store {
     /// `task_host` (`harnessService.ts:306`). `None` removes `task` from every tool policy, the same
     /// condition that leaves `task` unregistered in TS.
     task_host: Option<Arc<StoreTaskHost>>,
+    /// The deployment's browser host map (W3/W4b), set once at startup
+    /// (`Store::set_browser_hosts` from the runtime build) and read lock-free by every
+    /// tool-context builder: the deployment-global one-shot capture pool PLUS one instance
+    /// registry PER SESSION (TS `createBrowserInstanceRegistry` per harness — this crate
+    /// serves every conversation through one store, so per-harness is per-session).
+    /// `None` is the synthetic/library no-posture case. Production always supplies the map. A
+    /// `OnceLock` because the store is `Clone`
+    /// and the builders read it without the inner lock (`tool_ctx` runs under the caller's
+    /// guard).
+    browser_hosts: std::sync::OnceLock<Arc<crate::tools::browser::BrowserHostMap>>,
+    /// The per-session canvas registry map (W11/T22), set once at startup
+    /// (`Store::set_canvas_hosts` from the runtime build) — the W4b precedent. THE TS
+    /// ASYMMETRY, STATED: `harness.dispose()` clears the scenes and `reset()` does NOT, so
+    /// the session-delete hook ([`Store::dispose_canvas_session`]) disposes and the reset
+    /// path deliberately does not — a canvas is data, and a session reset keeps its
+    /// canvases until the session is deleted (or the store shuts down).
+    canvas_hosts: std::sync::OnceLock<Arc<crate::tools::canvas::CanvasHostMap>>,
+    /// The background tool board (W5b-i): ONE board per store, built beside the other
+    /// collaborator `Arc`s. Its `on_wake` hook routes through its own wake registry into
+    /// the parked run's notify — see `crate::scheduler::RunBoard`. Scoped per run by the
+    /// turn id, so two conversations never share a board entry.
+    scheduler: Arc<crate::scheduler::RunBoard>,
+    /// THE DEPLOYMENT-SCOPED KNOWLEDGE BASE (W10/T21): ONE instance per store, built at `open`
+    /// beside the other deployment collaborators and mounted OUTSIDE `StoreInner` — the
+    /// `scheduler`/`browser_hosts` precedent. The base is deployment state, never session state
+    /// (`knowledge.ts:549-555`; `harness.ts:5054-5063` keeps it out of snapshot/reset), so
+    /// `StoreInner::remove` (a session delete) and a session reset structurally cannot reach it,
+    /// and a store restart rehydrates it from `<root>/harness/knowledge/`. Its own mutex: a
+    /// knowledge call never takes the store lock.
+    knowledge: Arc<crate::store::knowledge::KnowledgeBase>,
 }
 
 impl Store {
@@ -1143,6 +1238,13 @@ impl Store {
     ) -> Self {
         let host_config = runtime_config_from(&settings);
 
+        // The knowledge directory rides the DATABASE root's `harness/` namespace
+        // (`knowledge-file-store.ts:18-32`: `<databaseRoot>/harness/knowledge/`), spelled through
+        // the same `state_dir` the session tree uses so no caller can spell the namespace two ways.
+        let knowledge_directory = crate::persistence::state_dir(&config.root).join("knowledge");
+        let (knowledge, knowledge_diagnostics) =
+            crate::store::knowledge::KnowledgeBase::open(knowledge_directory);
+
         let inner = StoreInner {
             host_registry: registry,
             host_agents: agents,
@@ -1158,9 +1260,32 @@ impl Store {
             executor,
             projector,
             task_host,
+            browser_hosts: std::sync::OnceLock::new(),
+            canvas_hosts: std::sync::OnceLock::new(),
+            // The board is plain state at construction: no runtime context is needed to
+            // BUILD it (only `schedule` spawns), and every run reaches it through
+            // `TurnInput::scheduler` (`build_input`).
+            scheduler: crate::scheduler::RunBoard::new(),
+            // The knowledge base is plain state at construction too: it loads its directory
+            // HERE (the boot load), and every call reaches it through `Store::knowledge_call`.
+            knowledge: Arc::new(knowledge),
         };
         store.restore_all();
+
+        // The base's boot diagnostics (a wrong-version index, an unreadable article file) ride the
+        // SAME list every other degraded load reports — `Store::open` cannot fail.
+        if !knowledge_diagnostics.is_empty() {
+            store.lock().diagnostics.extend(knowledge_diagnostics);
+        }
+
         store
+    }
+
+    /// The knowledge base handle (W10): the deployment-scoped base every session of this store
+    /// reads and writes through one instance. Read lock-free, exactly like the scheduler.
+    #[must_use]
+    pub fn knowledge(&self) -> &Arc<crate::store::knowledge::KnowledgeBase> {
+        &self.knowledge
     }
 
     // ------------------------------------------------------------------
@@ -1481,6 +1606,21 @@ impl Store {
     /// by `server::flush` on the way out.
     pub fn begin_shutdown(&self) {
         self.lock().shutting_down = true;
+
+        // W4b: the per-session browser registries die with the store. Best-effort by design —
+        // this step is synchronous (the final checkpoint follows it), so a runtime-current
+        // caller spawns the full async disposal and a runtime-less one marks every registry
+        // disposed; either way no session outlives the store with a live registry.
+        if let Some(hosts) = self.browser_hosts.get() {
+            crate::tools::browser::BrowserHostMap::shutdown(Arc::clone(hosts));
+        }
+
+        // W11/T22: the per-session canvas registries die with the store too. Canvas
+        // disposal is synchronous (dropping the scenes IS the teardown), so no runtime is
+        // needed here.
+        if let Some(hosts) = self.canvas_hosts.get() {
+            crate::tools::canvas::CanvasHostMap::shutdown(Arc::clone(hosts));
+        }
     }
 
     /// Whether the store has been told to stop claiming work.
@@ -1534,6 +1674,70 @@ impl Store {
     #[must_use]
     pub fn task_host(&self) -> Option<&Arc<StoreTaskHost>> {
         self.task_host.as_ref()
+    }
+
+    /// Install the deployment's browser host map (W3/W4b). Called ONCE from the runtime build,
+    /// when the browser config resolved cleanly; a second install is a no-op (the first map owns
+    /// the pool and the per-session registries). Lock-free by design: the setters/readers run
+    /// outside the inner lock.
+    pub fn set_browser_hosts(&self, hosts: Arc<crate::tools::browser::BrowserHostMap>) {
+        // `OnceLock::set` answers `Err` when a map is already installed; the runtime build is
+        // the only installer and runs once per root, so the error is a build bug, not a state
+        // to reconcile — kept, not unwrapped, so a double install degrades to "first wins".
+        let _ = self.browser_hosts.set(hosts);
+    }
+
+    /// The browser seam a GLOBAL (session-less) tool context runs behind (W3): the map's
+    /// no-session bucket — the deployment-global posture an absent session reaches ("behaves
+    /// as today": one registry, unknown ids failing there). `None` is the default posture: no
+    /// browser configured.
+    #[must_use]
+    pub fn browser_host(&self) -> Option<Arc<dyn crate::ports::BrowserHost>> {
+        self.browser_hosts
+            .get()
+            .cloned()
+            .map(|hosts| hosts as Arc<dyn crate::ports::BrowserHost>)
+    }
+
+    /// The browser seam ONE session's tool calls run behind (W4b): the session's OWN
+    /// registry-bound host, minted lazily at its first browser-family use — the `screenshot`
+    /// `browserId` arm and the three interaction rows answer from the CALLING session's
+    /// registry (TS's per-harness isolation). `None` is the default posture: no browser
+    /// configured.
+    #[must_use]
+    pub fn browser_host_for(&self, session_id: &str) -> Option<Arc<dyn crate::ports::BrowserHost>> {
+        self.browser_hosts
+            .get()
+            .map(|hosts| hosts.for_session(session_id) as Arc<dyn crate::ports::BrowserHost>)
+    }
+
+    /// Dispose ONE session's browser instances (W4b; TS harness `dispose()` on teardown):
+    /// the session's registry leaves the map and kills its live instances. The session's
+    /// NEXT use mints a fresh EMPTY registry — a restored session re-mints `browser-1` (no
+    /// persistence, no resurrection).
+    pub async fn dispose_browser_instances(&self, session_id: &str) {
+        if let Some(hosts) = self.browser_hosts.get() {
+            hosts.dispose_session(session_id).await;
+        }
+    }
+
+    /// Install the deployment's canvas registry map (W11/T22). Called ONCE from the
+    /// runtime build, when the canvas config resolved cleanly; a second install is a
+    /// no-op (the first map owns the per-session registries). Lock-free by design.
+    pub fn set_canvas_hosts(&self, hosts: Arc<crate::tools::canvas::CanvasHostMap>) {
+        let _ = self.canvas_hosts.set(hosts);
+    }
+
+    /// Dispose ONE session's canvas scenes (W11/T22; the TS asymmetry, stated): the
+    /// session-delete hook runs this and the RESET path deliberately does not — a reset
+    /// keeps its canvases (TS `harness.ts:7771`: "`harness.dispose()` clears the scenes,
+    /// and `reset()` does not"). The session's NEXT use mints a fresh EMPTY registry — a
+    /// restored session re-mints `canvas-1`. Synchronous: dropping the scenes IS the
+    /// teardown.
+    pub fn dispose_canvas_session(&self, session_id: &str) {
+        if let Some(hosts) = self.canvas_hosts.get() {
+            hosts.dispose_session(session_id);
+        }
     }
 
     /// The provider trio the NEXT turn runs with, session override first
@@ -1932,8 +2136,17 @@ impl Store {
     fn restore_all(&self) {
         let database = match crate::persistence::read_harness_database(&self.config.root) {
             Ok(Some(database)) => database,
-            // An absent document is a first boot, not a failure.
-            Ok(None) => return,
+            // An absent document is a first boot, not a failure. A v1 `state.json` beside the
+            // (absent) index is REPORTED once and never opened (`noteLegacyHarnessDatabase`,
+            // `persistence.ts:3105-3125`): the operator is told where their sessions still are
+            // instead of watching an empty rail and assuming they were deleted.
+            Ok(None) => {
+                if let Some(note) = crate::persistence::legacy_database_note(&self.config.root) {
+                    self.lock().diagnostics.push(note);
+                }
+
+                return;
+            }
             Err(error) => {
                 self.lock().diagnostics.push(format!(
                     "harness state could not be loaded: {}",
@@ -2413,7 +2626,27 @@ impl SessionState {
         );
         core.insert(
             "threads".into(),
-            serde_json::to_value(self.thread_records_in_order()).unwrap_or(Value::Null),
+            // THE EPHEMERAL FILTER (W7b): a branch thread row is NOT part of the snapshot
+            // (`core/branch.ts:28-29` — a resumed session does not replay a fork's transport
+            // or pending answer), so the writer drops every row `branch_threads` names.
+            //
+            // THE RETIREMENT CAP (W8b, `capRetiredThreadRecords`, `harness.ts:1022-1042` + the
+            // server writer's `capThreadRecords`, `sessions.ts:4787`): a soft delete MARKS, so the
+            // live map only grows, and this writer is one of the two producers of the row list —
+            // past `MAX_THREAD_RECORDS` it retires the OLDEST `inactive` rows (by `sequence`, the
+            // creation order this list is already in) until the excess is spent. An ACTIVE row is
+            // never retired (that would be the destruction the soft delete forbids), and when
+            // nothing is inactive the list rides untouched — an over-cap all-active document
+            // survives to fail loudly rather than silently losing transcripts. The LIVE map keeps
+            // every row exactly like the reference's (the cap is a producer-side filter at both
+            // TS call sites, not a map mutation).
+            serde_json::to_value(crate::store::threads::cap_retired_thread_records(
+                self.thread_records_in_order()
+                    .into_iter()
+                    .filter(|thread| !self.branch_threads.contains(&thread.id))
+                    .collect::<Vec<_>>(),
+            ))
+            .unwrap_or(Value::Null),
         );
         core.insert("threadSequence".into(), Value::from(self.thread_seq));
         core.insert(
@@ -2454,11 +2687,26 @@ impl SessionState {
             CORE_SESSION_AGENTS.into(),
             serde_json::to_value(&self.session_agents).unwrap_or(Value::Null),
         );
+        // THE INVOCATION LEDGER'S DURABLE HALF (W6): the TERMINAL rows in registration order.
+        // Running rows are deliberately omitted — TS's snapshot excludes them by construction
+        // (`HarnessAgentResultSnapshot`, `types/index.ts:5787`: an unfinished run has no answer
+        // yet, and fabricating one would misrepresent an in-flight run), so a restart re-seeds
+        // the ring with the finished ledger and every still-running row simply ends with the
+        // process that wrote it. `restore_agent_results` is the tolerant reader of this key.
+        core.insert(
+            "agentResults".into(),
+            serde_json::to_value(&self.agent_results).unwrap_or(Value::Null),
+        );
         core.insert(
             CORE_STEER_MAILBOX.into(),
             serde_json::to_value(&self.steer_mailbox).unwrap_or(Value::Null),
         );
         core.insert("steerActive".into(), Value::from(self.steer_active));
+        // THE RECORD STORE's durable half (W9a): the WHOLE store as ONE `records` key
+        // (`harness.ts:19629-19631`), definitions included (Decision M). TS states the key
+        // unconditionally, so a fresh session's document carries the empty store rather than
+        // an absent key.
+        core.insert("records".into(), self.records.snapshot());
         record.core = Value::Object(core);
 
         // The record's own columns, refreshed from the live maps.
@@ -3519,7 +3767,7 @@ impl Store {
         // 2b. Conversations, transcripts and labels.
         let threads: Vec<HarnessThreadRecord> = restore_threads(&core);
         let thread_order: Vec<String> = threads.iter().map(|thread| thread.id.clone()).collect();
-        let threads_by_id: HashMap<String, HarnessThreadRecord> = threads
+        let mut threads_by_id: HashMap<String, HarnessThreadRecord> = threads
             .into_iter()
             .map(|thread| (thread.id.clone(), thread))
             .collect();
@@ -3588,13 +3836,76 @@ impl Store {
         let thread_sequence = record.thread_sequence.unwrap_or(0);
         let updated_at = record.updated_at;
         let thread_labels = record.thread_labels.clone().unwrap_or_default();
-        let invalid_threads = record.invalid_threads.clone().unwrap_or_default();
+        let mut invalid_threads = record.invalid_threads.clone().unwrap_or_default();
+        // The conversations the tolerance loop below re-captures THIS load — the merge rule
+        // under the loop keeps exactly these plus the still-placeholder persisted entries.
+        let mut flagged_this_load: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        // THE RESTORE TOLERANCE (`sessions.ts:4690-4733 tolerateThreadTranscripts`): the shared
+        // reader's attachment leg (`transcript::attachment_refusal`, `core/snapshot.ts:764-877`)
+        // runs over every restored transcript - tool media on the DOWNLOAD profile, user media on
+        // the (unbounded) upload profile. A thread whose media breaks its profile keeps its roster
+        // entry, becomes the unreadable placeholder, and records the raw stored value plus the
+        // refusal in `invalidThreads` - the same reconciliation the transcript PUT performs - so a
+        // restart cannot restore bytes the wire would refuse. TS captures the PRE-restore document;
+        // this reads the repaired `core`, which differs only where the interrupted-call repair
+        // appended a synthetic result (those carry no attachments and cannot be the violation).
+        for thread in threads_by_id.values_mut() {
+            let label = format!("thread \"{}\" messages", thread.id);
+            let Some(violation) = transcript::attachment_refusal(&thread.messages, &label) else {
+                continue;
+            };
+            let raw = core
+                .get("threads")
+                .and_then(Value::as_array)
+                .and_then(|threads| {
+                    threads.iter().find_map(|entry| {
+                        (entry.get("id").and_then(Value::as_str) == Some(thread.id.as_str()))
+                            .then(|| entry.get("messages").cloned())
+                            .flatten()
+                    })
+                })
+                .unwrap_or(Value::Null);
+
+            thread.messages = SessionState::unreadable_transcript(&violation);
+            flagged_this_load.insert(thread.id.clone());
+            invalid_threads.insert(
+                thread.id.clone(),
+                HarnessInvalidThreadRecord {
+                    error: violation,
+                    messages: raw,
+                    label: thread.label.clone(),
+                    agent: Some(thread.agent.clone()),
+                    extra: Map::new(),
+                },
+            );
+        }
+
+        // TS `mergeInvalidTranscripts` (`sessions.ts:4760-4805`): a PERSISTED entry survives
+        // only while its conversation is STILL unreadable — re-captured by the loop above, or
+        // still the placeholder the last invalid write left. A thread HAND-REPAIRED since the
+        // document was written (its transcript valid and not the placeholder), or one the
+        // document no longer carries, drops the stale raw value with it: the overwrite-by-id
+        // alone kept every persisted entry forever, and the editor then showed the user the
+        // broken text of a transcript they had already fixed. (T28/W14a.)
+        invalid_threads.retain(|id, _| {
+            flagged_this_load.contains(id)
+                || threads_by_id
+                    .get(id)
+                    .is_some_and(|thread| SessionState::is_unreadable_transcript(&thread.messages))
+        });
+
         let agent_instructions = record
             .definition
             .agent_instructions
             .clone()
             .unwrap_or_default();
         let session_agents = restore_session_agents(&record);
+        // The ledger ring's durable rows, decoded ONCE (W6): the ring and both high-waters
+        // below read this same vector, so a restored session cannot seed three different views
+        // of one document.
+        let agent_results = session::restore_agent_results(&core);
         // R1 (the restore half of the copy-down): the session's OWN plugin overrides, never today's
         // template (`sessions.ts:870-871`, `createPluginSettingsStore({ values: record.pluginSettings })`).
         // The tolerant loader already dropped anything that is not a number / boolean / string, and the
@@ -3626,6 +3937,10 @@ impl Store {
             label_high_water: label_high_water.clone(),
             labels: crate::labels::LabelAllocator::with_seed(&label_high_water),
             invalid_threads: invalid_threads.into_iter().collect(),
+            // The branch ledger and its ephemeral row markers are in-memory only (the note on
+            // the fields): a restored session has no live branch to report.
+            branch_records: Vec::new(),
+            branch_threads: HashSet::new(),
             queue,
             // The lanes the F1 distribution above rebuilt, so a restored backlog keeps its per-
             // conversation ordering. A conversation with no queued turn has no lane entry: the pump
@@ -3648,7 +3963,37 @@ impl Store {
             agent_tools: restore_agent_tools(&core),
             session_agents,
             agent_instructions,
+            // THE LEDGER RING re-seeds from the durable key (W6): terminal rows only (the
+            // writer never persisted a running row), with both high-waters raised to the max
+            // the restored rows state, so the next register/completion sorts above every
+            // archived one exactly as TS's restore does.
+            agent_results: agent_results.clone(),
+            agent_sequence: agent_results
+                .iter()
+                .map(|record| record.sequence)
+                .max()
+                .unwrap_or(0),
+            agent_completed_order: agent_results
+                .iter()
+                .filter_map(|record| record.completed_order)
+                .max()
+                .unwrap_or(0),
             tasks: restore_task_rows(&core),
+            // THE RECORD ENGINE re-seeds from the durable `core.records` key (W9a): a
+            // document written by THIS build carries it; one written before the wave does
+            // not, and an absent key seeds the fresh engine (the stated divergence — TS's
+            // restore is strict about the key, this port is tolerant about its ABSENCE and
+            // strict about everything present). A present-but-malformed key fails the
+            // session's restore, exactly like TS.
+            records: {
+                let mut engine = crate::store::records::RecordsStore::fresh();
+
+                if let Some(records) = core.get("records") {
+                    engine.restore(records).map_err(ApiError::internal)?;
+                }
+
+                engine
+            },
             // R1: the session's own plugin settings, rehydrated from the durable copy the paragraph
             // above read. This is the SAME decoder a create uses (`Store::create_session` seeds the
             // record and falls through here), so a session that boots from a document and one that boots

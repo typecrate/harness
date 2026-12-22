@@ -1,17 +1,38 @@
-//! The durable harness database (`<root>/harness/state.json` + `<root>/harness/agents.json`).
+//! The durable harness database, v2: the shard tree (`<root>/harness/index.json` +
+//! `<root>/harness/sessions/<id>/session.json` + `<root>/harness/sessions/<id>/threads/<tid>.json`)
+//! plus the sibling agent overlay (`<root>/harness/agents.json`).
 //!
 //! TypeScript origin: `packages/underload/harness/src/server/persistence.ts`. That file is the
 //! schema of record: every struct below mirrors one of its exported types, field for field, in
 //! the order it WRITES them, because a Rust-written document must stay readable by the TS
 //! server and vice versa.
 //!
-//! WHAT IS PERSISTED (`persistence.ts:3-36`)
-//! -----------------------------------------
-//! One versioned JSON document: `registry` (the metadata of every harness entry), `deleted`
-//! (the tombstones of shipped built-ins the operator removed), `globalSettings` (the operator's
-//! provider defaults WITHOUT the credential), and `sessions` (identity, the frozen preset and
-//! descriptor the session was created with, provider settings without the API key, timestamps,
-//! every turn, the queue order, and the last committed core snapshot).
+//! WHAT IS PERSISTED (`persistence.ts:1-36`, the v2 header)
+//! -------------------------------------------------------
+//! ONE logical document across a small directory tree: `index.json` (version, savedAt, registry,
+//! `deleted`?, the three operator settings blocks, and `sessions: [{ id, ordinal }]`), one
+//! `session.json` per session (exactly the session record, except every `core.threads[]` row
+//! carries NO `messages`), one `threads/<tid>.json` per transcript (`{ version, sessionId, id,
+//! messages }`), and `events.jsonl` co-located in the same session directory (./journal.ts).
+//! The IN-MEMORY model is untouched - [`HarnessDatabase`] is still one graph - and
+//! [`read_harness_database`] / [`write_harness_database`] are the shard boundary.
+//!
+//! THE V1 STANCE (`persistence.ts:30-33`, the design decision of this port)
+//! ------------------------------------------------------------------------
+//! The v1 single-file `state.json` is deliberately NEVER read, migrated, rewritten, renamed or
+//! deleted. On a root carrying v1 files this store starts EMPTY beside them - exactly the
+//! TypeScript posture - and the v1 bytes are left in place for an older build to still open.
+//! [`legacy_database_note`] states the fact for a host that asks; [`state_file_path`] remains
+//! only so the stance itself can be pinned.
+//!
+//! ORDERED COMMIT (`persistence.ts:68-96`, `commitShards` at `:3386-3449`)
+//! -----------------------------------------------------------------------
+//! Every shard is its own commit unit (staging + fsync + same-directory rename), and the commit
+//! is ORDERED: thread shards first, then the session record that indexes them, then `index.json`
+//! LAST, and the shards the new document no longer names LAST of all ([`erase_vanished_shards`]).
+//! A crash window therefore leaves an EXTRA file the index does not name (ignored on read) rather
+//! than a file the index names going missing - the index is the commit point, so a mid-sequence
+//! failure leaves a consistent committed prefix with NO index bump.
 //!
 //! SECRETS ARE NEVER WRITTEN (`:20-26`)
 //! ------------------------------------
@@ -20,15 +41,21 @@
 //! refused rather than quietly stripped, mirroring `:889-893` and `:1186-1188`: silently
 //! dropping a foreign writer's credential would hide the defect that put it there.
 //!
-//! ATOMIC WRITE (`:28-35`, `:1429-1511`)
-//! -------------------------------------
-//! The whole document is one commit unit: write the full JSON to a sibling staging file
-//! (`state.json.<owner>.<seq>.tmp`), fsync it, then rename over `state.json` in the SAME
-//! directory. The canonical file is never unlinked first, so a crash leaves either the old
-//! complete document or the new one. Writes are synchronous, which also serializes them.
-//! Windows adds a second problem the TS writer never sees: a rename onto a file another handle
-//! still holds fails with `ERROR_SHARING_VIOLATION`, so the commit retries a bounded number of
-//! times and always removes its staging file.
+//! ATOMIC WRITE (`persistence.ts:68-76`, `commitHarnessFile` at `:2458-2522`)
+//! --------------------------------------------------------------------------
+//! EVERY shard is one commit unit: write the shard's full payload to a staging file in the
+//! SHARD'S OWN directory (`<name>.<owner>.<seq>.tmp`), fsync it, then rename over the canonical
+//! name. The canonical file is never unlinked first, so a crash leaves either the old complete
+//! shard or the new one. Writes are synchronous, which also serializes them. Windows adds a
+//! second problem the TS writer never sees: a rename onto a file another handle still holds fails
+//! with `ERROR_SHARING_VIOLATION`, so the commit retries a bounded number of times and always
+//! removes its staging file.
+//!
+//! STATED DIVERGENCE - NO DIGEST SKIP GATE: `persistence.ts:3469-3486` (`commitShardIfChanged`)
+//! skips a shard whose bytes did not change (sha256 + a size/mtime witness). This port REWRITES
+//! every shard on every commit instead: the bytes are identical either way, the failure prefix is
+//! identical, and v1's self-heal (an out-of-band edit is reverted by the next save) is kept for
+//! free. The skip is an optimization whose witness bookkeeping is the next wave's, not this one's.
 //!
 //! FAILURE POLICY (`:63-69`)
 //! -------------------------
@@ -46,11 +73,12 @@
 //! [`validate_document`] (which walks the raw document and prints the TS sentence), never from
 //! serde, so an operator sees the same diagnostic on both servers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -64,27 +92,49 @@ use crate::error::ApiError;
 use crate::events;
 use crate::labels;
 
-/// Bumped only when the on-disk document becomes incompatible (`persistence.ts:99`). The core
-/// snapshot carries its own version; this one gates the server-owned envelope, and a mismatch
-/// is an error, never a migration guess (`:1126-1130`).
-pub const HARNESS_DATABASE_VERSION: u32 = 1;
+/// Bumped only when the on-disk document becomes incompatible (`persistence.ts:208-223`). The
+/// core snapshot carries its own version; this one gates the server-owned envelope, and a
+/// mismatch is an error, never a migration guess.
+///
+/// V2 IS THE SHARD SPLIT (`persistence.ts:212-215`): a version-1 reader walking this tree would
+/// find an empty `sessions` list in `index.json` and report "no sessions" - exactly the silent
+/// clean slate this gate exists to refuse. A v1 `state.json` beside it is NOT migrated (see the
+/// module header's stance).
+pub const HARNESS_DATABASE_VERSION: u32 = 2;
 
-/// The namespace below the supplied database root (`persistence.ts:104`). This package owns
+/// The namespace below the supplied database root (`persistence.ts:228`). This package owns
 /// exactly one child directory and never writes at the root itself.
 pub const HARNESS_DATABASE_DIR: &str = "harness";
 
-/// The checkpoint document inside that namespace (`persistence.ts:105`).
+/// The v1 single-file document (`persistence.ts:230-235`). v2 does NOT write, read, rename or
+/// delete it: it survives only as the artifact an operator (or an older build) can still recover,
+/// which is why the constant stays and [`legacy_database_note`] names it when it is found with no
+/// v2 index beside it.
 pub const HARNESS_DATABASE_FILE: &str = "state.json";
 
-/// The durable global agent overlay, a sibling of `state.json` (`persistence.ts:1613`).
+/// The v2 document header (`persistence.ts:243`): the only file whose absence means "first run".
+pub const HARNESS_INDEX_FILE: &str = "index.json";
+
+/// One session's record file (`persistence.ts:244`), inside `sessions/<id>/`.
+pub const HARNESS_SESSION_FILE: &str = "session.json";
+
+/// The per-transcript shard directory (`persistence.ts:245`), inside `sessions/<id>/`.
+pub const HARNESS_THREAD_DIRECTORY: &str = "threads";
+
+/// The durable global agent overlay, a sibling of `index.json` (`persistence.ts:3597`).
 pub const HARNESS_AGENT_FILE: &str = "agents.json";
 
-/// The journal namespace beside the checkpoint (`journal.ts:82`). `sessions_dir` is the one
-/// place that composes it, so the two lifecycles stay obvious in code.
+/// The journal namespace beside the checkpoint (`journal.ts:104`) - and since the v2 split the
+/// session shard directory ITSELF (`persistence.ts:246`
+/// `HARNESS_SESSION_DIRECTORY = HARNESS_JOURNAL_DIRECTORY`): a session's checkpoint shards, its
+/// transcripts and its `events.jsonl` live in one footprint.
 pub const HARNESS_SESSIONS_DIR: &str = "sessions";
 
-/// The version stamped into `agents.json`'s envelope by [`serialize_agent_records`].
-pub const HARNESS_AGENT_FILE_VERSION: u32 = 1;
+/// What a `core.threads[]` row gets when the transcript file its row names is not there
+/// (`persistence.ts:2737-2755` `HARNESS_MISSING_THREAD_TRANSCRIPT`). A STRING deliberately: the
+/// tolerance downstream explains a broken transcript, an empty array would be silent data loss,
+/// and a throw would refuse every OTHER session in the tree.
+pub const HARNESS_MISSING_THREAD_TRANSCRIPT: &str = "the thread transcript file is missing";
 
 /// The synthetic tool result a call that never finished gets (`persistence.ts:1273`
 /// `INTERRUPTED_TOOL_RESULT_TEXT`). The text says the run stopped, so neither the model nor a
@@ -124,7 +174,7 @@ const WRITE_BACKOFF_MS: [u64; WRITE_ATTEMPTS] = [0, 2, 5, 10, 20, 40, 80, 160];
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
-// Path accessors (`persistence.ts:1530-1531`, `:1615-1616`, `journal.ts:245-246`)
+// Path accessors (`persistence.ts:2673-2702`, `:3599-3600`, `journal.ts:432-433`)
 // ---------------------------------------------------------------------------
 
 /// `<root>/harness` - the directory this package owns (`HarnessPersistence.directory`).
@@ -133,23 +183,142 @@ pub fn state_dir(root: &Path) -> PathBuf {
     root.join(HARNESS_DATABASE_DIR)
 }
 
-/// `<root>/harness/state.json` (`HarnessPersistence.file`).
+/// `<root>/harness/state.json` - the v1 single-file store's path. This module never reads,
+/// writes, renames or deletes it anymore; the accessor stays so the v1 stance can be pinned
+/// (and so a host can point an OLDER build at the file this store leaves beside its tree).
 #[must_use]
 pub fn state_file_path(root: &Path) -> PathBuf {
     state_dir(root).join(HARNESS_DATABASE_FILE)
 }
 
-/// `<root>/harness/agents.json` (`harnessAgentFileOf`, `persistence.ts:1615-1616`).
+/// `<root>/harness/index.json` - the v2 document header (`HarnessPersistence.file`).
+#[must_use]
+pub fn index_file_path(root: &Path) -> PathBuf {
+    state_dir(root).join(HARNESS_INDEX_FILE)
+}
+
+/// `<root>/harness/agents.json` (`harnessAgentFileOf`, `persistence.ts:3599-3600`).
 #[must_use]
 pub fn agent_file_path(root: &Path) -> PathBuf {
     state_dir(root).join(HARNESS_AGENT_FILE)
 }
 
-/// `<root>/harness/sessions` - the journal root (`journal.ts:245`, which joins
-/// `root/sessions/<sessionId>` for one session's directory).
+/// `<root>/harness/sessions` - the journal root AND the v2 session-shard root (`journal.ts:432`
+/// joins `root/sessions/<sessionId>` for one session's directory).
 #[must_use]
 pub fn sessions_dir(root: &Path) -> PathBuf {
     state_dir(root).join(HARNESS_SESSIONS_DIR)
+}
+
+/// `<root>/harness/sessions/<id>` - ONE session's whole footprint (`harnessSessionDirectoryOf`,
+/// `persistence.ts:2673-2674`): its `session.json`, its `threads/` tree and its `events.jsonl`.
+/// The id is the directory NAME, so every caller that composes it from a document-read id goes
+/// through [`session_shard_name`] first (the grammar is what stops `eraseVanishedShards` from
+/// deleting a tree outside this namespace).
+#[must_use]
+pub fn session_dir_path(root: &Path, session_id: &str) -> PathBuf {
+    sessions_dir(root).join(session_id)
+}
+
+/// `<root>/harness/sessions/<id>/session.json` (`harnessSessionFileOf`, `persistence.ts:2676-2677`).
+#[must_use]
+pub fn session_file_path(root: &Path, session_id: &str) -> PathBuf {
+    session_dir_path(root, session_id).join(HARNESS_SESSION_FILE)
+}
+
+/// `<root>/harness/sessions/<id>/threads` (`harnessThreadDirectoryOf`, `persistence.ts:2679-2680`).
+#[must_use]
+pub fn threads_dir_path(root: &Path, session_id: &str) -> PathBuf {
+    session_dir_path(root, session_id).join(HARNESS_THREAD_DIRECTORY)
+}
+
+/// `<root>/harness/sessions/<id>/threads/<tid>.json` (`harnessThreadFileOf`,
+/// `persistence.ts:2701-2702`). Grammar-checked by [`thread_shard_name`] before composition on
+/// every path a document-read id takes.
+#[must_use]
+pub fn thread_file_path(root: &Path, session_id: &str, thread_id: &str) -> PathBuf {
+    threads_dir_path(root, session_id).join(format!("{thread_id}.json"))
+}
+
+// ---------------------------------------------------------------------------
+// Path grammar (`persistence.ts:252-274`, `harnessThreadShardName` / `harnessSessionShardName`)
+// ---------------------------------------------------------------------------
+
+/// `true` when `id` is a generated host-thread id (`HARNESS_THREAD_ID_PATTERN`,
+/// `persistence.ts:259`: `/^thread-[1-9][0-9]*$/`). Hand-mirrored letter-for-letter: the prefix
+/// is literal, then a NON-ZERO first digit, then digits only. Every id the store mints satisfies
+/// it; the check is for FOREIGN bytes read back from a document.
+#[must_use]
+pub fn thread_id_is_grammar_ok(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("thread-") else {
+        return false;
+    };
+
+    let mut chars = rest.chars();
+
+    match chars.next() {
+        // `[1-9]` - the first digit is never zero (`thread-0` is not a generated id).
+        Some(first) if first.is_ascii_digit() && first != '0' => {}
+        _ => return false,
+    }
+
+    chars.all(|character| character.is_ascii_digit())
+}
+
+/// `true` when `id` is exactly one safe path segment (`HARNESS_SESSION_ID_PATTERN`,
+/// `persistence.ts:274`: `/^[A-Za-z0-9][A-Za-z0-9._-]*$/`). Deliberately WIDER than the thread
+/// grammar: a session id is whatever the record reader accepted, and v1 documents exist with ids
+/// this server did not mint. What the LAYOUT requires is a leading alphanumeric (which alone
+/// rules out `.`, `..` and every `../..` form) and then only characters safe in a file name on
+/// every platform. Every id the store mints is a uuid, which satisfies it.
+#[must_use]
+pub fn session_id_is_grammar_ok(id: &str) -> bool {
+    let mut chars = id.chars();
+
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+
+    chars.all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-'))
+}
+
+/// The thread-shard file name, grammar-checked because the id IS the name
+/// (`harnessThreadShardName`, `persistence.ts:2638-2647`): an id read back from a hand-edited
+/// `session.json` could otherwise address a path outside the session directory.
+///
+/// # Errors
+///
+/// [`ApiError::bad_request`] naming the id, with the reference's sentence.
+pub fn thread_shard_name(id: &str) -> Result<String, ApiError> {
+    if !thread_id_is_grammar_ok(id) {
+        return Err(ApiError::bad_request(format!(
+            "{id}: A thread shard name must be a generated host thread id (\"thread-<n>\"); \
+             \"{id}\" cannot be stored as a file."
+        )));
+    }
+
+    Ok(format!("{id}.json"))
+}
+
+/// The `sessions/<id>` segment, grammar-checked because the id IS the directory name
+/// (`harnessSessionShardName`, `persistence.ts:2656-2665`). Throws rather than joins: at the
+/// call sites that matter (`read_harness_database`) the caller wraps it in the fatal
+/// `index.json` shape error, and everywhere else the id is the only useful thing the message
+/// can name - a traversal id reaches `eraseVanishedShards`, which deletes RECURSIVELY.
+///
+/// # Errors
+///
+/// [`ApiError::bad_request`] naming the id, with the reference's sentence.
+pub fn session_shard_name(id: &str) -> Result<String, ApiError> {
+    if !session_id_is_grammar_ok(id) {
+        return Err(ApiError::bad_request(format!(
+            "{id}: A session directory name must be one safe path segment \
+             (\"[A-Za-z0-9][A-Za-z0-9._-]*\"); \"{id}\" cannot be stored as a file."
+        )));
+    }
+
+    Ok(id.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -928,9 +1097,48 @@ pub struct HarnessThreadRecord {
     /// status is: an unknown spelling must be a named validation failure.
     #[serde(default)]
     pub origin: String,
-    /// `'idle' | 'running' | 'stopped'` (`:419`).
+    /// W8 vocabulary (`types/index.ts` `HarnessThreadRecord.branchId`): set ONLY on a runtime-only
+    /// row that addresses a `threadFork` branch (`harness.ts` `threadRecordOfBranch` /
+    /// `branchRosterRows`), and then the branch's own id (`branch-N`), which is ALSO the row's
+    /// `id`. It is not redundant: the `branch-N` id shape is a convention, while this key is the
+    /// declaration that the row addresses a branch record, so a caller branches on the KEY rather
+    /// than matching a prefix. Absent on every real conversation row (the 0012 rule: branch on key
+    /// presence). W7b's rows carry the fact through [`SessionState::branch_threads`](crate::store::SessionState::branch_threads);
+    /// this field unifies the two carriers, and `create_branch_thread` stamps it. ADDITIVE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    /// `'idle' | 'running' | 'stopped'` (`:419`), plus `'paused'` since W8: the plugin-owned park
+    /// at a turn boundary (`HarnessThreadStatus`, `types/index.ts:5137`) - the store's own
+    /// `pause_thread` already writes it, and a TypeScript-written document round-trips it.
     #[serde(default)]
     pub status: String,
+    /// W8 vocabulary (`types/index.ts` `HarnessThreadRecord.stopReason`): WHY this thread's LAST
+    /// run ended short of its conclusion - a member of [`STOP_REASONS`](crate::store::threads::STOP_REASONS).
+    ///
+    /// PRESENT EXACTLY WHEN that run stopped early, and the writer CLEARS it when the conversation
+    /// starts a fresh turn (`note_run_start`), because the reason belongs to the run that ended.
+    /// PRESENCE IS KEYED TO THE EXIT, NOT TO THE STATUS: an interrupted run normally comes to rest
+    /// at `idle`, so `idle` + `stopReason` is the normal shape of "cut short, waiting for its next
+    /// turn". Nothing may infer a halt from the marker alone - readers gate on `status` first
+    /// (W8b's `threadSend` resumption rule requires `'stopped'` AND a member of
+    /// [`RESUMABLE_STOP_REASONS`](crate::store::threads::RESUMABLE_STOP_REASONS)). Absent means
+    /// "never ran" or "its last run concluded". DURABLE on purpose: the one fact a cancelled run
+    /// must not lose across a restart. ADDITIVE - a document written before the field restores with
+    /// its exact prior meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    /// W8 vocabulary (`HarnessThreadRecord.inactive`): the SOFT-DELETE marker W8b's `threadDelete`
+    /// writes. Only `true` is ever written by the reference's reader contract (a `false` on disk is
+    /// accepted and normalized to absent); this build's writer (W8b) marks with `Some(true)`.
+    /// ADDITIVE, and inert until W8b: the roster gates and the read gate both read it today, and
+    /// nothing writes it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive: Option<bool>,
+    /// W8 vocabulary (`HarnessThreadRecord.inactiveAt`): when the row was marked inactive, epoch
+    /// milliseconds. NOT required to travel with `inactive` (the reference validates it as an
+    /// integer >= 0 independently). ADDITIVE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_at: Option<u64>,
     /// Creation order, monotonic per session (`:420-421`).
     #[serde(default)]
     pub sequence: u64,
@@ -971,6 +1179,16 @@ pub struct HarnessThreadRecord {
     /// EVERY invocation id observed in this thread, oldest first (`:428-437`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation_ids: Option<Vec<String>>,
+    /// W8 vocabulary (`HarnessThreadRecord.epoch`, W19/W22): the RUN-KEY discriminator that travels
+    /// with the invocation stamp - the process that minted `invocationId` in the reference, and in
+    /// THIS crate (no process-epoch constant exists here) a per-thread monotonic counter string,
+    /// bumped by `note_run_start` at every run start. A stated divergence with a reason: the
+    /// reference's value is constant within a process and distinguishes process GENERATIONS, while
+    /// this one distinguishes consecutive RUNS of the same thread - the store's only witness for
+    /// which run a transcript row belongs to. Absent means "never ran" (or a pre-W8 document), and
+    /// a reader must treat that as "the producer said nothing", never as a mismatch. ADDITIVE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
     /// The result blocks this thread's turns consume (`:438`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<Vec<AgentResultReference>>,
@@ -1755,49 +1973,322 @@ fn normalize_database(database: &mut HarnessDatabase) {
 }
 
 // ---------------------------------------------------------------------------
-// Read (`persistence.ts:1540-1575`)
+// The shard footprint (`persistence.ts:2997-3002`): what this writer last committed
 // ---------------------------------------------------------------------------
 
-/// Reads and validates the checkpoint under `root`.
-///
-/// A missing file is `Ok(None)` - "first run", `:1548`. Every other failure, including a
-/// malformed document, is an error: nothing is reset or deleted (`:63-69`).
-///
-/// # Errors
-///
-/// [`ApiError::bad_request`] naming the file and the TS sentence when the document is malformed
-/// or structurally invalid; [`ApiError::internal`] when the file cannot be read at all.
-#[must_use = "the result says whether the database exists and is readable"]
-pub fn read_harness_database(root: &Path) -> Result<Option<HarnessDatabase>, ApiError> {
-    let file = state_file_path(root);
-
-    match read_state_text(&file)? {
-        None => Ok(None),
-        Some(text) => Ok(Some(parse_state_document(&file, &text)?)),
-    }
+/// Which sessions have a `session.json`, and which conversations have a `threads/<id>.json` - the
+/// two sets `eraseVanishedShards` compares the committed document against. TS keeps this on the
+/// `HarnessPersistence` INSTANCE; this crate has one writer per root per process (the store is
+/// single-instance per root - the README's "one root serves ONE runtime"), so the same state
+/// lives in a process table keyed by the lexically-normalized root.
+#[derive(Default)]
+struct ShardFootprint {
+    sessions: BTreeSet<String>,
+    threads: BTreeMap<String, BTreeSet<String>>,
 }
 
-/// Reads one checkpoint FILE, requiring it to exist.
+static ROOT_FOOTPRINTS: OnceLock<Mutex<BTreeMap<PathBuf, ShardFootprint>>> = OnceLock::new();
+
+fn footprints() -> &'static Mutex<BTreeMap<PathBuf, ShardFootprint>> {
+    ROOT_FOOTPRINTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// The footprint this process last committed (or loaded) for `root`, or the empty one.
+fn take_footprint(root: &Path) -> ShardFootprint {
+    let key = crate::package_root::normalize_lexically(root);
+
+    footprints()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&key)
+        .unwrap_or_default()
+}
+
+fn set_footprint(root: &Path, footprint: ShardFootprint) {
+    let key = crate::package_root::normalize_lexically(root);
+
+    footprints()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, footprint);
+}
+
+// ---------------------------------------------------------------------------
+// Read (`persistence.ts:3139-3365` `load` + `attachThreadTranscripts`)
+// ---------------------------------------------------------------------------
+
+/// The shape-error wrapper: the v1 wording, one directory deeper - an operator comparing a
+/// message with the directory sees the same sentence they saw before sharding, naming the file
+/// that actually failed (`harnessShapeError`, `persistence.ts:2734-2735`).
+fn shape_error(file: &Path, reason: &str) -> ApiError {
+    ApiError::bad_request(format!(
+        "{}: The harness database has an invalid shape or version: {reason}",
+        display(file)
+    ))
+}
+
+/// The header fields of a parsed `index.json` WITHOUT its `sessions` list - exactly the input
+/// `validate_document` needs to gate the header, and the object the merged document is built
+/// from (`harnessHeaderFieldsOf`, `persistence.ts:2722-2730`). Key order mirrors the writer's,
+/// which is what keeps a load -> save cycle byte-stable.
+fn harness_header_fields_of(header: &Map<String, Value>) -> Map<String, Value> {
+    let mut fields = Map::new();
+
+    for key in ["version", "savedAt", "registry"] {
+        if let Some(value) = header.get(key) {
+            fields.insert(key.to_string(), value.clone());
+        }
+    }
+
+    for key in [
+        "deleted",
+        "globalSettings",
+        "pluginSettings",
+        TOOL_SETTINGS_MEMBER,
+    ] {
+        if let Some(value) = header.get(key) {
+            fields.insert(key.to_string(), value.clone());
+        }
+    }
+
+    fields
+}
+
+/// Reads and validates the shard tree under `root`, reassembling the ONE object graph the rest
+/// of this package has always received (`load`, `persistence.ts:3151-3301`): sessions in
+/// `index.json` order, each `core.threads[]` row carrying the `messages` that live in
+/// `threads/<id>.json`, and the identical validation on the merged result.
 ///
-/// The root-level reader is the one that answers `None` for an absent document; this accessor is
-/// for a caller that already resolved a concrete path (a test fixture, or a foreign database).
+/// An absent `index.json` is `Ok(None)` - "first run", or a root that only holds a v1 store (the
+/// v1 file is never opened: see [`legacy_database_note`]). The blast radius is v1's, not a new
+/// policy: an unreadable, unparseable, wrong-version or structurally invalid HEADER throws naming
+/// `index.json`, and so does a session record that cannot be read, parsed or attached; only a
+/// THREAD shard is tolerated, through the marker below.
 ///
 /// # Errors
 ///
-/// As [`read_harness_database`], plus [`ApiError::not_found`] when `path` does not exist.
-pub fn read_harness_database_file(path: &Path) -> Result<HarnessDatabase, ApiError> {
-    let text = match read_state_text(path)? {
-        Some(text) => text,
+/// [`ApiError::bad_request`] naming the file and the TS sentence for a malformed header, a bad
+/// index entry, or a merged shape failure; [`ApiError::internal`] for a failed open or a session
+/// record file the header names but the tree does not hold.
+#[must_use = "the result says whether the database exists and is readable"]
+pub fn read_harness_database(root: &Path) -> Result<Option<HarnessDatabase>, ApiError> {
+    let index = index_file_path(root);
+
+    let text = match read_shard_text(&index, "the harness database")? {
         None => {
-            return Err(ApiError::not_found(format!(
-                "{}: Could not read the harness database: {}",
-                display(path),
-                MISSING_FILE_MESSAGE
-            )));
+            // First run (nothing was ever written here), or a root that only holds a v1 store.
+            // Either way the caller gets `None` and builds an empty database, and the footprint
+            // resets - a load that never saw a tree primes nothing to erase.
+            set_footprint(root, ShardFootprint::default());
+
+            return Ok(None);
         }
+        Some(text) => text,
     };
 
-    parse_state_document(path, &text)
+    let parsed: Value = serde_json::from_str(&text).map_err(|error| {
+        ApiError::bad_request(format!(
+            "{}: The harness database is not valid JSON: {error}",
+            display(&index)
+        ))
+    })?;
+
+    let header = parsed
+        .as_object()
+        .ok_or_else(|| shape_error(&index, "The harness database must be an object."))?;
+
+    // The `sessions` list is the ONLY thing `validate_document` cannot check here: the header's
+    // list is `[{ id, ordinal }]`, not records, so its array-ness is checked here and its
+    // CONTENTS are what the loop below opens.
+    let entries = header
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| shape_error(&index, "The harness database sessions must be an array."))?;
+
+    // The header's own fields - version FIRST, then the registry and the operator blocks - go
+    // through the validator that already owns them, with an empty session list standing in for
+    // the shards (`:3205-3209`). A v1/v3/999 header is therefore refused before a single field
+    // is interpreted with today's meanings.
+    let header_fields = harness_header_fields_of(header);
+    let mut header_document = header_fields.clone();
+    header_document.insert("sessions".to_string(), Value::Array(Vec::new()));
+
+    validate_document(&Value::Object(header_document))
+        .map_err(|reason| shape_error(&index, &reason))?;
+
+    let mut sessions: Vec<Value> = Vec::with_capacity(entries.len());
+    let mut session_ids: BTreeSet<String> = BTreeSet::new();
+    let mut thread_ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for (position, entry) in entries.iter().enumerate() {
+        let label = format!("sessions[{position}]");
+        let listed = entry.as_object();
+        let id = listed
+            .and_then(|row| row.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty());
+
+        let Some(id) = id else {
+            return Err(shape_error(
+                &index,
+                &format!("{label} must name a session id."),
+            ));
+        };
+
+        // v1 caught a duplicated id in `readHarnessDatabase`; here it would be two records under
+        // one path, so it is refused with the same message first (`:3221-3225`).
+        if session_ids.contains(id) {
+            return Err(shape_error(
+                &index,
+                &format!("The harness database lists session \"{id}\" more than once."),
+            ));
+        }
+
+        // The id is a DIRECTORY NAME, so it goes through the same grammar a thread id gets: a
+        // hand-edited `../../x` here would address - and on the next commit
+        // `eraseVanishedShards` would recursively DELETE - a tree outside this namespace
+        // (`:3227-3242`). Refused HERE, fatally, naming `index.json`.
+        if !session_id_is_grammar_ok(id) {
+            return Err(shape_error(
+                &index,
+                &format!(
+                    "{label} names session \"{id}\", which is not one safe path segment \
+                     (\"[A-Za-z0-9][A-Za-z0-9._-]*\") and so has no shard directory."
+                ),
+            ));
+        }
+
+        session_ids.insert(id.to_string());
+
+        let session_file = session_file_path(root, id);
+        let session_text = match read_shard_text(&session_file, "the harness session record")? {
+            Some(text) => text,
+            None => {
+                // A session file CAN be gone: the ordered commit makes that an external deletion,
+                // same shape as a half-written document in v1 (`:3247-3254`).
+                return Err(ApiError::internal(format!(
+                    "{}: Could not read the harness session record: {HARNESS_INDEX_FILE} lists \
+                     session \"{id}\" at position {position}, but its record file is missing. \
+                     The shard was removed after the header was committed; nothing was deleted \
+                     by this build.",
+                    display(&session_file)
+                )));
+            }
+        };
+
+        let mut document: Value = serde_json::from_str(&session_text).map_err(|error| {
+            ApiError::bad_request(format!(
+                "{}: The harness session record is not valid JSON: {error}",
+                display(&session_file)
+            ))
+        })?;
+
+        attach_thread_transcripts(
+            root,
+            id,
+            &mut document,
+            thread_ids.entry(id.to_string()).or_default(),
+        )?;
+
+        sessions.push(document);
+    }
+
+    // One validation of one merged graph - the same call, the same messages (`sessions[<position>]`
+    // is the position in `index.json`'s order) and the same all-or-nothing outcome the v1 document
+    // had (`:3275-3294`). The footprint moves only AFTER it: nothing may erase bytes this reader
+    // never accepted.
+    let mut merged = header_fields;
+    merged.insert("sessions".to_string(), Value::Array(sessions));
+
+    validate_document(&Value::Object(merged.clone()))
+        .map_err(|reason| shape_error(&index, &reason))?;
+
+    let mut database: HarnessDatabase = serde_json::from_value(Value::Object(merged))
+        .map_err(|error| shape_error(&index, &error.to_string()))?;
+
+    normalize_database(&mut database);
+    set_footprint(
+        root,
+        ShardFootprint {
+            sessions: session_ids,
+            threads: thread_ids,
+        },
+    );
+
+    Ok(Some(database))
+}
+
+/// Puts every thread transcript back on the rows that index it, IN THE ORDER `session.json` lists
+/// those rows (`attachThreadTranscripts`, `persistence.ts:3317-3365`), and records the shard
+/// footprint's owners as it goes.
+///
+/// Torn-set rule: a row whose shard file is NOT there gets [`HARNESS_MISSING_THREAD_TRANSCRIPT`]
+/// as its transcript - a marker STRING the downstream tolerance explains - and its id deliberately
+/// does NOT join `owners` (there is no file on disk to erase on the next commit). An unparseable
+/// shard, or one that is not an envelope, hands back its RAW TEXT, so the bytes survive in
+/// `invalidThreads.messages` for the editor to show. A foreign id (not a generated host thread id)
+/// keeps its row inline: `split_session_record` never moved it, and the snapshot's own reader
+/// refuses it with the precise reason on restore.
+fn attach_thread_transcripts(
+    root: &Path,
+    session_id: &str,
+    document: &mut Value,
+    owners: &mut BTreeSet<String>,
+) -> Result<(), ApiError> {
+    let Some(rows) = document
+        .get_mut("core")
+        .and_then(|core| core.get_mut("threads"))
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+
+    for row in rows.iter_mut() {
+        let Some(row) = row.as_object_mut() else {
+            continue;
+        };
+
+        let Some(id) = row.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+
+        if !thread_id_is_grammar_ok(&id) {
+            continue;
+        }
+
+        let file = thread_file_path(root, session_id, &id);
+
+        match read_shard_text(&file, "the harness thread shard")? {
+            None => {
+                row.insert(
+                    "messages".to_string(),
+                    json!(HARNESS_MISSING_THREAD_TRANSCRIPT),
+                );
+            }
+            Some(text) => {
+                owners.insert(id);
+                row.insert("messages".to_string(), thread_transcript_of(&text));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// The transcript one thread shard carries (`harnessThreadTranscriptOf`, `persistence.ts:2766-2776`).
+///
+/// A well-formed envelope hands back `messages` EXACTLY as stored - including a value that is not
+/// a message array at all, because the tolerance component is what explains a broken transcript,
+/// and its message must be the one the operator reads. Anything else - not JSON, a bare array, an
+/// object with no `messages` key - hands back the RAW TEXT.
+fn thread_transcript_of(text: &str) -> Value {
+    if let Ok(envelope) = serde_json::from_str::<Value>(text)
+        && let Some(messages) = envelope.as_object().and_then(|row| row.get("messages"))
+    {
+        return messages.clone();
+    }
+
+    Value::String(text.to_string())
 }
 
 /// The stable text of a failed open on a missing document. Node spells this
@@ -1805,93 +2296,305 @@ pub fn read_harness_database_file(path: &Path) -> Result<HarnessDatabase, ApiErr
 /// platform error string into a test.
 pub const MISSING_FILE_MESSAGE: &str = "no such file or directory";
 
-/// Reads the document's bytes, or `None` for an absent file.
-fn read_state_text(file: &Path) -> Result<Option<String>, ApiError> {
+/// Reads one shard's bytes, or `None` when the file is simply not there. ONLY a missing file
+/// counts as absent: any other open failure is a real failure and throws naming the shard
+/// (`readShardText`, `persistence.ts:3066-3077`).
+fn read_shard_text(file: &Path, label: &str) -> Result<Option<String>, ApiError> {
     match fs::read_to_string(file) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(ApiError::internal(format!(
-            "{}: Could not read the harness database: {error}",
+            "{}: Could not read {label}: {error}",
             display(file)
         ))),
     }
 }
 
-/// Parses and validates one document body, reproducing `load()`'s two wrappers (`:1556-1574`).
-fn parse_state_document(file: &Path, text: &str) -> Result<HarnessDatabase, ApiError> {
-    let parsed: Value = serde_json::from_str(text).map_err(|error| {
-        ApiError::bad_request(format!(
-            "{}: The harness database is not valid JSON: {error}",
-            display(file)
-        ))
-    })?;
-
-    validate_document(&parsed).map_err(|reason| {
-        ApiError::bad_request(format!(
-            "{}: The harness database has an invalid shape or version: {reason}",
-            display(file)
-        ))
-    })?;
-
-    let mut database: HarnessDatabase = serde_json::from_value(parsed).map_err(|error| {
-        ApiError::bad_request(format!(
-            "{}: The harness database has an invalid shape or version: {error}",
-            display(file)
-        ))
-    })?;
-
-    normalize_database(&mut database);
-
-    Ok(database)
-}
-
-// ---------------------------------------------------------------------------
-// Write (`persistence.ts:1398-1511`)
-// ---------------------------------------------------------------------------
-
-/// The commit payload: `{ ...database, version: HARNESS_DATABASE_VERSION, savedAt }`,
-/// two-space pretty-printed (`serializeHarnessDatabase`, `persistence.ts:1398-1399`).
-///
-/// The writer stamps BOTH fields, so a caller cannot persist a stale version or a stale
-/// timestamp by accident.
+/// The v1 store beside this tree, reported once and never touched (rule: no migration -
+/// `noteLegacyHarnessDatabase`, `persistence.ts:3105-3125`). `None` when there is no v1 file.
 #[must_use]
-pub fn serialize_harness_database(database: &HarnessDatabase, saved_at: u64) -> String {
-    let mut document = serde_json::to_value(database).unwrap_or(Value::Null);
+pub fn legacy_database_note(root: &Path) -> Option<String> {
+    let legacy = state_file_path(root);
 
-    if let Some(object) = document.as_object_mut() {
-        object.insert("version".to_string(), json!(HARNESS_DATABASE_VERSION));
-        object.insert("savedAt".to_string(), json!(saved_at));
+    if !legacy.exists() {
+        return None;
     }
 
-    serde_json::to_string_pretty(&document).unwrap_or_else(|_| "{}".to_string())
+    Some(format!(
+        "The harness database at {} is the single-file v1 store, which this build (database \
+         version {HARNESS_DATABASE_VERSION}) cannot read; it is not read, rewritten, renamed or \
+         deleted, so an older build can still open it. This build starts empty and writes its \
+         own v2 layout ({HARNESS_INDEX_FILE} plus {HARNESS_SESSIONS_DIR}/<sessionId>/**) beside it.",
+        display(&legacy)
+    ))
 }
 
-/// The atomic full-document commit (`save` + `writeHarnessDatabaseFile`, `:1448-1511` +
-/// `:1584-1597`).
+// ---------------------------------------------------------------------------
+// Write (`persistence.ts:3367-3551` `save` + `commitShards` + `eraseVanishedShards`)
+// ---------------------------------------------------------------------------
+
+/// Splits one session record into the bytes that belong in `session.json` and the transcripts
+/// that belong in `threads/<tid>.json` (`splitHarnessSessionRecord`, `persistence.ts:2821-2859`).
 ///
-/// `owner` is the identity baked into the staging file name (`:1419-1422`): the process id on
-/// the coordinator, `<pid>.io<threadId>` on a worker. It keeps two writers' staging names apart,
-/// which is the property the retry loop below depends on.
+/// WHY A COPY AND NOT AN EDIT: the record handed in is the LIVE one, and the store keeps using
+/// its `core` after this call returns. A row whose id is not a generated host thread id KEEPS its
+/// `messages` inline: it has no safe file name, and dropping the transcript would lose bytes the
+/// record stored. Such a row is refused by the snapshot's own reader on restore anyway, so
+/// inline is the option that cannot make the situation worse.
 ///
-/// Durability boundary, stated exactly as `:1436-1439` does: when this returns, the payload
-/// bytes are fsynced and the directory ENTRY is replaced. The directory entry is fsynced too
-/// where the platform allows it, and skipped where it does not (Windows cannot open a directory
-/// as a file).
+/// Returns the stored `core` (rows stripped) and the transcripts in `core.threads` array order -
+/// the order the shard set is written and the reader re-attaches them in.
+#[must_use]
+pub fn split_session_record(record: &HarnessSessionRecord) -> (Value, Vec<(String, Value)>) {
+    let mut core = record.core.clone();
+    let mut transcripts: Vec<(String, Value)> = Vec::new();
+
+    let Some(rows) = core.get_mut("threads").and_then(Value::as_array_mut) else {
+        return (core, transcripts);
+    };
+
+    for row in rows.iter_mut() {
+        let Some(object) = row.as_object() else {
+            continue;
+        };
+
+        let Some(id) = object.get("id").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+
+        // Nothing to move: a row without `messages` is the torn state the reader produces, and
+        // an id that cannot be a file name stays inline (`:2839-2841`).
+        if !thread_id_is_grammar_ok(&id) || !object.contains_key("messages") {
+            continue;
+        }
+
+        transcripts.push((id, row.get("messages").cloned().unwrap_or(Value::Null)));
+
+        if let Some(object) = row.as_object_mut() {
+            object.remove("messages");
+        }
+    }
+
+    (core, transcripts)
+}
+
+/// The bytes of one transcript shard: `{ version, sessionId, id, messages }`, compact
+/// (`serializeHarnessShard`, `persistence.ts:2865-2882`). A transcript DOES carry the version and
+/// its session: the file is the smallest unit a recovery tool (or a human) picks up alone, and
+/// `sessionId` is what ties it back to the record that indexes it.
+#[must_use]
+pub fn thread_shard_payload(session_id: &str, thread_id: &str, messages: &Value) -> Value {
+    json!({
+        "version": HARNESS_DATABASE_VERSION,
+        "sessionId": session_id,
+        "id": thread_id,
+        "messages": messages,
+    })
+}
+
+/// The document-level fields of a database, as the bytes `index.json` holds
+/// (`harnessIndexDocumentOf`, `persistence.ts:2790-2807`). `saved_at` is stamped HERE exactly
+/// like the v1 serializer stamped it, and it is the ONLY wall-clock stamp in the layout: a
+/// session or a thread shard is content. Key order is fixed and mirrors the writer's, so a load
+/// -> save cycle lands on the same bytes. `toolSettings` rides the document's flattened `extra`
+/// (where `Store::database_of` puts it) and is emitted in the writer's slot.
+#[must_use]
+pub fn serialize_index_document(database: &HarnessDatabase, saved_at: u64) -> Value {
+    let mut document = Map::new();
+
+    document.insert("version".to_string(), json!(HARNESS_DATABASE_VERSION));
+    document.insert("savedAt".to_string(), json!(saved_at));
+    document.insert(
+        "registry".to_string(),
+        serde_json::to_value(&database.registry).unwrap_or(Value::Array(Vec::new())),
+    );
+
+    if let Some(deleted) = &database.deleted {
+        document.insert("deleted".to_string(), json!(deleted));
+    }
+
+    if let Some(settings) = &database.global_settings {
+        document.insert(
+            "globalSettings".to_string(),
+            serde_json::to_value(settings).unwrap_or(Value::Null),
+        );
+    }
+
+    if let Some(settings) = &database.plugin_settings {
+        document.insert("pluginSettings".to_string(), json!(settings));
+    }
+
+    if let Some(tools) = database.extra.get(TOOL_SETTINGS_MEMBER) {
+        document.insert(TOOL_SETTINGS_MEMBER.to_string(), tools.clone());
+    }
+
+    // Live-map insertion order, preserved verbatim: the order v1's document carried, and the
+    // order `load()` restores in. `ordinal` is INFORMATIONAL - the array order is the order.
+    document.insert(
+        "sessions".to_string(),
+        Value::Array(
+            database
+                .sessions
+                .iter()
+                .enumerate()
+                .map(|(position, record)| json!({ "id": record.id, "ordinal": position + 1 }))
+                .collect(),
+        ),
+    );
+
+    Value::Object(document)
+}
+
+/// The ordered shard commit (`save` -> `commitShards`, `persistence.ts:3386-3449`): per session,
+/// the thread shards FIRST, then that session's `session.json` (the file that indexes them),
+/// then `index.json` once every session is durable, and the shards the new document no longer
+/// names LAST of all ([`erase_vanished_shards`]). A crash between any two steps therefore leaves
+/// a footprint the committed header does not name (an extra session directory, an extra
+/// transcript file: ignored on read), and never a file the header names while missing. The index
+/// is the COMMIT POINT: a mid-sequence failure leaves the committed prefix consistent with no
+/// index bump.
+///
+/// `owner` is the identity baked into every staging file name (`persistence.ts:2417-2428`): the
+/// process id, which keeps two writers' staging names apart - the property the retry loop in
+/// [`write_file_atomic`] depends on.
+///
+/// Durability boundary, stated exactly as `persistence.ts:2438-2441` does: when this returns,
+/// each shard's payload bytes are fsynced and its directory ENTRY is replaced. The directory
+/// entry is fsynced too where the platform allows it, and skipped where it does not.
 ///
 /// # Errors
 ///
 /// [`ApiError::internal`] naming the canonical file and the failing step, after the bounded
-/// retry budget is spent.
+/// retry budget is spent; the committed prefix stays consistent and the index is NOT bumped.
 pub fn write_harness_database(
     root: &Path,
     database: &HarnessDatabase,
     owner: &str,
 ) -> Result<(), ApiError> {
     let directory = state_dir(root);
-    let file = state_file_path(root);
-    let payload = serialize_harness_database(database, events::now_millis());
+    let index = index_file_path(root);
+    let saved_at = events::now_millis();
 
-    write_file_atomic(&directory, &file, &payload, owner, HARNESS_DATABASE_FILE)
+    let mut sessions_now: BTreeSet<String> = BTreeSet::new();
+    let mut threads_now: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for record in &database.sessions {
+        // The grammar backstop every other call site has (`save()` reaches
+        // `harnessSessionShardName` for every id it writes): a store-minted id always passes, a
+        // foreign one is refused HERE rather than written to a directory the next erase pass
+        // would then delete recursively.
+        session_shard_name(&record.id)?;
+
+        // Split, never mutate: `record` is the live one the store keeps using.
+        let (stored_core, transcripts) = split_session_record(record);
+
+        sessions_now.insert(record.id.clone());
+        let ids = threads_now.entry(record.id.clone()).or_default();
+
+        for (thread_id, messages) in &transcripts {
+            ids.insert(thread_id.clone());
+
+            let file = thread_file_path(root, &record.id, thread_id);
+            let payload =
+                serde_json::to_string(&thread_shard_payload(&record.id, thread_id, messages))
+                    .unwrap_or_else(|_| "{}".to_string());
+
+            write_file_atomic(
+                &threads_dir_path(root, &record.id),
+                &file,
+                &payload,
+                owner,
+                &staging_prefix(&file),
+            )?;
+        }
+
+        let mut stored = serde_json::to_value(record).unwrap_or(Value::Null);
+
+        if let Some(object) = stored.as_object_mut() {
+            object.insert("core".to_string(), stored_core);
+        }
+
+        let file = session_file_path(root, &record.id);
+        let payload = serde_json::to_string(&stored).unwrap_or_else(|_| "{}".to_string());
+
+        write_file_atomic(
+            &session_dir_path(root, &record.id),
+            &file,
+            &payload,
+            owner,
+            &staging_prefix(&file),
+        )?;
+    }
+
+    // The index LAST, once every session is durable: the commit point.
+    let payload = serde_json::to_string(&serialize_index_document(database, saved_at))
+        .unwrap_or_else(|_| "{}".to_string());
+
+    write_file_atomic(&directory, &index, &payload, owner, &staging_prefix(&index))?;
+
+    // The shards the new document no longer names, LAST of all.
+    let previous = take_footprint(root);
+    erase_vanished_shards(root, &previous, &sessions_now, &threads_now);
+    set_footprint(
+        root,
+        ShardFootprint {
+            sessions: sessions_now,
+            threads: threads_now,
+        },
+    );
+
+    Ok(())
+}
+
+/// Staging prefix for a shard commit: the shard's OWN canonical file name
+/// (`session.json.<owner>.<n>.tmp`, `thread-7.json.<owner>.<n>.tmp`, `index.json.<owner>.<n>.tmp`),
+/// because a shard directory holds many files and one flat family named after a file that is not
+/// there would be unreadable (`commitHarnessFile`'s `path.basename(file)`,
+/// `persistence.ts:2451-2457`, `writeHarnessShardFile` at `:2947-2951`).
+fn staging_prefix(file: &Path) -> String {
+    file.file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+/// Erases the shards the committed header no longer names (`eraseVanishedShards`,
+/// `persistence.ts:3501-3528`): a session that left the map loses its `session.json` and its
+/// whole `threads/` tree - the session DIRECTORY and its `events.jsonl` are KEPT (v1's outcome,
+/// and what the store's own `remove()` counts on). A transcript retired by the cap loses its file.
+///
+/// Best-effort, deliberately: the header is already durable, so the COMMITTED state is correct
+/// whatever a failed unlink does to the leftover bytes - a stale shard is ignored by the reader
+/// (the index is authoritative) and a stale `session.json` costs disk, not correctness.
+fn erase_vanished_shards(
+    root: &Path,
+    previous: &ShardFootprint,
+    sessions_now: &BTreeSet<String>,
+    threads_now: &BTreeMap<String, BTreeSet<String>>,
+) {
+    for id in &previous.sessions {
+        if sessions_now.contains(id) {
+            continue;
+        }
+
+        let _ = fs::remove_file(session_file_path(root, id));
+        let _ = fs::remove_dir_all(threads_dir_path(root, id));
+    }
+
+    for (id, previous_threads) in &previous.threads {
+        // A vanished session already removed its whole `threads/` tree above.
+        if !sessions_now.contains(id) {
+            continue;
+        }
+
+        let kept = threads_now.get(id);
+
+        for thread_id in previous_threads {
+            if kept.is_some_and(|kept| kept.contains(thread_id)) {
+                continue;
+            }
+
+            let _ = fs::remove_file(thread_file_path(root, id, thread_id));
+        }
+    }
 }
 
 /// Reads the global agent overlay (`readHarnessAgentRecords`, `persistence.ts:1621-1662`).
@@ -1926,11 +2629,10 @@ pub fn read_harness_agent_records(root: &Path) -> Result<Vec<HarnessAgentRecord>
     })
 }
 
-/// Commits the overlay with the same staging+fsync+rename discipline as `state.json`
-/// (`writeHarnessAgentRecords`, `persistence.ts:1668-1685`).
+/// Commits the overlay with the same staging+fsync+rename discipline as every other shard
+/// (`writeHarnessAgentRecords`, `persistence.ts:3652-3669`).
 ///
-/// The staging prefix is this file's own name, not `state.json.` - see the note in
-/// [`write_file_atomic`].
+/// The staging prefix is this file's own name - see the note in [`write_file_atomic`].
 ///
 /// # Errors
 ///
@@ -1949,11 +2651,12 @@ pub fn write_harness_agent_records(
 
 /// The overlay document: a BARE ARRAY of agent records.
 ///
-/// This is the shape TS writes (`persistence.ts:1679`), and the shape a deployment that has ever
-/// run the TS server already holds on disk — an uplifter that wrote `{ version, records }` here would
-/// put the registry's own file behind an envelope its reader does not speak. [`parse_harness_agent_records`]
-/// still ACCEPTS both spellings, so a `state/agents.json` an earlier build of this crate wrote keeps
-/// loading, and the envelope's `version` still gates a future format change on the way in.
+/// This is the shape TS writes (`persistence.ts:3663` `JSON.stringify([...records], null, 2)`) and
+/// the shape its reader requires - `readHarnessAgentRecords` throws
+/// `The harness agent overlay must be an array of agent records.` on anything else
+/// (`:3630-3632`). The `{ version, records }` envelope an earlier build of THIS crate wrote is
+/// therefore not read either: same stance as `state.json`, and a root carrying one gets the loud
+/// refusal the reference gives, naming the file.
 #[must_use]
 pub fn serialize_agent_records(records: &[HarnessAgentRecord]) -> Value {
     let entries: Vec<Value> = records
@@ -1964,8 +2667,8 @@ pub fn serialize_agent_records(records: &[HarnessAgentRecord]) -> Value {
     Value::Array(entries)
 }
 
-/// Parses the overlay text in either spelling (`readHarnessAgentRecords` + `readAgentRecord`,
-/// `persistence.ts:436-477`, `:1640-1661`).
+/// Parses the overlay text: a BARE ARRAY of records, or the reference's refusal
+/// (`readHarnessAgentRecords` + `readAgentRecord`, `persistence.ts:3605-3646`, `:917-958`).
 ///
 /// # Errors
 ///
@@ -1978,45 +2681,16 @@ pub fn parse_harness_agent_records(text: &str) -> Result<Vec<HarnessAgentRecord>
         ))
     })?;
 
-    let entries = if let Some(list) = parsed.as_array() {
-        // The TS shape: one array of records, no envelope.
-        list.clone()
-    } else if let Some(object) = parsed.as_object() {
-        if let Some(version) = object.get("version") {
-            let number = version
-                .as_f64()
-                .filter(|value| value.fract() == 0.0 && *value > 0.0)
-                .map(|value| value as u64);
-
-            match number {
-                Some(value)
-                    if u32::try_from(value).unwrap_or(u32::MAX) == HARNESS_AGENT_FILE_VERSION => {}
-                Some(value) => {
-                    return Err(ApiError::bad_request(format!(
-                        "Unsupported harness agent overlay version {value}; this server reads version {HARNESS_AGENT_FILE_VERSION}."
-                    )));
-                }
-                None => {
-                    return Err(ApiError::bad_request(
-                        "The harness agent overlay version must be a positive integer.",
-                    ));
-                }
-            }
-        }
-
-        object
-            .get("records")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_else(|| {
-                // `{}` with no `records` at all is the writer's "no decisions" answer.
-                Vec::new()
-            })
-    } else {
+    // `if (!Array.isArray(parsed)) throw new TypeError('The harness agent overlay must be an
+    // array of agent records.')` (`:3630-3632`) - the envelope this crate used to write is a
+    // FOREIGN document here, and is refused rather than translated.
+    let Some(list) = parsed.as_array() else {
         return Err(ApiError::bad_request(
             "The harness agent overlay must be an array of agent records.",
         ));
     };
+
+    let entries = list.clone();
 
     let mut records: Vec<HarnessAgentRecord> = Vec::with_capacity(entries.len());
     let mut seen: Vec<String> = Vec::with_capacity(entries.len());

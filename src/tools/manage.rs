@@ -796,6 +796,8 @@ mod tests {
             fetch_enabled: true,
             downloads_root: None,
             tool_settings: crate::tools::settings::ToolSettings::default(),
+            browser: None,
+            canvas: None,
         }
     }
 
@@ -821,9 +823,11 @@ mod tests {
             names[0], "toolRequest",
             "toolRegistry is not registered here"
         );
+        // W7b flipped `threadFork` (the branch runtime landed): it is a LIVE row now, so the
+        // inventory carries it like every other registered name.
         assert!(
-            !names.contains(&"delegate"),
-            "a missing-capability row is absent"
+            names.contains(&"threadFork"),
+            "the flipped row is live (W7b)"
         );
         assert_eq!(names[names.len() - 1], "toolWordCount");
         assert_eq!(
@@ -1073,13 +1077,19 @@ mod tests {
             details_row("toolRequest", &policy(&[]), &[], &options()).expect("a catalogue row");
         assert_eq!(core["enabled"], json!(true));
 
-        // A MISSING-CAPABILITY row is not a live registration: `toolManage details delegate` is the
-        // toolbox's unknown-name sentence, never a row claiming `enabled: false` for a name that is
-        // not in the registry (T15-F3).
-        let absent = details_row("delegate", &policy(&[]), &[], &options()).expect_err("absent");
+        // A MISSING-CAPABILITY row is not a live registration: `toolManage details <absent>` is
+        // the toolbox's unknown-name sentence, never a row claiming `enabled: false` for a name
+        // that is not in the registry (T15-F3). W7 flipped `delegate`, W7b flipped `threadFork`,
+        // W8 flipped the thread read pair, W8b flipped `threadSend`/`threadDelete`, W9a flipped
+        // `records`/`profiles`/`chapters`/`locations` (the record engine landed), W10 flipped
+        // `knowledge` (the article base landed) and W11 flipped `canvas`/`userDraw`/`userView`
+        // (the canvas family landed), so the absent example is `toolRegistry` — the staged pair
+        // is all that is left.
+        let absent =
+            details_row("toolRegistry", &policy(&[]), &[], &options()).expect_err("absent");
         assert_eq!(
             absent.message(),
-            "Tool \"delegate\" is not registered in this harness. Use operation \"list\" for the inventory."
+            "Tool \"toolRegistry\" is not registered in this harness. Use operation \"list\" for the inventory."
         );
     }
 
@@ -1160,8 +1170,12 @@ mod tests {
         );
 
         // A MISSING-CAPABILITY name is not a live registration at all, and neither is a name this
-        // harness never held: both answer the toolbox's unknown-name sentence (T15-F3).
-        for absent in ["records", "definitelyNotATool"] {
+        // harness never held: both answer the toolbox's unknown-name sentence (T15-F3). W9a moved
+        // the example off `records` (Live); W10 moved it again — `knowledge` is Live now (the
+        // article base landed); W11 flipped `canvas` (the canvas family landed), so the pair
+        // that answers "not registered" is `toolRegistry` (the staged pair) and a name the
+        // catalogue never held.
+        for absent in ["toolRegistry", "definitelyNotATool"] {
             let unknown = source_row(absent, &[], &options()).expect_err("not registered");
             assert_eq!(
                 unknown.message(),

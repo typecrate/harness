@@ -61,6 +61,635 @@ pub struct ToolPolicy {
     pub withheld: Vec<String>,
 }
 
+/// THE CALLER'S AGENT IDENTITY (W6, the seam W7's `delegate`/`threadSend`/`threadFork` consume).
+///
+/// TypeScript origin: `ToolContext.agent`'s brain (`src/engine/types/index.ts` — `name`,
+/// `rankOf(brain)`, `brain.model()`). The store RESOLVES the trio at turn claim
+/// (`store/turns.rs build_input`: the thread's own agent binding, else the definition's entry
+/// agent; rank through `read::session_agent_rank`; model through `read::agent_model`) and the
+/// turn loop flows it onto [`ToolExecCtx`] beside the thread id and the run depth.
+///
+/// THE DEFAULT IS "UNRESOLVED", and the two halves say so honestly: an empty name (the turn
+/// loop's [`crate::turn::PRIMARY_AGENT`] fallback stands in for events and the ledger) and
+/// [`contract::LOWEST_AGENT_RANK`] — a caller nothing ranked has no authority, never the
+/// highest letter the `Default` derive would hand out. A tool that ignores identity never
+/// reads this struct; W7's doors read `name` (the brief's owner), `rank` (the delegation
+/// arithmetic `contract::is_lower_rank` needs) and `model` (the child's baseline).
+#[derive(Clone, Debug)]
+pub struct AgentIdentity {
+    /// The agent name, as the session binds it. Empty means "unresolved" (a bare executor
+    /// test with no session); the reader applies its own default (`PRIMARY_AGENT`).
+    pub name: String,
+    /// The authority letter the session's rank ladder resolves for this agent.
+    pub rank: contract::AgentRank,
+    /// The model this agent runs with (the `read::agent_model` ladder's answer).
+    pub model: String,
+    /// THE ANCESTRY CHAIN (W7): the agents of the runs ABOVE this one, oldest first — the
+    /// Rust spelling of TS's `RunState.lineage` (`runAgent`'s `ancestors = parent?.lineage`).
+    /// A root run carries NONE; a delegation child carries its caller's chain plus nothing
+    /// of its own (the child's own name joins the chain only in ITS children's copies).
+    /// The `delegate` door's cycle guard reads it (`harness.ts:18776-18780`: the target must
+    /// not already be in the chain) and the depth ceiling reads the chain's length.
+    pub lineage: Vec<String>,
+    /// THE BRANCH CLAIM (W7b): `Some` exactly when this identity belongs to a `threadFork`
+    /// BRANCH run — the Rust carrier of TS's `agentBranchOf(caller)` branch metadata
+    /// (`engine/core/branch.ts:137`). The three write doors (`delegate` here; `threadSend`/
+    /// `threadDelete` in W8) read it for the branch-write refusal (`harness.ts:7103-7110`:
+    /// a branch may not write into the conversation that forked it unless the fork passed
+    /// `allowFamilyWrites: true`). A root run and a delegated child carry NONE.
+    pub branch: Option<BranchClaim>,
+}
+
+/// THE BRANCH CLAIM (`AgentIdentity::branch`, W7b): the identity facts a branch run's tool
+/// contexts carry about the branch they run inside — TS's `agentBranchOf(brain)` plus the
+/// branch record's opt-in flag and owner linkage (`harness.ts:9495-9560`). The delegate
+/// door's FIRST gate reads it (`branchWriteRefusalFor`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchClaim {
+    /// The branch id — the `branch-N` string that doubles as the invocation id and the
+    /// `threadRead` address.
+    pub branch_id: String,
+    /// The fork's `allowFamilyWrites: true` opt-in, recorded at creation (`harness.ts:14601-14603`:
+    /// strictly `=== true`; absence is `false`).
+    pub allow_family_writes: bool,
+    /// The persistent conversation the branch forked from (`HarnessBranchSummary.threadId`):
+    /// what the refusal sentence names. Absent for a threadless requester.
+    pub owner_thread_id: Option<String>,
+    /// The branch is still RUNNING — the refusal's third condition (`harness.ts:9551`: a
+    /// terminal branch has no run to speak through). Stamped `true` at seed time; the claim
+    /// only ever rides a live branch run.
+    pub running: bool,
+}
+
+impl Default for AgentIdentity {
+    /// Unresolved: empty name, LOWEST rank, no model, no ancestry, no branch claim. See the struct note.
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            rank: contract::LOWEST_AGENT_RANK,
+            model: String::new(),
+            lineage: Vec::new(),
+            branch: None,
+        }
+    }
+}
+
+/// THE NESTED-RUN SEED (W7): what a delegated child's [`TurnInput`] carries BEYIDES the
+/// prompt, so the child's own turn loop registers its ledger row under the RIGHT kind and
+/// the RIGHT identity, and its tool contexts state the ancestry and depth TS's `RunState`
+/// would (`harness.ts:18689+ runAgent`'s parameters). `None` is the root-run posture: the
+/// turn loop mints a [`contract::AgentRunKind::Root`] row under a fresh uuid, exactly as
+/// before W7.
+///
+/// The [`AgentRunStart`](crate::ports::AgentRunStart) parent pair is threaded onto the
+/// child's ledger row (`parentCallId`/`parentScope`, TS's record fields), and the child's
+/// [`ToolExecCtx::run_depth`](crate::ports::ToolExecCtx) reads `depth`.
+#[derive(Clone, Debug)]
+pub struct RunSeed {
+    /// The invocation id the child's ledger row carries — minted by the HOST (the W7
+    /// identity carrier: the child writes its own id out through the seed, so the delegating
+    /// door addresses its record instead of guessing one).
+    pub invocation_id: String,
+    /// What the child IS on the ledger (`AgentRunKind::Delegation` / `Fork`).
+    pub kind: AgentRunKind,
+    /// The parent tool call's id and scheduler scope (the ledger record's `parentCallId` /
+    /// `parentScope` pair — a call id is unique only within one run, so the pair is what
+    /// identifies the child exactly).
+    pub parent_call_id: Option<String>,
+    pub parent_scope: Option<String>,
+    /// The ancestry chain the child's own contexts carry (its caller's chain plus the
+    /// caller's name — [`AgentIdentity::lineage`]).
+    pub lineage: Vec<String>,
+    /// The child's run depth (the caller's depth plus one; TS's `(parent?.depth ?? 0) + 1`).
+    pub depth: u32,
+    /// THE CHILD'S TOOL ALLOWLIST (`scope.tools`, `harness.ts` `toolScope`): `None` is the
+    /// historical unrestricted child. The child's launch round gates every call against it
+    /// (`harness.ts:13338-13341`) and its declarations are filtered through it
+    /// (`harness.ts:4723-4735`); `toolRequest` always survives (the escape hatch,
+    /// `isScopeEscapeHatch`).
+    pub tool_scope: Option<Vec<String>>,
+    /// The per-child turn bound (`maxTurns`, `harness.ts` `RunState.maxTurns`): `None` means
+    /// "inherit the harness-wide bound". The claim path floors the run's iteration budget
+    /// with it — it can only LOWER what the child may do.
+    pub max_turns: Option<u64>,
+    /// THE LINKED SIGNAL (W7, `harness.ts:7388` `linkSignals(caller, timeout)`): the host's
+    /// child token. The claim path mints the run's cancellation token as a CHILD of it, so the
+    /// `toolCancel` cascade (the calling task's token) and the timeout watcher both reach the
+    /// child run through one link. `None` is the root-run posture (a fresh token).
+    pub link: Option<CancellationToken>,
+    /// THE BRANCH CLAIM (W7b): `Some` for a `threadFork` branch run — the branch identity the
+    /// turn loop stamps onto `AgentIdentity::branch` at claim (`build_input`), which is what the
+    /// branch's own `delegate` door reads for the branch-write refusal. `None` everywhere else.
+    pub branch: Option<BranchClaim>,
+}
+
+/// What one invocation IS on the ledger (`AgentInvocationKind`, `types/index.ts:5798`).
+///
+/// W6 writes [`AgentRunKind::Root`] only — every run this port starts is the session's own
+/// root flow. W7's delegation/fork records join with `Delegation`/`Fork`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentRunKind {
+    /// The session's own root run (this build's only writer today).
+    #[default]
+    Root,
+    /// A `delegate` child (W7).
+    Delegation,
+    /// A `threadFork` branch (W7/W8).
+    Fork,
+    /// An automatic answer run (TS's `autoanswer`).
+    Autoanswer,
+}
+
+/// One invocation's ledger status (`AgentInvocationRecord.status`, the runtime half of
+/// `types/index.ts`). TS's durable snapshot excludes `Running` by construction — an unfinished
+/// run has no answer yet — and this port keeps that split: only terminal rows persist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentRunStatus {
+    /// Started, not settled. Never evicted by the retention policy, never snapshotted.
+    #[default]
+    Running,
+    /// Answered. `content` + `answerMessageIndex`/`answerCandidates` are this row's alone.
+    Completed,
+    /// Ended without answering, with an error. `partialContent` is its forensic text.
+    Failed,
+    /// Ended without answering by cancellation — the same forensic pair as `Failed`.
+    Cancelled,
+}
+
+/// One substantive tool-free turn a completed run produced BESIDES its answer
+/// (`HarnessAnswerCandidate`, `types/index.ts:5764-5779`): the address, the captured text,
+/// and the flag that says the capture cap (not the run) cut it. `content` is capped at
+/// [`crate::store::session::AGENT_ANSWER_CANDIDATE_CHARS`] UTF-16 units at capture.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAnswerCandidate {
+    /// 0-based index of the turn within the run's own committed transcript.
+    pub message_index: u64,
+    /// The committed text, verbatim, cut at the capture cap when it ran over.
+    pub content: String,
+    /// True when the CAP cut this text (stored content is a prefix of the committed message).
+    pub truncated: bool,
+}
+
+/// A bounded tool tally on a stopped run's record (`HarnessToolActivity`,
+/// `types/index.ts:1800-1832`): counts and tool NAMES only — never arguments or result
+/// bodies. `by_name` is omitted when the run registered no calls (absence is the fact).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolActivity {
+    /// Calls that became scheduled work (a refused call never counts).
+    pub calls: u64,
+    /// Of those, how many reached a terminal state and had the outcome handled.
+    pub settled: u64,
+    /// The busiest names (`TOOL_ACTIVITY_NAME_CAP` = 8), calls descending, name ascending.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_name: Vec<AgentToolName>,
+    /// True when the cap closed `by_name` (a top-N, not an inventory).
+    pub truncated: bool,
+}
+
+/// One name/count pair of an [`AgentToolActivity`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolName {
+    pub name: String,
+    pub calls: u64,
+}
+
+/// What [`AgentLedger::register`] needs at run start (`registerInvocation`,
+/// `engine/harness.ts:5573-5605`): the minted invocation id, the caller's resolved identity,
+/// the kind, the start stamp and (when the run owns one) the thread.
+#[derive(Clone, Debug)]
+pub struct AgentRunStart {
+    pub invocation_id: String,
+    pub agent: String,
+    pub rank: contract::AgentRank,
+    pub kind: AgentRunKind,
+    /// Epoch milliseconds, read from the run's own clock (`RunBoard::now_ms`).
+    pub started_at: u64,
+    pub thread_id: Option<String>,
+    /// THE PARENT CALL'S IDENTITY (W7, `AgentInvocationRecord.parentCallId`/`parentScope`):
+    /// set on a delegated/fork child's row by the turn loop's seed, absent on a root row.
+    /// It is what lets the delegation find ITS OWN record while a sibling delegation to the
+    /// same agent is in flight.
+    pub parent_call_id: Option<String>,
+    pub parent_scope: Option<String>,
+}
+
+/// What [`AgentLedger::finish`] carries at terminalization. ONE struct rather than an enum
+/// per status because every arm reads most of the same fields: `status` picks the terminal
+/// row (`Completed` / `Failed` / `Cancelled`), `content` is the completed answer, and the
+/// forensic pair (`error`/`partial_content`/`cancelled_at_message`) belongs to the two
+/// unfinished statuses exactly as TS's `finishInvocation` writes them.
+#[derive(Clone, Debug, Default)]
+pub struct AgentRunOutcome {
+    /// The terminal status the caller settled on (`Running` is never a finish).
+    pub status: AgentRunStatus,
+    /// The completed answer text (empty on an unfinished run, which keeps its text in
+    /// `partial_content`).
+    pub content: String,
+    pub error: Option<String>,
+    /// The last assistant text the unfinished run committed (absent when it said nothing).
+    pub partial_content: Option<String>,
+    /// Assistant turns the unfinished run had committed (absent when it committed none).
+    pub cancelled_at_message: Option<u64>,
+    /// 0-based index of the answer message within the run's own committed transcript
+    /// (completed rows only).
+    pub answer_message_index: Option<u64>,
+    /// The run's substantive tool-free turns besides the answer, oldest first, ≤4
+    /// (completed rows only; empty means the row omits the key).
+    pub answer_candidates: Vec<AgentAnswerCandidate>,
+    /// Raw tally inputs; the ledger projects the capped [`AgentToolActivity`] itself.
+    pub tool_calls: u64,
+    pub tool_settled: u64,
+    pub tool_names: Vec<(String, u64)>,
+    pub duration_ms: u64,
+}
+
+/// THE READ HALF OF THE INVOCATION LEDGER — `harness.runtime.agentManage()` /
+/// `harness.runtime.agentResult()` (`engine/harness.ts:6084-6600`), reached from the two
+/// catalogue doors through [`ToolExecCtx::agent_runs`].
+///
+/// A TRAIT RATHER THAN A STORE TYPE because the tool runtime must not import the store, and
+/// a test may script one — the same posture [`ToolDiscovery`] keeps. The store implements it
+/// over the session it names (`store::session::SessionAgentRuns`), under its lock.
+///
+/// Both answers are the TS shapes verbatim: `manage` the `agentManageView` document (roster +
+/// ring math), `result` the `agentResultFor` envelope (all four status shapes + the selector
+/// refusals). `Err` is the refusal text a FAILED tool result reports (TS's `HarnessError`).
+pub trait AgentRuns: Send + Sync {
+    /// The `agentManage` listing: every configured agent plus the ring-wide counters.
+    fn manage(&self) -> Result<Value, String>;
+
+    /// One `agentResult` read. `parameters` is the model's parsed argument object.
+    fn result(&self, parameters: &Value) -> Result<Value, String>;
+
+    /// W8: the `threadList` roster for ONE caller thread (`store::threads::model_thread_roster`).
+    /// `caller` is the store's "no conversation" spelling when the calling run has no thread.
+    /// The default is the entry's own throw - a scripted double carries no session to roster, and
+    /// the honest answer is the sentence the door itself throws with.
+    fn thread_roster(&self, _caller: &str) -> Result<Value, String> {
+        Err("threadList requires the live harness reference.".to_owned())
+    }
+
+    /// W8: one `threadRead` read - `address` (id or label), `caller` (the lineage the inactive
+    /// gate consults) and the model's parsed argument object; the answer is
+    /// `store::threads::read_thread_transcript`'s document. Same default posture as
+    /// [`Self::thread_roster`].
+    fn thread_read(
+        &self,
+        _address: &str,
+        _caller: &str,
+        _parameters: &Value,
+    ) -> Result<Value, String> {
+        Err("threadRead requires the live harness reference.".to_owned())
+    }
+
+    /// W8b: one `threadSend` delivery (`postThreadMessage`, `harness.ts:8836-9209`). `caller` is
+    /// the sender's persistent thread (the store's "no conversation" spelling for the host view),
+    /// `sender_agent` the runtime-derived sender identity (empty means "unresolved" - the store
+    /// applies its entry-agent default, the `hostActor()` posture), `branch` the sender's branch
+    /// claim when the calling run is a `threadFork` branch (the sender-branch write gate and the
+    /// attributed content read it), `target` the address (id or label) and `message` the body.
+    /// The answer is the receipt document (`{threadId, delivered, sender, senderThreadId?, note?}`);
+    /// `Err` is the refusal sentence a FAILED tool result reports. Same default posture as
+    /// [`Self::thread_roster`].
+    fn thread_send(
+        &self,
+        _caller: &str,
+        _sender_agent: &str,
+        _branch: Option<&BranchClaim>,
+        _target: &str,
+        _message: &str,
+    ) -> Result<Value, String> {
+        Err("threadSend requires the live harness reference.".to_owned())
+    }
+
+    /// W8b: one `threadDelete` release (`threadDeleteFor` + `deleteThread`, `harness.ts:10212+`
+    /// and `:9943+`). `caller` scopes the door (the "no conversation" spelling is the HOST view,
+    /// which may release any terminal conversation), `target` the address (id or label), `branch`
+    /// the caller's branch claim (the branch-write guard reads it FIRST). The answer is the
+    /// receipt document (`{deleted, removedThreadIds, removedInvocationIds, removedBranchIds}`);
+    /// `Err` is the refusal sentence. Same default posture as [`Self::thread_roster`].
+    fn thread_delete(
+        &self,
+        _caller: &str,
+        _target: &str,
+        _branch: Option<&BranchClaim>,
+    ) -> Result<Value, String> {
+        Err("threadDelete requires the live harness reference.".to_owned())
+    }
+
+    /// W9a: one RECORD-ENGINE call — the four session-store doors (`records`, `profiles`,
+    /// `chapters`, `locations`) share this one method, keyed by the tool's wire name.
+    /// `parameters` is the model's parsed argument object; `by`/`thread_id` are the ctx
+    /// identity (the W6 seam — Decision L reads them, never arguments). The answer is the
+    /// delivered envelope; `Err` is the refusal sentence a FAILED tool result reports (the
+    /// engine's `code: message`, records.ts:343-351). The default is each entry's own
+    /// "requires the live harness reference" throw — a scripted double carries no session,
+    /// and the honest answer is the sentence the door itself throws with.
+    fn records(
+        &self,
+        tool: &str,
+        _parameters: &Value,
+        _by: Option<&str>,
+        _thread_id: Option<&str>,
+    ) -> Result<Value, String> {
+        Err(format!("{tool} requires the live harness reference."))
+    }
+
+    /// W10: one KNOWLEDGE call — the deployment-scoped article base (`store::knowledge`), reached
+    /// through the SAME handle the record doors ride. `parameters` is the door-normalized operation
+    /// (the unwrap and the default-to-`list` are the DOOR's; the engine reads them verbatim). The
+    /// answer is the engine's FULL result — the door projects it (TS's `toolText` split); `Err` is
+    /// the engine's `code: message` refusal. The default is the entry's own no-seam throw: a
+    /// scripted double carries no base, and the honest answer is the sentence the door itself
+    /// throws with (the W9a `records` default's posture, verbatim shape).
+    fn knowledge(&self, _parameters: &Value) -> Result<Value, String> {
+        Err("knowledge requires a knowledge base, and this harness has none (no Harness.knowledge seam).".to_owned())
+    }
+
+    /// Issue 0019's CHILD PROBE (`delegatedRecordOf`, `harness.ts:12938-12941`): the child row
+    /// a `(parent scope, parent call)` pair stamps — `(invocation id, conversation)`, RUNNING
+    /// rows INCLUDED (a door may close while the child still runs; AC1 puts the content's
+    /// source of truth in the ledger, not in a second store of answer text). `None` is "this
+    /// call started no child" — the probe that tells an owed account from an ordinary dropped
+    /// tool. The default is the bare-executor posture: no ledger, nothing owed.
+    fn owed_child(
+        &self,
+        parent_scope: &str,
+        parent_call_id: &str,
+    ) -> Option<(String, Option<String>)> {
+        let _ = (parent_scope, parent_call_id);
+        None
+    }
+
+    /// Issue 0019's PAYMENT-TIME ACCOUNT (`owedAccountOf`, `harness.ts:13009-13060`): the
+    /// ledger row the debt points at — value first (the row carrying `invocation_id`), the
+    /// `(parent scope, parent call)` pair as fallback — and the delegate envelope the live
+    /// delivery would have inserted, rebuilt from the settled row at the default page width.
+    /// `None` means "nothing to report": the row is gone, the child is STILL running (its own
+    /// delivery answers the call when it lands), or a cancelled child produced no text (its
+    /// "account" would rewrite the clean rollback a cancelled run leaves behind). The default
+    /// is the bare-executor posture: nothing is owed.
+    fn owed_account(
+        &self,
+        invocation_id: &str,
+        parent_scope: &str,
+        parent_call_id: &str,
+    ) -> Option<String> {
+        let _ = (invocation_id, parent_scope, parent_call_id);
+        None
+    }
+}
+
+/// THE WRITE HALF OF THE INVOCATION LEDGER — `registerInvocation` / `finishInvocation`
+/// (`engine/harness.ts:5573-5605` + the terminal transition), carried by
+/// [`TurnInput::agent_ledger`] and driven by the turn loop's own start/terminal points.
+///
+/// THE W7 CONTRACT (delegate/threadFork consume this): a child run registers under its own
+/// minted invocation id with [`AgentRunKind::Delegation`] / `Fork` and its PARENT'S call id
+/// threaded through the record; a `toolCancel` of a delegation call marks that child's record
+/// `Cancelled` (this port's root-run analogue is the turn's own cancelled terminalization —
+/// see `store/session.rs`). Retention is 64 terminal rows with running rows never evicted;
+/// `finish` stamps `completedOrder` itself (the caller never orders).
+pub trait AgentLedger: Send + Sync {
+    /// Rows one invocation at run start (status `Running`, the start stamp, the identity).
+    fn register(&self, start: &AgentRunStart);
+
+    /// Commits one run's terminal row. `invocation_id` names the registered row; an unknown
+    /// id is a no-op (the run's own record died with its prune window, honestly nothing).
+    fn finish(&self, invocation_id: &str, outcome: AgentRunOutcome);
+
+    /// W8 vocabulary, run-start half: bump the thread record's `epoch` run-key discriminator and
+    /// CLEAR its `stopReason` (the reason belongs to the run that ended - TS's "the runtime clears
+    /// the key when the conversation starts a fresh turn"). A no-op for a threadless run and for
+    /// a scripted double; the store's handle writes the record under its lock.
+    fn note_run_start(&self, _thread_id: &str) {}
+
+    /// W8 vocabulary, terminalization half: write the run's stop cause onto the thread record
+    /// (`HarnessThreadRecord.stopReason`). `reason` is the turn loop's classification when it can
+    /// name the exit (`turn-cap`, `api-error`, `retries-exhausted`, `provider-network`); `None`
+    /// means a CANCELLED exit, which the implementation classifies from the record's status the
+    /// way `classifyRunStopReason` does (`stopped` -> `user-stopped`, `paused` -> `plugin-parked`,
+    /// otherwise `caller-released`). A no-op for a threadless run and for a scripted double.
+    fn note_stop(&self, _thread_id: &str, _reason: Option<&str>) {}
+}
+
+/// One roster member as the DELEGATION DOOR sees it (W7): the rank the session's ladder
+/// resolves for the member, plus the member's `delegate` opt-out state (TS's `nonDelegatable`
+/// set — `addAgent(…, { delegate: false })`, `harness.ts:7167-7176`). The door reads this
+/// through [`DelegationHost::roster`] for the rank rule; the store implements it over the
+/// session under its lock, exactly like [`AgentRuns`].
+#[derive(Clone, Debug)]
+pub struct DelegationRosterEntry {
+    pub name: String,
+    pub rank: contract::AgentRank,
+    /// `false` when the member opted out of delegation (`delegate: false`); the opt-out is
+    /// enforced at the refusal site too, not only by the declaration's honest absence.
+    pub delegatable: bool,
+}
+
+/// One delegation the door hands the host (W7, `delegateFor`'s run leg —
+/// `harness.ts:7391-7406`): everything the host needs to resolve the child's conversation,
+/// seed its run and await its settlement. The rank rule, the input gates, the page clamp and
+/// the scope notes are the DOOR's (they answer before any child exists); the host owns the
+/// guards TS's `runAgent` owns (cycle, depth ceiling, stopped thread) and the child run.
+#[derive(Clone, Debug)]
+pub struct DelegationRequest {
+    /// The target agent's name (already resolved as registered and strictly lower-ranked).
+    pub target: String,
+    /// The brief — the child run's prompt.
+    pub input: String,
+    /// The normalized page bound the door reports (`maxChars`, floored and clamped).
+    pub limit: u64,
+    /// THE WALL-CLOCK BOUND (`timeoutMs`, `harness.ts:7359-7378`): `Some` arms the child's
+    /// timer, `None` is the unbounded default (POLICY 2026-11-09 — no timer is armed).
+    pub timeout_ms: Option<u64>,
+    /// The per-child turn bound (`maxTurns`, `harness.ts:7383-7386`): `None` inherits the
+    /// harness-wide bound. The host floors the child's iteration budget with it.
+    pub max_turns: Option<u64>,
+    /// The child's tool allowlist (`scope.tools`); `None` is unrestricted.
+    pub scope_tools: Option<Vec<String>>,
+    /// The CALLING conversation (`ToolExecCtx::thread_id`; empty is the store's "no
+    /// conversation" spelling). Its ORIGIN decides the child's thread: a host-origin caller
+    /// mints a new host thread owned by it; anything else re-enters the target's default
+    /// conversation (`agent:<name>`, `harness.ts:18822-18841`).
+    pub caller_thread_id: String,
+    /// The calling tool call's id + the calling run's scheduler scope — the pair the child's
+    /// ledger row stamps as (`parentCallId`, `parentScope`).
+    pub parent_call_id: String,
+    pub parent_scope: String,
+    /// The caller's ANCESTRY (its `AgentIdentity::lineage`, oldest first) — the cycle guard's
+    /// subject. The host appends the caller's name for the child's own chain.
+    pub lineage: Vec<String>,
+    /// The CALLER's agent name — the head the host pushes onto the child's chain (the child's
+    /// contexts carry the chain INCLUDING this run's agent, so a grandchild's cycle guard sees
+    /// the whole ancestry).
+    pub caller_agent: String,
+    /// The caller's run depth (`ToolExecCtx::run_depth`); the child runs one deeper.
+    pub depth: u32,
+    /// THE LINKED SIGNAL (W7, `harness.ts:7388` `linkSignals(callerSignal, timeout)`): the
+    /// calling tool's TASK token. The host links the child's token to it, so a `toolCancel` of
+    /// this call cascades into the child run and the child aborts at its own boundaries. A
+    /// never-cancelled token is the unbounded posture.
+    pub signal: CancellationToken,
+}
+
+/// What one delegated child settled with (W7): the ledger row's terminal facts (addressed by
+/// the seeded invocation id, TS's D1 rule — never guessed) plus the run's own outcome when the
+/// row is absent. `record_found` is the identity-key switch of the envelope: the content and
+/// paging fields stay exact either way, but an identity the runtime did not observe is never
+/// invented (`types/index.ts:1876-1890`).
+#[derive(Clone, Debug)]
+pub struct DelegationOutcome {
+    /// True when the child's ledger row was found terminal at read time.
+    pub record_found: bool,
+    pub invocation_id: String,
+    /// The conversation the child ran in (the resolved/minted thread's id).
+    pub thread_id: String,
+    pub status: AgentRunStatus,
+    /// The completed answer text (empty on an unfinished run).
+    pub content: String,
+    pub error: Option<String>,
+    pub partial_content: Option<String>,
+    pub cancelled_at_message: Option<u64>,
+    pub tool_activity: Option<AgentToolActivity>,
+    pub duration_ms: u64,
+    /// True when the child's timer (not the caller) is what stopped it — the door's timeout
+    /// sentence keys on it (`harness.ts:7432-7436`).
+    pub timed_out: bool,
+}
+
+/// THE NESTED-RUN HOST (W7): the seam the `delegate` door rides, over the store's lane
+/// machinery (`store/turns.rs`'s `SessionDelegationHost`). The trait lives here — not on the
+/// store — for the same reason [`AgentLedger`] and [`AgentRuns`] do: the tool runtime must not
+/// import the store, and a test may script one.
+///
+/// THE W7b CONTRACT (`threadFork` rides this host DETACHED, as this note promised): the
+/// branch reuses the seed, the ledger kind and the await, and skips the ONE leg the branch is
+/// not — thread resolution (the branch's thread row is minted UP FRONT as `branch-N`, not
+/// resolved from the caller's origin). W7b therefore widened the trait with the two fork
+/// methods below (`begin_branch` / `await_branch`) rather than overloading `run_child`: the
+/// creation leg answers SYNCHRONOUSLY (its refusals are the fork call's rejected result), and
+/// the await leg rides the scheduled task, so the requester is never held.
+pub trait DelegationHost: Send + Sync {
+    /// The session's roster as the door sees it: every member with the rank the ladder
+    /// resolves and the `delegate` opt-out state. Read per call, never cached (a binding
+    /// made between two calls is the second call's truth).
+    fn roster(&self) -> Vec<DelegationRosterEntry>;
+
+    /// Runs ONE delegated child to settlement and answers with its terminal facts.
+    ///
+    /// `Err` is a refusal that starts NO child (the cycle guard, the depth ceiling, a stopped
+    /// conversation, a vanished session) — the door reports it as the call's failure, exactly
+    /// as TS rethrows when the child "never STARTED" and registered no invocation
+    /// (`harness.ts:7419-7454`).
+    fn run_child(
+        &self,
+        request: DelegationRequest,
+    ) -> BoxFuture<'_, Result<DelegationOutcome, String>>;
+
+    /// BROACH one fork branch (W7b, `launchThreadFork`'s creation leg): the concurrency gate
+    /// (`forks.maxConcurrent` live branches, `branch.ts:384-403`), the depth gate
+    /// (`MAX_FORK_DEPTH`, `branch.ts:369-380`), the branch-id mint, the transcript
+    /// materialization (`core/branch.ts` `materializeBranchHistory`), the branch thread row,
+    /// the queued turn + run seed, the branch record and the lane enqueue — everything UP TO
+    /// the pump. `Err` is a refusal that starts NOTHING (every sentence the fork call's
+    /// rejected result reports verbatim, `harness.ts:14608-14612` + `:14634-14638`).
+    fn begin_branch(&self, request: ForkRequest) -> BoxFuture<'_, Result<BranchHandle, String>>;
+
+    /// RIDE one broached branch to its settlement (W7b's detached leg): the timeout watcher
+    /// (armed only when `timeout_ms` is finite — `armWallClock`'s rule, `harness.ts:1044`),
+    /// the task-token cascade, the idempotent terminal transition on the branch record, and
+    /// the terminal facts. The scheduled fork task's body is this one await; the branch's
+    /// own lane runs it, so the requester is never held.
+    fn await_branch(
+        &self,
+        handle: BranchHandle,
+        task_signal: CancellationToken,
+        timeout_ms: Option<u64>,
+    ) -> BoxFuture<'_, BranchOutcome>;
+}
+
+/// WHAT ONE FORK BRANCH SETTLED WITH (W7b): the branch record's terminal facts plus the
+/// run's own outcome when the record is absent. `content` is the branch's final answer text
+/// TRIMMED (empty when it produced nothing substantive — the host classifies that as a
+/// failure); the timeout/cancel/failed arms carry the sentence the caller reads.
+#[derive(Clone, Debug)]
+pub struct BranchOutcome {
+    pub branch_id: String,
+    pub status: AgentRunStatus,
+    /// The completed answer text (empty on an unfinished run).
+    pub content: String,
+    pub error: Option<String>,
+    pub partial_content: Option<String>,
+    /// True when the branch's OWN clock (not the caller) stopped it — the failed-delivery
+    /// sentence's abort reason is the timeout's (`harness.ts:1044-1060 armWallClock`).
+    pub timed_out: bool,
+}
+
+/// WHAT THE FORK DOOR HANDS THE HOST (W7b, `launchThreadFork`'s creation leg —
+/// `harness.ts:14552-14680`): everything the branch runtime needs BEFORE the detached launch.
+/// The transcript is the caller's COMMITTED history at the request instant (the turn loop's
+/// `Run::history` — never the live queue), and the call identity is the pair the fork map and
+/// the branch record stamp.
+#[derive(Clone, Debug)]
+pub struct ForkRequest {
+    /// The caller's committed transcript at the request instant — the materializer clones it.
+    pub transcript: Vec<contract::HarnessMessage>,
+    /// The creating `threadFork` call's id — the self-call marker's subject and the branch
+    /// record's `callId`.
+    pub call_id: String,
+    /// The calling run's scheduler scope (the fork map's first key half).
+    pub scope: String,
+    /// The trimmed task — the branch run's prompt.
+    pub input: String,
+    /// The display label (trimmed; whitespace-only is absent).
+    pub label: Option<String>,
+    /// The `allowFamilyWrites: true` opt-in, decided at creation and recorded on the record.
+    pub allow_family_writes: bool,
+    /// The branch's OWN wall clock (`timeoutMs`, resolved against the harness configuration):
+    /// `Some` arms the watcher, `None` is unbounded.
+    pub timeout_ms: Option<u64>,
+    /// The caller's conversation (`ToolExecCtx::thread_id`; empty is the threadless spelling):
+    /// the branch record's owner linkage and the refusal sentence's subject.
+    pub thread_id: String,
+    /// The caller's agent name — a branch is a separate actor with the SAME rank, so the
+    /// branch thread row binds this agent.
+    pub agent: String,
+    /// The caller's model (the record's `model` field — the branch's baseline).
+    pub model: String,
+    /// The caller's OWN branch id when it runs inside one (the nesting-depth subject; TS's
+    /// `sourceBranchId`). Absent for a root or delegated caller.
+    pub source_branch_id: Option<String>,
+    /// The caller's run depth (the branch's run depth is this plus one).
+    pub depth: u32,
+    /// The caller's ancestry (the branch's children carry it plus the caller's name).
+    pub lineage: Vec<String>,
+}
+
+/// ONE BROACHED BRANCH (W7b): what `DelegationHost::begin_branch` hands back before the
+/// detached launch — the identity the fork map records, the child token the timeout watcher
+/// and the `toolCancel` cascade reach, and the settlement receiver the lane pump's `settle_turn`
+/// feeds. Moved into the scheduled fork task's body, which rides it into `await_branch`.
+pub struct BranchHandle {
+    /// The `branch-N` id — also the invocation id and the `threadRead` address.
+    pub branch_id: String,
+    /// The branch's turn id (the waiter key).
+    pub turn_id: String,
+    /// The host's child token: the claim path mints the run's token as its child, so the
+    /// watcher's cancel and the task token cascade both reach the branch run.
+    pub child_token: CancellationToken,
+    /// The timeout flag the watcher sets when the branch's own clock fires.
+    pub timed_out: Arc<std::sync::atomic::AtomicBool>,
+    /// The settlement channel: `Some(outcome)` when the turn settled, `None` when the lane
+    /// drained without settling it (the never-started shape).
+    pub settled: tokio::sync::mpsc::UnboundedReceiver<Option<contract::TurnOutcome>>,
+}
+
 /// Everything one executed turn needs.
 ///
 /// The system instruction and the transcript arrive pre-composed because the store owns the
@@ -72,7 +701,22 @@ pub struct TurnInput {
     pub turn_id: String,
     pub index: u64,
     pub prompt: String,
+    /// WHETHER `prompt` ENTERS THE TRANSCRIPT (`core/agent.ts:67-70`: "turn() does NOT append a
+    /// user message"). A SUBMITTED turn is `stream()`-shaped - the prompt is the new user entry the
+    /// model answers, so the store claims runs with this `true`. A PREVIEW run (the regenerate and
+    /// sample routes, `api.ts` `postThreadRegenerate`/`prepareSessionSample`) calls `turn()` with a
+    /// request-only transcript that REPLACES the message list for that request, and TS's `turn()`
+    /// appends nothing - so those runs hand in `false` and their transcript is the whole request
+    /// context. A `false` run with a non-empty prompt keeps the prompt on the IDENTITY metadata
+    /// only (`HarnessThread::input`, the `start` event), never in `history`.
+    pub append_prompt: bool,
     pub thread_id: String,
+    /// THE RESOLVED CALLER IDENTITY (W6): the thread's own agent binding when the run owns a
+    /// conversation, else the definition's entry agent — name, rank and model resolved by the
+    /// store at claim. The default (empty name, lowest rank) is the bare-executor posture; the
+    /// turn loop reads `name` through its `PRIMARY_AGENT` fallback and flows the whole struct
+    /// onto every [`ToolExecCtx`]. W7's `delegate`/`threadSend` read it for the same reason.
+    pub agent: AgentIdentity,
     pub system_instruction: String,
     pub transcript: Vec<contract::HarnessMessage>,
     /// The turn's SEEDED declarations: what the store projected when it claimed the run.
@@ -110,6 +754,10 @@ pub struct TurnInput {
     /// keeps `actionRequest` unregistered in TS (`src/harness.ts`: presence registers the tool).
     pub action_host: Option<Arc<dyn ActionHost>>,
     pub task_host: Option<Arc<dyn TaskHost>>,
+    /// The CALLING session's browser host (W3/W4b), the store's `browser_host_for` wired per
+    /// run: this session's registry-bound seam over the deployment-global capture pool.
+    /// `None` only for a synthetic/library run without the production browser posture.
+    pub browser_host: Option<Arc<dyn BrowserHost>>,
     /// The session's LIVE tool-registry handle, read at every call and every provider attempt.
     ///
     /// It serves three jobs, all of them the same freshness rule:
@@ -127,9 +775,41 @@ pub struct TurnInput {
     /// same conversation switch. `None` is a run outside a session (a bare executor test), where
     /// `toolRequest` answers the session-required refusal.
     pub tool_discovery: Option<Arc<dyn ToolDiscovery>>,
+    /// The session's LIVE invocation-ledger read handle (W6), wired per run exactly like
+    /// `tool_discovery`: the `agentManage`/`agentResult` doors answer through it
+    /// ([`AgentRuns`]). `None` is a bare executor test with no session; those doors then answer
+    /// their entry's own "requires the live harness reference" throw.
+    pub agent_runs: Option<Arc<dyn AgentRuns>>,
+    /// The session's LIVE invocation-ledger WRITE handle (W6): the turn loop registers its root
+    /// invocation at start and commits its terminal row at terminalization ([`AgentLedger`]).
+    /// `None` is the bare-executor posture — the ledger hooks stay silent, exactly like the
+    /// plugin-bus hooks.
+    pub agent_ledger: Option<Arc<dyn AgentLedger>>,
     /// The tool-loop budget (`harnesses/toolbox.ts` `PRESET_MAX_ITERATIONS`) — `u64::MAX` is
     /// "no limit", which is what the store hands in; `0` falls back to the library default.
     pub max_iterations: u64,
+    /// The run's BACKGROUND BOARD (W5b-i): the store's shared [`crate::scheduler::RunBoard`],
+    /// built once per store and wired per run exactly like `browser_host`. The turn loop
+    /// schedules every tool call on it (one scope per run: the turn id), delivers settlements
+    /// through its own channel, and registers its parked-run notify under its scheduler
+    /// identity so the board's `on_wake` reaches THIS run and never starts a second turn
+    /// (the single-flight invariant lives in `store/turns.rs`'s lane pump, untouched).
+    pub scheduler: Arc<crate::scheduler::RunBoard>,
+    /// The session's plugin hook bus (`store::session_plugin_bus`), read by the turn loop for
+    /// the per-call `tool.before`/`tool.after` hooks and the `async.pending`/`async.drained`
+    /// announcements (every site is `bus.has(...)`-guarded, so `None` costs nothing). `None`
+    /// for a bare executor test with no session port; the store fills it in `pump_loop`
+    /// (the bus installer takes the store lock, which `build_input` cannot).
+    pub plugin_bus: Option<Arc<crate::plugin::hooks::HookBus>>,
+    /// THE NESTED-RUN HOST (W7), wired per run exactly like `agent_runs`/`agent_ledger`: a
+    /// run's `delegate` calls reach the store's child-run machinery through it. `None` is the
+    /// bare-executor posture — the `delegate` door then answers its session-required refusal.
+    pub delegation: Option<Arc<dyn DelegationHost>>,
+    /// THE RUN SEED (W7): `Some` for a DELEGATED child (the host's `RunSeed` — invocation id,
+    /// ledger kind, parent pair, ancestry, depth, tool scope, turn bound), `None` for a root
+    /// run. The turn loop registers its ledger row through the seed and flows its ancestry and
+    /// depth onto every tool context; `build_input` moves it off the turn state at claim.
+    pub run_seed: Option<RunSeed>,
 }
 
 /// Runs one turn to a terminal outcome.
@@ -162,6 +842,22 @@ pub struct ToolExecCtx {
     pub name: String,
     pub arguments: Value,
     pub call_id: String,
+    /// THE CALLING AGENT'S IDENTITY (W6, the W7-facing seam): the thread's bound agent, else
+    /// the session's entry agent — `name`/`rank`/`model` as [`TurnInput::agent`] states them,
+    /// with the turn loop's `PRIMARY_AGENT` fallback applied to an empty name. `delegate`
+    /// (W7) reads `rank` for the `is_lower_rank` arithmetic and `name` for the child's owner;
+    /// `threadSend` reads `name` for the roster gate. The default (empty name, lowest rank) is
+    /// the unresolved posture a global/manual call with no session carries.
+    pub agent: AgentIdentity,
+    /// The conversation this call runs in (`ToolContext.threadId`, runtime-supplied): the
+    /// store's spelling of "no conversation" is the EMPTY string — a threadless turn (a slash
+    /// command) and a REST manual call both carry it. `threadSend`/`threadDelete` (W7/W8)
+    /// address a call's thread through it.
+    pub thread_id: String,
+    /// The run-depth counter (`ToolContext.runDepth`, `types/index.ts`): 0 for every top-level
+    /// run this port starts. A W7 delegation raises it for the child's contexts (the fork
+    /// nesting bound reads it); nothing else writes it today.
+    pub run_depth: u32,
     /// `None` for a GLOBAL catalogue call, which is exactly the case the contract answers
     /// `session_required` for (`harness-api.ts:660`).
     pub session_id: Option<String>,
@@ -172,6 +868,13 @@ pub struct ToolExecCtx {
     pub origin: ToolCallOrigin,
     pub action_host: Option<Arc<dyn ActionHost>>,
     pub task_host: Option<Arc<dyn TaskHost>>,
+    /// The CALLING session's browser host (W3/W4b): `None` only for a synthetic/library run
+    /// without the production browser posture. The builders wire it from the store
+    /// (`browser_host_for` — this session's
+    /// registry-bound seam over the deployment-global pool); the `screenshot` body's
+    /// `browserId` arm is its reader, and W4's instance verbs join it through the dispatch's
+    /// per-session registry resolution.
+    pub browser: Option<Arc<dyn BrowserHost>>,
     /// The session's created-tool ledger, when this call runs inside one (`None` for a GLOBAL
     /// manual call, which has no session registry to read).
     ///
@@ -187,6 +890,22 @@ pub struct ToolExecCtx {
     /// call). It answers `toolRequest` AND the launch gate's session-switch/discovery refusals, so
     /// both read the same live state (`harness.ts` `withheldTools` + `activeTools`).
     pub discovery: Option<Arc<dyn ToolDiscovery>>,
+    /// The session's LIVE invocation-ledger read handle (W6), when this call runs inside one:
+    /// the `agentManage`/`agentResult` doors answer through it ([`AgentRuns`], the store's
+    /// `SessionAgentRuns`). `None` is the global/manual posture, and those two entries answer
+    /// their baseline entry's own "requires the live harness reference" throw — the same door
+    /// `toolRequest` keeps for a session-less call.
+    pub agent_runs: Option<Arc<dyn AgentRuns>>,
+    /// THE NESTED-RUN HOST (W7), when this call runs inside a session: the `delegate` door
+    /// reads the roster through it and runs its child through it. `None` is the global/manual
+    /// posture without a delegation runtime, and `delegate` answers its session-required
+    /// refusal — the same door `toolRequest` keeps.
+    pub delegation: Option<Arc<dyn DelegationHost>>,
+    /// The CALLING run's scheduler scope (`ToolContext`'s run identity — the turn id in this
+    /// crate's spelling): the `delegate` door keys its call trace by `(run_scope, call_id)`,
+    /// the pair the child's ledger row stamps as. EMPTY for a manual/REST call, which owns no
+    /// run scope (and registers no trace, exactly like a host `runtime.delegate` with neither).
+    pub run_scope: String,
 }
 
 /// The live session discovery state (`harness.ts` `activeTools` / `withheldTools`, and
@@ -349,12 +1068,23 @@ impl ToolLedger for SnapshotToolLedger {
 /// carries the text the model reads back (`harness-api.ts:723-731`), and `duration_ms` is reported
 /// only for a call that EXECUTED (`types/index.ts:1903-1909`: an immediate validation failure
 /// executed and reports nothing).
+///
+/// TWO media channels, deliberately (P0 delivery fix, `docs/tasks/2026-11-28-screenshot-tool.md`
+/// §2): `media` is the byte-free DESCRIPTOR projection for events and HTTP (what the event and the
+/// direct route may show), while `attachments` carries the BYTES for the transcript/model channel -
+/// `turn.rs` commits it on `HarnessMessage::Tool` and the transport flushes it to the provider as a
+/// labelled `image_url`/file part. It is empty for every attachment-less tool, and `tools::mod`'s
+/// dispatch refuses an over-cap list (the download profile: 20 MiB per attachment, 4 per call) via
+/// [`crate::tools::result::tool_media_cap_refusal`] BEFORE a completed outcome can carry it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolExecOutcome {
     pub ok: bool,
     pub content: String,
     pub panels: Option<Value>,
     pub media: Option<Value>,
+    /// The tool's media WITH its base64 bytes (`HarnessAttachment::data`), the transcript/model
+    /// half of the delivery. Peeled from the `__toolMedia` envelope by `completed_outcome`.
+    pub attachments: Vec<contract::HarnessAttachment>,
     pub error: Option<String>,
     pub duration_ms: u64,
 }
@@ -414,12 +1144,54 @@ pub trait ToolRuntime: Send + Sync {
 /// refusal, which arrives as `Err(text)`).
 pub trait ActionHost: Send + Sync {
     fn request(&self, request: Value) -> BoxFuture<'static, Result<Value, String>>;
+
+    /// R1 hold read (`harness.ts:14126-14134` `ownsUnsettledActionRequest`): does the run
+    /// owning `turn_id` still own an UNSETTLED question? The turn loop's head re-parks on it
+    /// (`harness.ts:17389-17424`), so a soft wake (an async sibling's completion, a steer, the
+    /// heartbeat) cannot re-project the run's own open question as a `{"status":"pending"}`
+    /// placeholder. The default is `false` — a host with no ledger (a test double, a manual
+    /// door) owns no hold, and the loop head stays await-free on that path exactly as TS's
+    /// predicate guard keeps an unanswered-question-free round await-free.
+    fn owns_unsettled_question(&self, turn_id: &str) -> bool {
+        let _ = turn_id;
+        false
+    }
 }
 
 /// The session's shared task list (`src/core/task.ts`), which is synchronous by construction: the
 /// todo store is an in-memory table, so no await is needed to answer a `task` call.
 pub trait TaskHost: Send + Sync {
     fn execute(&self, arguments: Value) -> Result<Value, String>;
+}
+
+/// The deployment's browser engine seam (W3, `docs/tasks/2026-11-28-screenshot-tool.md`): the
+/// `screenshot` body's only route to a Chromium, built ONCE per store when the browser config
+/// is present and `None` otherwise (the `task_host`/`action_host` pattern, one field further).
+///
+/// WHY A SEAM RATHER THAN THE ENGINE ITSELF: the tool runtime must not import the deployment's
+/// Chromium, and a test may script one — [`crate::tools::browser::stub`] backs the whole
+/// lifecycle without a browser. The two capture paths are the two methods: `open` mints the
+/// pooled one-shot session (the engine's own pool/gate/watchdog live behind it), and
+/// `instance` reaches a LIVE `browserId` page.
+pub trait BrowserHost: Send + Sync {
+    /// Open ONE capture session over [`OpenRequest`](crate::tools::browser::OpenRequest).
+    fn open(
+        &self,
+        request: &crate::tools::browser::OpenRequest,
+    ) -> BoxFuture<
+        '_,
+        Result<Box<dyn crate::tools::browser::BrowserSession>, crate::tools::browser::EngineError>,
+    >;
+
+    /// The live page of one `browser-N` instance, or `None` when this harness has no such
+    /// instance. TS reaches it through the instance registry's `capture`; W4b wires the
+    /// per-session host map's `SessionBrowserHost`, whose `instance` is the session's own
+    /// `BrowserRegistry::session` accessor — an id this session never issued (or one that
+    /// died) answers `None` and the door refuses with the registry's own sentence.
+    fn instance(&self, id: &str) -> Option<Arc<dyn crate::tools::browser::BrowserSession>>;
+
+    /// Close every pooled browser (the shutdown door; TS `closeScreenshotBrowsers`).
+    fn shutdown(&self) -> BoxFuture<'_, ()>;
 }
 
 /// Existence checks for stream subscriptions (`src/server/stream/mount.ts`).

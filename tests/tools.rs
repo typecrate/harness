@@ -15,6 +15,7 @@
 //! two network tools (`fetch`, `search`) are covered in `tests/transport.rs`-style local
 //! listeners, and `download` needs one too, so this file exercises the catalogue row instead.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -84,24 +85,53 @@ impl Drop for Fixture {
     }
 }
 
-/// A keyless registry: the state a harness server starts in when no provider credential is set.
+/// A keyless registry with synthetic no-browser/canvas-options postures. The defaults are forced
+/// rather than inherited because `Options::default()` reads the process environment; the separate
+/// dependency tests construct controlled `BrowserOptions` / `CanvasOptions` values.
 fn registry() -> std::sync::Arc<ToolRegistry> {
     ToolRegistry::with_options(Options {
         web_keys: Default::default(),
         fetch_enabled: true,
+        browser: None,
+        canvas: None,
         ..Options::default()
     })
 }
 
+/// A controlled registry from one environment map: both loaders receive exactly those values,
+/// so dependency tests do not depend on the developer process environment.
+fn registry_from_env(env: BTreeMap<String, String>) -> std::sync::Arc<ToolRegistry> {
+    let browser = typecrate_harness::config::load_browser_config(&env)
+        .expect("the environment parses")
+        .expect("the browser dependency posture exists");
+    let canvas = typecrate_harness::config::load_canvas_config(&env)
+        .expect("the environment parses")
+        .expect("the canvas dependency posture exists");
+
+    ToolRegistry::with_options(Options {
+        web_keys: Default::default(),
+        fetch_enabled: true,
+        browser: Some(browser),
+        canvas: Some(canvas),
+        ..Options::default()
+    })
+}
+
+fn default_registry() -> std::sync::Arc<ToolRegistry> {
+    registry_from_env(BTreeMap::new())
+}
+
 /// The catalogue rows THIS deployment registers, in catalogue order (T15-F3: the management
 /// inventory is the live registry, not the static manifest - a missing-capability row is absent,
-/// while the keyless `search` row is deliberately kept as an unconfigured listing).
+/// while synthetic browser/canvas no-posture rows remain listed as unconfigured).
 fn live_entries() -> Vec<&'static catalogue::Entry> {
     let options = Options {
         web_keys: Default::default(),
         fetch_enabled: true,
         downloads_root: None,
         tool_settings: Default::default(),
+        browser: None,
+        canvas: None,
     };
 
     catalogue::ENTRIES
@@ -117,6 +147,10 @@ fn live_entries() -> Vec<&'static catalogue::Entry> {
 async fn call(runtime: &ToolRegistry, name: &str, arguments: Value, cwd: &Path) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            agent: Default::default(),
+            thread_id: String::new(),
+            run_depth: 0,
+            agent_runs: None,
             name: name.to_owned(),
             arguments,
             call_id: format!("call-{name}"),
@@ -126,9 +160,12 @@ async fn call(runtime: &ToolRegistry, name: &str, arguments: Value, cwd: &Path) 
             policy: ToolPolicy::default(),
             action_host: None,
             task_host: None,
+            browser: None,
             ledger: None,
             origin: ToolCallOrigin::Manual,
             discovery: None,
+            delegation: None,
+            run_scope: String::new(),
         })
         .await
 }
@@ -161,6 +198,10 @@ async fn call_with_ledger(
 ) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            agent: Default::default(),
+            thread_id: String::new(),
+            run_depth: 0,
+            agent_runs: None,
             name: name.to_owned(),
             arguments,
             call_id: format!("call-{name}"),
@@ -170,9 +211,12 @@ async fn call_with_ledger(
             policy: ToolPolicy::default(),
             action_host: None,
             task_host: None,
+            browser: None,
             ledger: Some(ledger),
             origin: ToolCallOrigin::Manual,
             discovery: None,
+            delegation: None,
+            run_scope: String::new(),
         })
         .await
 }
@@ -238,6 +282,10 @@ async fn call_with_task(
 ) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            agent: Default::default(),
+            thread_id: String::new(),
+            run_depth: 0,
+            agent_runs: None,
             name: name.to_owned(),
             arguments,
             call_id: format!("call-{name}"),
@@ -247,9 +295,12 @@ async fn call_with_task(
             policy: ToolPolicy::default(),
             action_host: None,
             task_host: Some(task_host),
+            browser: None,
             ledger: None,
             origin: ToolCallOrigin::Manual,
             discovery: None,
+            delegation: None,
+            run_scope: String::new(),
         })
         .await
 }
@@ -264,6 +315,10 @@ async fn call_with_action(
 ) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            agent: Default::default(),
+            thread_id: String::new(),
+            run_depth: 0,
+            agent_runs: None,
             name: name.to_owned(),
             arguments,
             call_id: format!("call-{name}"),
@@ -273,28 +328,23 @@ async fn call_with_action(
             policy: ToolPolicy::default(),
             action_host: Some(action_host),
             task_host: None,
+            browser: None,
             ledger: None,
             origin: ToolCallOrigin::Manual,
             discovery: None,
+            delegation: None,
+            run_scope: String::new(),
         })
         .await
 }
 
-/// A task host that echoes its arguments, so the pass-through is observable.
+/// A task host that echoes its arguments — kept only to prove W9b's point that the `tasks` arm
+/// never reads `ctx.task_host` any more (the door is the record engine, `src/tools/tasks.rs`).
 struct EchoTaskHost;
 
 impl TaskHost for EchoTaskHost {
     fn execute(&self, arguments: Value) -> Result<Value, String> {
         Ok(json!({ "echo": arguments, "tasks": [] }))
-    }
-}
-
-/// A task host that refuses, which must become a FAILED call (with a measured span).
-struct RefusingTaskHost;
-
-impl TaskHost for RefusingTaskHost {
-    fn execute(&self, _arguments: Value) -> Result<Value, String> {
-        Err("the task board is full".to_owned())
     }
 }
 
@@ -346,9 +396,9 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
     assert_eq!(
         rows.len(),
         41,
-        "every LISTED runtime, preset, harness and web row: the 45 generated rows minus the four \
+        "every LISTED runtime, preset, harness and web row: the 46 generated rows minus the five \
          `listed: false` rows this table carries - TS withholds FIVE runtime names with that flag, \
-         the fifth being `threadDelete`, which has no row here at all"
+         and W8b/T18 ported `threadDelete`, so the table now mirrors all five"
     );
     assert_eq!(names.len(), 41);
     assert_eq!(rows[0].name, "toolRegistry");
@@ -404,19 +454,17 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
         ]
     );
 
-    // T7b: the unlisted runtime names are absent from the listing. The first four ARE rows in
-    // `ENTRIES` and are withheld by `catalogue::UNLISTED`; `threadDelete` is the fifth name the
-    // manifest marks `listed: false` (`tool-manifest.ts:2219`) and is absent here for the OTHER
-    // reason - it was never ported as a row at all. That is the port-owner decision recorded once
-    // in `README.md`'s "Tool catalogue" parity row (`README.md:145`); this line pins only the
-    // observable half (the listing never carries the name), so pinning it does not pre-decide the
-    // row.
+    // T7b: the unlisted runtime names are absent from the listing. All five ARE rows in
+    // `ENTRIES` and are withheld by `catalogue::UNLISTED` since W8b/T18 ported `threadDelete`
+    // (the manifest's fifth `listed: false` runtime name, `tool-manifest.ts:2650`); that line
+    // records the port in `README.md`'s "Tool catalogue" parity row, and this line pins only the
+    // observable half (the listing never carries any of the five).
     for withheld in [
         "toolCancel",
+        "threadDelete",
         "threadSend",
         "threadRead",
         "threadList",
-        "threadDelete",
     ] {
         assert!(
             !names.contains(&withheld),
@@ -473,9 +521,11 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
     // advertises a capability this server does not have was the defect the audit found.
     let session_hint = "Runs inside a session harness: send a sessionId with the call.";
 
-    // The five core names the runtime stage actually executes (the rest of the group is
-    // catalogued-only; T13 added `toolManage`), so the split below is a stated set rather than an
-    // inference.
+    // The fifteen core names the runtime stage actually executes (the rest of the group is
+    // catalogued-only; T13 added `toolManage`, W5b-ii added `sleep`, W6/T14 added `agentManage`
+    // and `agentResult` — the ledger doors, W9a/T19 added `records`, `profiles`, `chapters`
+    // and `locations` — the record engine, and W10/T21 added `knowledge` — the article base), so
+    // the split below is a stated set rather than an inference.
     let executable_core: Vec<&str> = rows
         .iter()
         .filter(|row| row.group == "Core tools")
@@ -491,19 +541,37 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
             "toolRequest",
             "toolList",
             "toolManage",
+            "records",
             "tasks",
-            "actionRequest"
+            "profiles",
+            "chapters",
+            "locations",
+            "knowledge",
+            "agentManage",
+            "agentResult",
+            "delegate",
+            "threadFork",
+            "actionRequest",
+            "sleep"
         ],
         "exactly the core rows this build executes keep the session-bound hint"
     );
 
     // Two verbatim pins, one per capability family, so a drifted sentence is caught by a literal and
-    // not only by the cross-check against execution.
+    // not only by the cross-check against execution. W7b/T16 moved the fork family's pin to
+    // `records` (the branch runtime landed; `threadFork`'s row now carries the session hint, and
+    // the thread rows are `listed: false` so they never reach this table at all); W9a/T19 moved
+    // it again to `knowledge`; W10/T21 moved it a third time to `canvas` — the record engine AND
+    // the article base landed, so both of those rows carry the session hint like every other
+    // executable core row.
     for (name, capability) in [
-        ("delegate", "nested agent runs (the delegation runtime)"),
         (
             "toolRegistry",
             "compiling and registering a tool from editable source (the runtime compiler)",
+        ),
+        (
+            "toolCreate",
+            "authoring a new tool body at runtime (the runtime compiler)",
         ),
     ] {
         let row = rows
@@ -542,28 +610,39 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
         vec![
             "toolRegistry",
             "toolCreate",
-            "records",
-            "profiles",
-            "chapters",
-            "locations",
-            "knowledge",
-            "agentManage",
-            "agentResult",
-            "delegate",
-            "threadFork",
-            "sleep",
-            "screenshot",
-            "browser",
-            "userClick",
-            "userType",
-            "canvas",
-            "userDraw",
-            "userView",
+            // W9a/T19: `records`, `profiles`, `chapters` and `locations` LEFT this list — the
+            // record engine landed, so all four rows are Live with the session-bound hint above.
+            // W6/T14: `agentManage` and `agentResult` LEFT this list — the invocation ledger
+            // landed, so both rows are Live with the session-bound hint above.
+            // W7/T15: `delegate` LEFT it the same way — the nested-run runtime landed.
+            // W7b/T16: `threadFork` LEFT it the same way — the branch runtime landed.
+            // W10/T21: `knowledge` LEFT it the same way — the article base landed.
+            // W11/T22: `canvas`, `userDraw` and `userView` LEFT it the same way — the canvas
+            // family landed (the synthetic no-posture fixture keeps them Unconfigured, exactly
+            // like the browser rows).
         ],
         "the catalogued-only rows in listing order - and only they - advertise the missing capability"
     );
 
-    for row in rows.iter().filter(|row| row.group == "Core tools") {
+    // THE POSTURE ROWS (W3/W4 + W11): the browser rows and canvas rows are Core rows whose
+    // availability tracks the supplied options posture. This synthetic fixture forces both to
+    // None, so all seven are Unconfigured with their dependency-surface hints. Production always
+    // supplies both postures; the controlled environment tests below pin the available states.
+    let posture_row = |name: &str| {
+        name == "screenshot"
+            || name == "browser"
+            || name == "userClick"
+            || name == "userType"
+            || name == "canvas"
+            || name == "userDraw"
+            || name == "userView"
+    };
+
+    for row in rows
+        .iter()
+        .filter(|row| row.group == "Core tools")
+        .filter(|row| !posture_row(&row.name))
+    {
         let availability = row
             .availability
             .clone()
@@ -574,6 +653,31 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
             availability.hint.is_some(),
             "{} states a hint, never an empty availability block",
             row.name
+        );
+    }
+
+    // W4: all FOUR browser rows carry the one unconfigured block — state, environment and
+    // the verbatim hint (the string the dispatch refusal answers with).
+    for name in ["screenshot", "browser", "userClick", "userType"] {
+        let row = rows.iter().find(|row| row.name == name).expect("a row");
+        let availability = row
+            .availability
+            .clone()
+            .expect("a browser row states availability");
+
+        assert_eq!(availability.state, ToolAvailabilityState::Unconfigured);
+        assert_eq!(
+            availability.environment,
+            Some(vec![
+                "HARNESS_BROWSER_EXECUTABLE".to_owned(),
+                "HARNESS_BROWSER_ENDPOINT".to_owned(),
+            ]),
+            "the unconfigured row names the variables that would configure it"
+        );
+        assert_eq!(
+            availability.hint.as_deref(),
+            Some(typecrate_harness::tools::BROWSER_UNCONFIGURED_HINT),
+            "{name}: the hint is the one string the dispatch refusal answers with"
         );
     }
 
@@ -720,7 +824,7 @@ fn the_identified_read_carries_the_schema_and_the_execution_gate() {
 }
 
 #[test]
-fn a_keyless_host_reports_search_unconfigured_and_never_leaks_a_credential() {
+fn a_keyless_host_reports_search_available_and_never_leaks_a_credential() {
     let keyless = registry();
     let search = keyless
         .summaries()
@@ -732,7 +836,7 @@ fn a_keyless_host_reports_search_unconfigured_and_never_leaks_a_credential() {
         .clone()
         .expect("search always states it");
 
-    assert_eq!(availability.state, ToolAvailabilityState::Unconfigured);
+    assert_eq!(availability.state, ToolAvailabilityState::Available);
     assert_eq!(
         availability.environment,
         Some(vec![
@@ -741,13 +845,7 @@ fn a_keyless_host_reports_search_unconfigured_and_never_leaks_a_credential() {
             "LINKUP_API_KEY".to_owned()
         ])
     );
-    assert!(
-        availability
-            .hint
-            .as_deref()
-            .unwrap_or_default()
-            .starts_with("Web search is not configured on this server.")
-    );
+    assert_eq!(availability.hint, None);
 
     let configured = ToolRegistry::with_options(Options {
         web_keys: typecrate_harness::tools::web::WebKeys {
@@ -802,6 +900,126 @@ fn a_keyless_host_reports_search_unconfigured_and_never_leaks_a_credential() {
     );
 }
 
+#[tokio::test]
+async fn the_default_environment_enables_browser_canvas_and_search() {
+    let runtime = default_registry();
+    let rows = runtime.summaries();
+    let default_rows = [
+        "screenshot",
+        "browser",
+        "userClick",
+        "userType",
+        "canvas",
+        "userDraw",
+        "userView",
+        "search",
+    ];
+
+    assert_eq!(
+        default_rows
+            .iter()
+            .map(|name| {
+                let entry = catalogue::find(name).expect("a catalogue row");
+                let row = rows.iter().find(|row| row.name == *name).expect("a row");
+                let availability = row.availability.clone().expect("availability");
+
+                assert_eq!(
+                    typecrate_harness::tools::registration_of(runtime.options(), entry),
+                    typecrate_harness::tools::Registration::Live,
+                    "{name} is registered by default"
+                );
+                assert_eq!(
+                    availability.state,
+                    ToolAvailabilityState::Available,
+                    "{name} is available by default"
+                );
+
+                *name
+            })
+            .collect::<Vec<_>>(),
+        default_rows
+    );
+
+    // Search is core-enabled independently of its optional provider key. The browser/canvas rows
+    // remain searchable grants rather than standing declarations.
+    let declared = runtime.declarations(&ToolPolicy::default());
+    assert!(declared.iter().any(|decl| decl.name == "search"));
+    for name in ["browser", "canvas"] {
+        assert!(
+            !declared.iter().any(|decl| decl.name == name),
+            "{name} remains a searchable grant"
+        );
+    }
+
+    let keyless = call(
+        &runtime,
+        "search",
+        json!({ "query": "Rust ownership" }),
+        &Path::new("."),
+    )
+    .await;
+
+    assert!(!keyless.ok);
+    assert_eq!(
+        keyless.error.as_deref(),
+        Some(
+            "Tool \"search\" failed: Web search has no provider key. Set EXA_API_KEY, TAVILY_API_KEY, or LINKUP_API_KEY in packages/typecrate/harness/.env (or the process environment), then restart the harness server."
+        )
+    );
+}
+
+#[test]
+fn the_removed_browser_and_canvas_switches_do_not_disable_rows() {
+    let mut env = BTreeMap::new();
+    env.insert("HARNESS_BROWSER".to_owned(), "0".to_owned());
+    env.insert("HARNESS_CANVAS".to_owned(), "malformed".to_owned());
+    let runtime = registry_from_env(env);
+    let rows = runtime.summaries();
+
+    for name in [
+        "screenshot",
+        "browser",
+        "userClick",
+        "userType",
+        "canvas",
+        "userDraw",
+        "userView",
+        "search",
+    ] {
+        let entry = catalogue::find(name).expect("a catalogue row");
+        let row = rows.iter().find(|row| row.name == name).expect("a row");
+        let availability = row.availability.clone().expect("availability");
+
+        assert_eq!(
+            typecrate_harness::tools::registration_of(runtime.options(), entry),
+            typecrate_harness::tools::Registration::Live,
+            "{name} ignores the removed switch"
+        );
+        assert_eq!(
+            availability.state,
+            ToolAvailabilityState::Available,
+            "{name} ignores the removed switch"
+        );
+    }
+
+    assert!(runtime.browser_hosts().is_some());
+    assert!(runtime.canvas_hosts().is_some());
+
+    // UI/session withholding changes the model's view without unregistering the host row.
+    let withheld = ToolPolicy {
+        enabled: vec!["browser".to_owned(), "canvas".to_owned()],
+        withheld: vec!["browser".to_owned(), "canvas".to_owned()],
+        ..ToolPolicy::default()
+    };
+    let offered = runtime.declarations(&withheld);
+    for name in ["browser", "canvas"] {
+        assert!(
+            !offered.iter().any(|declaration| declaration.name == name),
+            "{name} stays out of the withheld model view"
+        );
+    }
+}
+
 #[test]
 fn declarations_are_catalogue_ordered_and_follow_the_policy() {
     let runtime = registry();
@@ -820,13 +1038,13 @@ fn declarations_are_catalogue_ordered_and_follow_the_policy() {
     assert!(names.contains(&"read"), "declared");
     assert!(names.contains(&"toolRequest"), "always declared");
     assert!(names.contains(&"tasks"), "always declared");
-    // T7b: `delegate` is catalogued-only in this build (no nested-run runtime), so a subagent
-    // roster no longer buys the model a tool whose call can only fail. The same rule covers every
-    // name in `MISSING_CAPABILITY` - including one the model ENABLED, which is the case that used
-    // to reach a declaration through `policy.enabled`.
+    // W7/T15 flipped `delegate`: the nested-run runtime landed, so a subagent roster BUYS the
+    // declaration (the live projection carries the legal-targets enum). The same rule covers every
+    // name still in `MISSING_CAPABILITY` - including one the model ENABLED, which is the case that
+    // used to reach a declaration through `policy.enabled`.
     assert!(
-        !names.contains(&"delegate"),
-        "a catalogued-only name is never declared"
+        names.contains(&"delegate"),
+        "a delegating roster declares the door"
     );
     assert!(
         !names.contains(&"customTool"),
@@ -838,15 +1056,22 @@ fn declarations_are_catalogue_ordered_and_follow_the_policy() {
     );
 
     let enabled_but_unexecutable = ToolPolicy {
-        enabled: vec!["profiles".to_owned(), "threadRead".to_owned()],
+        enabled: vec!["canvas".to_owned(), "threadRead".to_owned()],
         ..ToolPolicy::default()
     };
     let offered = runtime.declarations(&enabled_but_unexecutable);
 
+    // W8/T17: `threadRead` LEFT the missing-capability list, so the flipped row now EXECUTES here
+    // and its core rule declares it — the enabled-but-unexecutable case is `canvas` alone
+    // (W9a/T19 flipped `profiles` and W10/T21 flipped `knowledge`, the previous examples, when
+    // the record engine and the article base landed).
     assert!(
-        !offered
-            .iter()
-            .any(|decl| decl.name == "profiles" || decl.name == "threadRead"),
+        offered.iter().any(|decl| decl.name == "threadRead"),
+        "the flipped read door is declared by the core rule: {:?}",
+        offered.iter().map(|decl| &decl.name).collect::<Vec<_>>()
+    );
+    assert!(
+        !offered.iter().any(|decl| decl.name == "canvas"),
         "an enabled tool this build cannot execute is offered to neither the model nor toolRequest"
     );
     assert!(
@@ -2305,6 +2530,10 @@ async fn call_with_discovery(
 ) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            agent: Default::default(),
+            thread_id: String::new(),
+            run_depth: 0,
+            agent_runs: None,
             name: name.to_owned(),
             arguments,
             call_id: format!("call-{name}"),
@@ -2314,9 +2543,12 @@ async fn call_with_discovery(
             policy: ToolPolicy::default(),
             action_host: None,
             task_host: None,
+            browser: None,
             ledger: None,
             origin,
             discovery: Some(discovery),
+            delegation: None,
+            run_scope: String::new(),
         })
         .await
 }
@@ -2435,12 +2667,29 @@ async fn the_launch_gate_refuses_a_model_call_and_the_manual_door_bypasses_it() 
     );
 }
 
+/// W9b/T20 RE-SPUN: `tasks` stopped passing through the task board. TS's `tasks` tool is a
+/// record-engine door (`tasks.tool.ts:225` routes through `executeRecords`), so the dispatch arm
+/// now rides the record engine like the four wrapper doors — and a call with no live harness
+/// reference answers the entry's OWN throw, which is the pin here. The host wiring is proven
+/// IRRELEVANT to the answer (the arm never reads `ctx.task_host`), and the `actionRequest` half
+/// below is untouched: the action board is still the legacy runtime for `actionRequest` and the
+/// REST `/task`-family routes.
 #[tokio::test]
-async fn task_passes_through_the_host_and_action_request_answers_with_the_choice() {
+async fn tasks_rides_the_record_door_and_action_request_answers_with_the_choice() {
     let runtime = registry();
     let fixture = Fixture::new("session-hosts");
 
-    let task = call_with_task(
+    let no_harness = call(&runtime, "tasks", json!({}), &fixture.directory).await;
+
+    assert!(!no_harness.ok);
+    assert_eq!(
+        no_harness.error.as_deref(),
+        Some("Tool \"tasks\" failed: tasks requires the live harness reference.")
+    );
+
+    // The host half is DEAD WIRING for this row: a task host that would have echoed (and one
+    // that would have refused) change nothing, because the arm reads no host.
+    let with_host = call_with_task(
         &runtime,
         "tasks",
         json!({ "tasks": [{ "text": "ship T4" }] }),
@@ -2448,42 +2697,12 @@ async fn task_passes_through_the_host_and_action_request_answers_with_the_choice
         std::sync::Arc::new(EchoTaskHost),
     )
     .await;
-    let document: Value = serde_json::from_str(&task.content).expect("JSON");
 
-    assert!(task.ok);
+    assert!(!with_host.ok);
     assert_eq!(
-        document["echo"]["tasks"][0]["text"],
-        json!("ship T4"),
-        "the host's own JSON is the result content"
+        with_host.error.as_deref(),
+        Some("Tool \"tasks\" failed: tasks requires the live harness reference.")
     );
-
-    let no_host = call(&runtime, "tasks", json!({}), &fixture.directory).await;
-
-    assert!(!no_host.ok);
-    assert_eq!(
-        no_host.error.as_deref(),
-        Some("Tool \"tasks\" failed: task needs this session's task board, and this run has none.")
-    );
-
-    let refused = call_with_task(
-        &runtime,
-        "tasks",
-        json!({}),
-        &fixture.directory,
-        std::sync::Arc::new(RefusingTaskHost),
-    )
-    .await;
-
-    assert!(!refused.ok);
-    assert_eq!(
-        refused.content,
-        "Tool \"tasks\" failed: the task board is full"
-    );
-    // A call that EXECUTED and failed states the same text in `error` as in `content`, and it
-    // carries no panels or media - the shape the turn engine turns into `isError: true`.
-    assert_eq!(refused.error.as_deref(), Some(refused.content.as_str()));
-    assert_eq!(refused.panels, None);
-    assert_eq!(refused.media, None);
 
     let action = call_with_action(
         &runtime,
@@ -4180,17 +4399,14 @@ async fn a_catalogued_only_tool_fails_well_formed_and_never_panics() {
     for name in [
         "toolRegistry",
         "toolCreate",
-        "profiles",
-        "chapters",
-        "locations",
-        "agentManage",
-        "agentResult",
-        "delegate",
-        "threadFork",
-        "toolCancel",
-        "threadSend",
-        "threadRead",
-        "threadList",
+        // W7b/T16: `threadFork` LEFT this list — the branch runtime landed. Its registry-level
+        // door is the baseline entry's own throw, pinned in `tests/thread_fork.rs`.
+        // W8/T17: `threadRead` and `threadList` LEFT it too — the thread-record vocabulary landed;
+        // their doors answer through `tests/thread_records.rs`.
+        // W8b/T18: `threadSend` LEFT it — the write runtime landed; its door answers through
+        // `tests/thread_write_doors.rs`, pinned below alongside `threadDelete`'s.
+        // W9a/T19: `records`, `profiles`, `chapters` and `locations` LEFT it too — the record
+        // engine landed; their doors answer through `tests/records.rs`, pinned below.
     ] {
         let outcome = call(&runtime, name, json!({}), &fixture.directory).await;
 
@@ -4204,11 +4420,165 @@ async fn a_catalogued_only_tool_fails_well_formed_and_never_panics() {
             outcome.content.contains("this server does not support"),
             "{name} names the missing capability"
         );
-
-        if name == "delegate" {
-            assert!(outcome.content.contains("nested agent runs"));
-        }
     }
+
+    // W8b/T18: `threadSend` and `threadDelete` LEFT the list — both doors register Live. A
+    // session-less manual call answers each entry's own throw (the reference's
+    // `context.harness === undefined` sentences); `threadDelete`'s `{}` form answers the schema
+    // gate FIRST (the required `thread` is missing — the bare-string unwrap only fires on a
+    // string argument), and its dual-shape read accepts both the wrapper and the bare id.
+    for (name, arguments, expected) in [
+        (
+            "threadSend",
+            json!({ "thread": "thread-1", "message": "hi" }),
+            "Tool \"threadSend\" failed: threadSend requires the live harness reference.",
+        ),
+        (
+            "threadDelete",
+            json!({ "thread": "thread-1" }),
+            "Tool \"threadDelete\" failed: threadDelete requires the live harness reference.",
+        ),
+    ] {
+        let outcome = call(&runtime, name, arguments, &fixture.directory).await;
+
+        assert!(!outcome.ok, "{name} must not report success");
+        assert_eq!(outcome.content, expected);
+    }
+
+    let send_shape = call(&runtime, "threadSend", json!({}), &fixture.directory).await;
+
+    assert!(!send_shape.ok);
+    assert_eq!(
+        send_shape.content,
+        "Tool \"threadSend\" received arguments that do not match its schema: missing required property \"thread\"."
+    );
+
+    let delete_shape = call(&runtime, "threadDelete", json!({}), &fixture.directory).await;
+
+    assert!(!delete_shape.ok);
+    assert_eq!(
+        delete_shape.content,
+        "Tool \"threadDelete\" received arguments that do not match its schema: missing required property \"thread\"."
+    );
+
+    // W9a/T19: the four record doors LEFT the list — all four register Live. A session-less manual
+    // call answers the engine's own no-harness throw (the reference's `context.harness ===
+    // undefined` sentence, `src/tools/{records,profiles,chapters,locations}.rs`); the three
+    // wrappers' `{}` form answers the schema gate FIRST (the required `action` is missing), and a
+    // well-formed `{"action": "list"}` reaches the throw.
+    for (name, arguments, expected) in [
+        (
+            "records",
+            json!({}),
+            "Tool \"records\" failed: records requires the live harness reference.",
+        ),
+        (
+            "profiles",
+            json!({}),
+            "Tool \"profiles\" received arguments that do not match its schema: missing required property \"action\".",
+        ),
+        (
+            "profiles",
+            json!({ "action": "list" }),
+            "Tool \"profiles\" failed: profiles requires the live harness reference.",
+        ),
+        (
+            "chapters",
+            json!({}),
+            "Tool \"chapters\" received arguments that do not match its schema: missing required property \"action\".",
+        ),
+        (
+            "chapters",
+            json!({ "action": "list" }),
+            "Tool \"chapters\" failed: chapters requires the live harness reference.",
+        ),
+        (
+            "locations",
+            json!({}),
+            "Tool \"locations\" received arguments that do not match its schema: missing required property \"action\".",
+        ),
+        (
+            "locations",
+            json!({ "action": "list" }),
+            "Tool \"locations\" failed: locations requires the live harness reference.",
+        ),
+    ] {
+        let outcome = call(&runtime, name, arguments, &fixture.directory).await;
+
+        assert!(!outcome.ok, "{name} must not report success");
+        assert_eq!(outcome.content, expected);
+    }
+
+    // W7/T15: `delegate` LEFT this list - the nested-run runtime landed. A well-formed call is no
+    // longer a capability refusal: the declared-schema gate answers the missing required property
+    // first (the arguments above are `{}`), and a call that clears it reaches the door's own
+    // session-required refusal (a global manual call carries no delegation host).
+    let delegate_outcome = call(
+        &runtime,
+        "delegate",
+        json!({ "agent": "general", "input": "go" }),
+        &fixture.directory,
+    )
+    .await;
+
+    assert!(!delegate_outcome.ok);
+    assert!(
+        delegate_outcome
+            .content
+            .contains("delegate needs a session harness"),
+        "the door's session-required refusal: {}",
+        delegate_outcome.content
+    );
+
+    // W6/T14: `agentManage` and `agentResult` LEFT this list — the invocation ledger landed, so
+    // both rows register Live and a session-less manual call answers the baseline entry's own
+    // throw (the same door `toolCancel`'s baseline arm carries), not the capability sentence.
+    for (name, arguments, throw) in [
+        (
+            "agentManage",
+            json!({}),
+            "agentManage requires the live harness reference.",
+        ),
+        (
+            "agentResult",
+            json!({ "agent": "general" }),
+            "agentResult requires the live harness reference.",
+        ),
+    ] {
+        let outcome = call(&runtime, name, arguments, &fixture.directory).await;
+
+        assert!(!outcome.ok, "{name} must not report success");
+        assert_eq!(outcome.content, format!("Tool \"{name}\" failed: {throw}"));
+    }
+
+    // W5b-ii: `toolCancel` LEFT this list — the control registers now. The registry-level
+    // door carries the baseline entry's own throw (`toolCancel.tool.ts:88-92`): the
+    // control belongs to the owning run's launch round, and a manual call has no run to
+    // release from. The model-path intercept is pinned in `tests/tool_cancel_sleep.rs`.
+    let cancel = call(
+        &runtime,
+        "toolCancel",
+        json!({ "callId": "call-1" }),
+        &fixture.directory,
+    )
+    .await;
+
+    assert!(!cancel.ok);
+    assert_eq!(
+        cancel.content,
+        "Tool \"toolCancel\" failed: toolCancel requires the harness run that owns the pending \
+         call; call it from a model tool call."
+    );
+
+    // Its shape gate is the row's own: the required `callId` is checked before the body.
+    let bare = call(&runtime, "toolCancel", json!({}), &fixture.directory).await;
+
+    assert!(!bare.ok);
+    assert_eq!(
+        bare.content,
+        "Tool \"toolCancel\" received arguments that do not match its schema: missing required \
+         property \"callId\"."
+    );
 
     // `search` with no credential answers with the catalogue's own hint.
     let search = call(
@@ -4224,8 +4594,8 @@ async fn a_catalogued_only_tool_fails_well_formed_and_never_panics() {
         search
             .error
             .unwrap_or_default()
-            .starts_with("Tool \"search\" failed: Web search is not configured on this server."),
-        "a keyless host gets the catalogue's own hint, wrapped in the failed-call shape"
+            .starts_with("Tool \"search\" failed: Web search has no provider key."),
+        "an enabled keyless search reports its invocation-time provider dependency"
     );
 }
 
@@ -4774,7 +5144,10 @@ async fn tool_manage_lists_details_rows_and_inspects_one_registration() {
     let fixture = Fixture::new("tool-manage-read");
 
     // `list` answers a page of DETAILS rows in registration order: five by default, because a
-    // details row carries the whole argument schema.
+    // details row carries the whole argument schema. W9a/T19: the four record rows JOINED the
+    // live inventory, and the `records` details row is heavy enough that the 24-KiB PAGE budget
+    // cuts the first page at three rows — the budget half of the contract is pinned here; the
+    // walk-exact half lives in `tool_manage_list_walks_the_live_inventory...`.
     let listed = call(
         &runtime,
         "toolManage",
@@ -4793,34 +5166,55 @@ async fn tool_manage_lists_details_rows_and_inspects_one_registration() {
 
     assert_eq!(
         names,
-        live_entries()[..manage::TOOL_MANAGE_LIST_DEFAULT_LIMIT]
+        live_entries()[..3]
             .iter()
             .map(|entry| entry.name)
             .collect::<Vec<_>>()
     );
     assert_eq!(
         listed_document["page"],
-        json!({ "offset": 0, "limit": 5, "hasMore": true, "nextOffset": 5 })
+        json!({ "offset": 0, "limit": 5, "hasMore": true, "nextOffset": 3, "budgetTruncated": true })
     );
 
     // A page row is NOT a projection: it equals the `details` answer for the same name, key for key.
+    // W9a/T19 moved the pair off `agentManage` (no longer on the first page — the budget cut it at
+    // three rows) onto `toolRequest`, the first delivered row.
     let details = call(
         &runtime,
         "toolManage",
-        json!({ "operation": "details", "name": "actionRequest" }),
+        json!({ "operation": "details", "name": "toolRequest" }),
         &fixture.directory,
     )
     .await;
     assert!(details.ok, "{details:?}");
 
     let details_document: Value = serde_json::from_str(&details.content).expect("JSON");
-    let entry = catalogue::find("actionRequest").expect("a catalogue row");
+    let entry = catalogue::find("toolRequest").expect("a catalogue row");
 
-    assert_eq!(rows[4], details_document);
-    assert_eq!(details_document, catalogue_details(entry, false));
+    assert_eq!(rows[0], details_document);
+    assert_eq!(details_document, catalogue_details(entry, true));
     // A SMALL answer is BYTE FOR BYTE the unbounded row: the content string is the value's own
     // compact serialization, with no marker and no extra key.
     assert_eq!(details.content, details_document.to_string());
+
+    // W9a/T19: the row that CUT the page (`records`) answers its own details WHOLE — its row is
+    // far inside the 32-KiB delivery cap, so no marker and no withheld field.
+    let records_details = call(
+        &runtime,
+        "toolManage",
+        json!({ "operation": "details", "name": "records" }),
+        &fixture.directory,
+    )
+    .await;
+    let records_document: Value = serde_json::from_str(&records_details.content).expect("JSON");
+    let records_entry = catalogue::find("records").expect("a catalogue row");
+
+    assert_eq!(
+        records_document,
+        catalogue_details(records_entry, false),
+        "the records details row is the catalogue row's six fields plus its schema"
+    );
+    assert!(records_document.get("fieldsWithheld").is_none());
 
     // The largest registered details row still fits the delivery cap here (`toolManage`), so it is
     // returned whole. A marker on this row would mean the budget started withholding content that
@@ -4941,23 +5335,33 @@ async fn the_management_inventory_reports_only_live_registrations() {
             .map(|entry| entry.name)
             .collect::<Vec<_>>()
     );
-    for absent in [
-        "delegate",
-        "threadRead",
-        "threadList",
-        "toolCreate",
-        "records",
-    ] {
+    for absent in ["toolCreate", "toolRegistry"] {
         assert!(!names.contains(&absent), "{absent} is not registered here");
     }
     assert!(
         names.contains(&"timeNow"),
         "an executable control is present"
     );
+    // W7b/T16: `threadFork` is a LIVE registration now (the branch runtime landed).
+    assert!(
+        names.contains(&"threadFork"),
+        "threadFork is registered here"
+    );
+    // W8/T17: the thread READ doors are LIVE registrations now (the thread-record vocabulary
+    // landed), so the management inventory names them.
+    for registered in ["threadRead", "threadList"] {
+        assert!(
+            names.contains(&registered),
+            "{registered} is registered here"
+        );
+    }
 
     // A never-registered name answers the toolbox's unknown-name sentence, exactly like a name the
-    // catalogue never held: `details` reads the LIVE registry, not the static table.
-    for absent in ["delegate", "threadRead", "threadList"] {
+    // catalogue never held: `details` reads the LIVE registry, not the static table. W8b/T18 moved
+    // the pinned pair to `records`; W9a/T19 moved it again; W10/T21 moved it a third time —
+    // `knowledge` is registered now (the article base landed), so the pair that answers "not
+    // registered" is `toolRegistry` (the staged pair) and a name the catalogue never held.
+    for absent in ["toolRegistry", "neverPorted"] {
         let refusal = call(
             &runtime,
             "toolManage",
@@ -4975,9 +5379,8 @@ async fn the_management_inventory_reports_only_live_registrations() {
         assert_eq!(refusal.error.as_deref(), Some(expected.as_str()));
     }
 
-    // `search` is DELIBERATELY listed but unconfigured (this deployment has no credential): the row
-    // keeps its explicit availability state and reports `enabled: false`, so it cannot read as
-    // callable (T15-F3).
+    // `search` is registered and core-enabled without a credential. The provider key is checked
+    // when the tool is called, not by catalogue registration.
     let search = call(
         &runtime,
         "toolManage",
@@ -4997,14 +5400,9 @@ async fn the_management_inventory_reports_only_live_registrations() {
             "description": search_entry.description,
             "tags": search_entry.tags,
             "visibility": "core",
-            "enabled": false,
+            "enabled": true,
             "hasSource": false,
             "parameters": serde_json::from_str::<Value>(search_entry.parameters_json).expect("the schema parses"),
-            "availability": {
-                "state": "unconfigured",
-                "environment": ["EXA_API_KEY", "TAVILY_API_KEY", "LINKUP_API_KEY"],
-                "hint": "Web search is not configured on this server. Set EXA_API_KEY, TAVILY_API_KEY or LINKUP_API_KEY in packages/underload/harness/.env (or the process environment) and restart the harness server.",
-            },
         })
     );
 
@@ -5353,6 +5751,8 @@ async fn the_unknown_tool_sentence_names_only_current_declarations() {
         fetch_enabled: true,
         downloads_root: None,
         tool_settings: settings_handle,
+        browser: None,
+        canvas: None,
     });
     let policy = ToolPolicy {
         declared: vec!["read".to_owned()],
@@ -5364,6 +5764,10 @@ async fn the_unknown_tool_sentence_names_only_current_declarations() {
 
     let outcome = runtime
         .execute(ToolExecCtx {
+            agent: Default::default(),
+            thread_id: String::new(),
+            run_depth: 0,
+            agent_runs: None,
             name: "ghostTool".to_owned(),
             arguments: json!({}),
             call_id: "call-ghost".to_owned(),
@@ -5373,17 +5777,23 @@ async fn the_unknown_tool_sentence_names_only_current_declarations() {
             policy: policy.clone(),
             action_host: None,
             task_host: None,
+            browser: None,
             ledger: None,
             origin: ToolCallOrigin::Model,
             discovery: None,
+            delegation: None,
+            run_scope: String::new(),
         })
         .await;
 
     assert!(!outcome.ok);
+    // W8/T17: `threadList`/`threadRead` LEFT the missing-capability list, so the core declaration
+    // rule names them in the actual set — the expected sentence moved WITH the flip. W8b/T18:
+    // `threadSend`/`threadDelete` joined the same rule.
     assert_eq!(
         outcome.error.as_deref(),
         Some(
-            "Tool \"ghostTool\" is not registered. Available tools: edit, fetch, glob, grep, read, tasks, timeNow, toolLiveCreated, toolRequest, write. Call toolRequest with capability tags to search the catalogue."
+            "Tool \"ghostTool\" is not registered. Available tools: edit, fetch, glob, grep, read, search, tasks, threadDelete, threadList, threadRead, threadSend, timeNow, toolLiveCreated, toolRequest, write. Call toolRequest with capability tags to search the catalogue."
         ),
         "the denied shell/toolCreated and every non-declared catalogue row are absent"
     );
@@ -5394,6 +5804,10 @@ async fn the_unknown_tool_sentence_names_only_current_declarations() {
     let bare = registry();
     let none = bare
         .execute(ToolExecCtx {
+            agent: Default::default(),
+            thread_id: String::new(),
+            run_depth: 0,
+            agent_runs: None,
             name: "ghostTool".to_owned(),
             arguments: json!({}),
             call_id: "call-bare".to_owned(),
@@ -5403,17 +5817,23 @@ async fn the_unknown_tool_sentence_names_only_current_declarations() {
             policy: ToolPolicy::default(),
             action_host: None,
             task_host: None,
+            browser: None,
             ledger: None,
             origin: ToolCallOrigin::Model,
             discovery: None,
+            delegation: None,
+            run_scope: String::new(),
         })
         .await;
 
     assert!(!none.ok);
+    // W8/T17: the bare runtime's core declarations now carry the thread read doors (the core
+    // rule declares them on an empty policy), so the expected sentence names them. W8b/T18:
+    // `threadSend`/`threadDelete` joined the same rule.
     assert_eq!(
         none.error.as_deref(),
         Some(
-            "Tool \"ghostTool\" is not registered. Available tools: edit, fetch, glob, grep, read, tasks, toolRequest, write. Call toolRequest with capability tags to search the catalogue."
+            "Tool \"ghostTool\" is not registered. Available tools: edit, fetch, glob, grep, read, search, tasks, threadDelete, threadList, threadRead, threadSend, toolRequest, write. Call toolRequest with capability tags to search the catalogue."
         )
     );
 
@@ -5421,6 +5841,10 @@ async fn the_unknown_tool_sentence_names_only_current_declarations() {
     let all_withheld = veccore_withheld();
     let no_tools = bare
         .execute(ToolExecCtx {
+            agent: Default::default(),
+            thread_id: String::new(),
+            run_depth: 0,
+            agent_runs: None,
             name: "ghostTool".to_owned(),
             arguments: json!({}),
             call_id: "call-none".to_owned(),
@@ -5432,7 +5856,10 @@ async fn the_unknown_tool_sentence_names_only_current_declarations() {
                 ..ToolPolicy::default()
             },
             action_host: None,
+            delegation: None,
+            run_scope: String::new(),
             task_host: None,
+            browser: None,
             ledger: None,
             origin: ToolCallOrigin::Model,
             discovery: None,
@@ -5453,12 +5880,20 @@ fn veccore_withheld() -> Vec<String> {
     [
         "toolRequest",
         "tasks",
+        "search",
         "fetch",
         "read",
         "write",
         "edit",
         "glob",
         "grep",
+        // W8/T17: the thread read doors ride the core rule on an empty policy, so the
+        // everything-withheld arm must name them for `none` to stay honest. W8b/T18: the write
+        // pair joined the same rule.
+        "threadList",
+        "threadRead",
+        "threadSend",
+        "threadDelete",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -6438,8 +6873,8 @@ fn window_text(value: &Value) -> String {
 /// The catalogue is a HAND-MIRRORED copy of `src/engine/tools/runtime/records.tool.ts` (and the
 /// generated `tool-manifest.ts`), so these assertions are exact: the required/default sentence, the
 /// typed `count` facet schema, the `getOnly` text/strings + ids-read rule, the `ids` read contract,
-/// and the `drop` exclusivity paragraph. Nothing here asserts runtime availability: `records`
-/// remains a declared-missing capability (see `MISSING_CAPABILITY`).
+/// and the `drop` exclusivity paragraph. The availability half moved with W9a/T19: `records` is
+/// LIVE now (the engine landed), pinned at the bottom of this test.
 #[test]
 fn the_records_row_mirrors_the_canonical_required_default_count_getonly_ids_and_drop_metadata() {
     let entry = catalogue::find("records").expect("the records row is catalogued");
@@ -6535,13 +6970,13 @@ fn the_records_row_mirrors_the_canonical_required_default_count_getonly_ids_and_
         })
     );
 
-    // Availability is untouched: the row is still a DECLARED MISSING CAPABILITY, not an engine.
+    // Availability: W9a/T19 flipped the row — the record engine landed, so `records` is LIVE.
     assert!(entry.session_bound);
     assert_eq!(entry.visibility, ToolVisibility::Searchable);
     assert_eq!(
         registry().registration_of(entry),
-        typecrate_harness::tools::Registration::Absent,
-        "T8 mirrors metadata only: the records engine stays a declared gap, so the row is absent from the live inventory"
+        typecrate_harness::tools::Registration::Live,
+        "W9a: the metadata mirror and the engine landed together, so the row is in the live inventory"
     );
 }
 
@@ -6553,9 +6988,12 @@ fn the_records_row_mirrors_the_canonical_required_default_count_getonly_ids_and_
 /// to produce them, so no prose here is retyped by hand. The assertions compare the WHOLE changed
 /// field, not a substring: a partial or stale sentence in either row fails.
 ///
-/// SCOPE: only these four fields are synced. The `tasks` row's other schema properties and its
-/// legacy action-based `StoreTaskHost` remain the known unrelated tasks runtime mismatch
-/// (`src/store/actions.rs`), deliberately untouched by this pass.
+/// SCOPE: this pass synced these four fields. W9b/T20 (2026-12-21) then re-synced the `tasks`
+/// row's ENTIRE schema byte-for-byte off the current manifest (the canonical
+/// `ids`/`expects`/`afterId`/`where`/`mergeDisjoint` properties included — the `since` text pinned
+/// below is unchanged by that pass, verified by parse-equality against `tool-manifest.ts`), and
+/// the runtime followed: the `tasks` tool became the record-engine door. The ACTION half stays
+/// legacy by decision (`actionRequest` + the REST `/task` routes, `src/store/actions.rs`).
 #[test]
 fn the_records_and_tasks_descriptors_carry_the_canonical_resume_floor_wording() {
     let records = catalogue::find("records").expect("the records row is catalogued");
@@ -6588,14 +7026,203 @@ fn the_records_and_tasks_descriptors_carry_the_canonical_resume_floor_wording() 
         "the tasks `since` description is the canonical resume-floor contract"
     );
 
-    // Registration and availability are unchanged by the metadata sync: `records` is still a
-    // declared-missing capability, `tasks` still executes through the session task host.
+    // Registration: W9a/T19 flipped `records` to Live (the engine landed); `tasks` was already
+    // Live (through the task host) and has been Live through the record-engine door since
+    // W9b/T20 — the flip moved what a call RIDES, never its registration state.
     assert_eq!(
         registry().registration_of(records),
-        typecrate_harness::tools::Registration::Absent
+        typecrate_harness::tools::Registration::Live
     );
     assert_eq!(
         registry().registration_of(tasks),
         typecrate_harness::tools::Registration::Live
     );
+}
+
+/// W9b/T20 — the `tasks` row is BYTE-FAITHFUL to the current manifest's `tasks` entry: the
+/// schema below is the compact JSON of `tool-manifest.ts`'s `tasks` `parameters` literal (the
+/// same object the generator renders), dumped with a one-shot vite-node script
+/// (`Temp/t20-w9b/dump-tasks-row.ts`) and compared STRING-FOR-STRING against the row, the
+/// threadDelete/W9a precedent. The description pin lives beside it (the descriptor test above);
+/// tags, visibility and `session_bound` were already at parity and did not move.
+#[test]
+fn the_tasks_row_schema_is_byte_faithful_to_the_current_manifest() {
+    let tasks = catalogue::find("tasks").expect("the tasks row is catalogued");
+
+    assert_eq!(
+        tasks.parameters_json,
+        r#"{"type":"object","properties":{"tasks":{"type":"array","description":"Changes to apply, in order. Omit \"id\" to add a task (its \"text\" is required); give a known \"id\" to patch that task, leaving omitted fields unchanged. An empty list is a read. A patch of an existing id needs its \"expects\" token.","items":{"type":"object","properties":{"id":{"type":"string","description":"Existing task id to patch. Omit it to add a new task. Unknown ids are rejected."},"text":{"type":"string","description":"Task text: required to add, and an optional rename when patching an \"id\". Trimmed, maximum 4000 characters, never blank."},"completed":{"type":"boolean","description":"true marks the task done, false reopens it. Omitted leaves the stored flag unchanged."}},"additionalProperties":false}},"remove":{"type":"array","items":{"type":"string"},"description":"Exact task ids to delete. Every id must exist; an id may not also appear in \"tasks\". A deletion needs its \"expects\" token."},"ids":{"type":"array","items":{"type":"string"},"description":"Task ids to read, for when you want one record rather than a page. One id answers with \"entry\", several with \"entries\". A repeated id is read once, and the bodies are charged to the same response budget as a page: a read the budget cannot pay for in full answers with the records that fit, `page.hasMore: true` and `page.nextOffset`, and you continue with the same call at that `offset`. A single id is never cut: the first record always fits the budget, and a task is under 13,000 bytes even with both fields filled, so a 32,768-byte ceiling the harness applies has nothing to trim. This answer returns exactly the tasks the ids name, so a NON-MUTATING, non-empty `ids` read cannot also send `afterId` - the cursor would be ignored, and the pair is refused. `ids: []` is not a lookup (it is an ordinary keyset page), and a mutating add, patch, or remove may page its result with `afterId`."},"expects":{"type":"array","description":"The revisions you READ, one { id, rev } per id this call patches or removes (required for those writes). A rev that no longer matches rejects the whole call AND returns the current task, so you re-read in the same step rather than overwriting their work; or pass `mergeDisjoint: true` when the concurrent change touched only fields your patch leaves out. A rev HIGHER than the task has ever reached is not somebody else editing under you: the refusal says the task is at revision N and nothing has changed since you read it, and names the rev to send. An id may carry at most one token.","items":{"type":"object","properties":{"id":{"type":"string","description":"Task id you read."},"rev":{"type":"integer","minimum":1,"description":"The \"rev\" that record had when you read it, copied from an earlier result."}},"required":["id","rev"],"additionalProperties":false}},"since":{"type":"integer","minimum":0,"description":"Asks for the task change log after this revision: the result also carries \"changes\" (at most 50 entries, oldest first) with \"changesHasMore\", \"changesTruncated\", \"oldestAvailableRev\" and \"droppedEvents\" - `oldestAvailableRev` is the RESUME FLOOR: the oldest revision the retained 200-event window still holds, or, when that window is EMPTY (a collection that has never written, or one dropped and re-defined), the collection's current \"storeRev\" - so the value it reports is always a legal `since` (never ahead of the store, and polling from an EMPTY window's floor answers an ordinary empty feed; a `since` below a re-defined collection's new log is refused, as `revision-epoch-reset`) - and `droppedEvents` is exactly how many events between your revision and that floor were trimmed away for good. Each entry is an EVENT ENVELOPE, not a diff: an `update` names WHICH fields moved in `fields` and never their VALUES, and an `add`/`remove` names nothing beyond the id, so the feed tells you what to re-read and the read supplies the values. There is no separate gap field, by design: `droppedEvents` (what you lost) beside `oldestAvailableRev` (where you resume) IS the disclosure, and a `since` the window still covers reports `droppedEvents: 0` with `changesTruncated: false`. Through this `tasks` wrapper both keys ride ONLY beside `changes` - a plain read has no feed and carries neither, while the un-wrapped `records` surface reports a collection's floor on a plain read too. `changesHasMore` is a DIFFERENT flag: the feed was cut at 50 entries or by the page budget, which withholds later events but loses nothing you were owed. Pass the \"storeRev\" of your last read. Must not be ahead of the store. `storeRev` is PER COLLECTION - the token you poll with must come from a `tasks` read, never from another collection's. `since` always returns a page beside the feed, so poll cheaply with `{ since, limit: 1 }`; the feed itself is unfiltered and can be combined with `ids` but not with `where`."},"offset":{"type":"integer","minimum":0,"description":"0-based index of the first returned task. Defaults to 0; use page.nextOffset from the previous page. Cannot be combined with \"afterId\"."},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Page size, 1-100. Defaults to 20. This caps the page EVERY successful call echoes - a mutation included, not just a read - so pass `limit: 1` on any add, patch or remove whose list you do not need: when the call changed exactly ONE record it also arrives in `entry` (a deletion in `removed`) whatever `limit` you sent. A batch that changed SEVERAL records answers with the page instead of `entry`, and it names what it wrote with id lists that ignore `limit` entirely: `addedIds` for every id it minted, `changedIds` for every id it really patched, and `noopIds` for every id whose patch wrote nothing - each of those three appears whenever the call did that kind of write, AT ANY COUNT and independently of the others, so a batch of one add plus one patch names BOTH ids (`entry` is only the one-record convenience and never suppresses a list). `removedIds` keeps its own rule: two or more deletions, where the singular `removed` could not name them all. So `limit: 1` stays the cheap call even for a batch - the ids of your own write arrive whatever the page says, and you never re-read the list to confirm the write landed."},"afterId":{"type":"string","pattern":"^[0-9]+$","description":"Keyset cursor: an id, and the walk it drives runs in ID ORDER - not the page order, which on a collection with a sortable field is a different order. Returns the tasks with a higher id, which cannot skip or repeat one when another agent deletes a record mid-walk, unlike \"offset\". Never mix the two modes inside one walk: switching from \"offset\" to \"afterId\" part-way (or back) can skip or repeat records, so follow one cursor throughout; if you do switch, the only safe cursor is the page.nextAfterId an offset page of a sortable collection sets to the LARGEST id it returned. Walking \"afterId\" from below the smallest id is the complete walk - ids start at 1, so `afterId: \"0\"` is that sentinel and walks every task. Sets page.nextAfterId while page.hasMore. The `page.offset` a keyset page echoes is the EFFECTIVE index, informational only: it is not a cursor you can send back beside \"afterId\". Cannot be combined with a non-mutating, non-empty `ids` read, whose answer is exactly the tasks it names (the cursor would be ignored); `ids: []` is still an ordinary keyset page, and a mutating add, patch, or remove may page its result with `afterId`."},"where":{"type":"object","description":"Equality filter for a list read: { field: value }, AND across the keys. Applied BEFORE ordering and paging, so the page and its cursors move over the matching records and \"counts\" - facets and total - describe the FILTERED set; an unfiltered read still counts the whole collection. Values are text, integer or boolean; a strings field cannot be filtered. Terms are STRICT equality: an absent field never matches and `null` is not a valid term. (`completed` defaults to false, so it always has a stored two-state value.) Cannot be combined with \"since\", because the change feed is the unfiltered log, nor with \"ids\", which answers with the records it names rather than a filtered page.","additionalProperties":{"type":["string","integer","boolean"]}},"mergeDisjoint":{"type":"boolean","description":"true applies a stale content patch anyway when every concurrent change since your read touched only fields your patch does not set; an overlapping field still rejects. Never merges a removal, and it belongs to a PATCH: a call that sends no patch - a read, a removal, an addition - is refused rather than accepting the flag and doing nothing with it."}},"additionalProperties":false}"#,
+        "the canonical batch-wrapper schema, whole"
+    );
+}
+
+/// W14c/T30 — the `records` row is BYTE-FAITHFUL to the current manifest's `records` entry: the
+/// schema below is the compact JSON of `tool-manifest.ts`'s `records` `parameters` literal (the
+/// same object the generator renders), dumped by the verifier's one-shot vite-node manifest
+/// dump (`Temp/verify/dump-manifest.ts` -> `Temp/verify/manifest.clean.json`) and spliced by
+/// `Temp/verify/records-gen.py`, compared STRING-FOR-STRING against the row - the
+/// tasks/threadDelete precedent. The entry description is pinned whole by the descriptor test
+/// above (unchanged by this pass); tags, visibility and `session_bound` were already at parity
+/// and did not move.
+#[test]
+fn the_records_row_schema_is_byte_faithful_to_the_current_manifest() {
+    let records = catalogue::find("records").expect("the records row is catalogued");
+
+    assert_eq!(
+        records.parameters_json,
+        r#"{"type":"object","properties":{"collection":{"type":"string","description":"The collection to operate on: tasks, chapters, profiles, locations, or any collection this session defined. A string, not an enum, so a defined collection is reachable; the engine validates it BEFORE dispatch and refuses an unknown name naming what exists."},"entries":{"type":"array","description":"The batch: an entry with no \"id\" adds, an entry with a known \"id\" patches that record and every field it omits stays unchanged. Fields come from the collection's spec, so any field name is allowed here.","items":{"type":"object","properties":{"id":{"type":"string","description":"Existing record id to patch. Omit it to add a new record. Unknown ids are rejected."}},"required":[],"additionalProperties":true}},"remove":{"type":"array","items":{"type":"string"},"description":"Exact record ids to delete. Every id must exist, and an id may not also appear in \"entries\". A deletion needs its \"expects\" token."},"ids":{"type":"array","items":{"type":"string"},"description":"Record ids to read. One id answers with \"entry\" and includes fields a page withholds (a chapter body); several answer with \"entries\". A repeated id is read ONCE, so `[\"1\",\"1\"]` is one record and not two. `offset` and `limit` page THIS list, not the collection: an explicit `limit` caps how many of the ids you named this call answers with, and with no `limit` the whole list is in scope. A multi-id read is charged to the same byte budget as a page, so when the budget cannot pay for every body the answer carries the bodies that fit, `page.hasMore: true`, `page.budgetTruncated: true` and `page.nextOffset` - continue with the SAME call at `offset: page.nextOffset`, which indexes this deduplicated list in the order you named it. A single-id read is never cut by the byte budget, because the first record always fits. One record larger than the 32,768-byte ceiling the harness applies to one tool result - reachable on a `define`d collection: 16 fields at 4,000 characters each is past it - still arrives, with its trailing fields withheld and every withheld key named in `fieldsWithheld` rather than reading as cleared. This answer returns exactly the records the ids name, so a NON-MUTATING, non-empty `ids` read cannot also send `afterId` - the cursor would be ignored, and the pair is refused. `ids: []` is not a lookup (it is an ordinary keyset page), and a call that also mutates may page its result with `afterId`."},"expects":{"type":"array","description":"The revisions you READ, one { id, rev } per id this call patches or removes (required for those writes whenever you have an agent identity). A rev that no longer matches rejects the whole call AND returns the current record. Two different facts come back, and only one of them is a conflict: a rev the record has MOVED PAST says \"changed since revision N (now M)\", names the fields that moved and offers `mergeDisjoint`; a rev HIGHER than the record has ever reached says the record is at revision N and nothing has changed since you read it, because that revision was never reached - re-read the record and send the `rev` you are offered rather than merging.","items":{"type":"object","properties":{"id":{"type":"string","description":"Record id you read."},"rev":{"type":"integer","minimum":1,"description":"The \"rev\" that record had when you read it, copied from an earlier result."}},"required":["id","rev"],"additionalProperties":false}},"since":{"type":"integer","minimum":0,"description":"Asks for that collection's change log after this revision: the result also carries \"changes\" (at most 50 entries, oldest first) with \"changesHasMore\", \"changesTruncated\", \"oldestAvailableRev\" and \"droppedEvents\" - `oldestAvailableRev` is the RESUME FLOOR: the oldest revision that collection's retained 200-event window still holds, or, when that window is EMPTY (a collection that has never written, or one dropped and re-defined), the collection's current \"storeRev\" - so the value it reports is always a legal `since` (never ahead of the store, and polling from an EMPTY window's floor answers an ordinary empty feed; a `since` below a re-defined collection's new log is refused, as `revision-epoch-reset`) - and `droppedEvents` is exactly how many events between your revision and that floor were trimmed away for good. Each entry is an EVENT ENVELOPE, not a diff: `{ rev, id, op, by?, threadId?, at, fields?, itemRev? }` - an `update` names WHICH fields moved in `fields` and never their VALUES, and an `add` or `remove` names nothing beyond the id - so the feed tells you what to re-read, and the values come from the read. There is no separate gap field, by design: `droppedEvents` (what you lost) beside `oldestAvailableRev` (where you resume) IS the disclosure, and a `since` the window still covers reports `droppedEvents: 0` with `changesTruncated: false`. `changesHasMore` is a DIFFERENT flag - the feed was cut at 50 entries or by the page budget, which withholds later events but loses nothing you were owed. (Beside a plain read of one collection, which carries `oldestAvailableRev` but no feed, `droppedEvents` is absent - there is no gap without a `since`.) Pass the \"storeRev\" of your last read. Each collection keeps its own revision and its own window, so a task reader is never woken by chapter edits - and the token you poll with must therefore come from a read of THIS collection; one copied from another is refused only when it happens to be higher, and otherwise silently reads the wrong window. Must not be ahead of the store. `since` always returns a page beside the feed, so poll cheaply with `{ since, limit: 1 }`; the feed itself is unfiltered and can be combined with `ids` but not with `where`."},"offset":{"type":"integer","minimum":0,"description":"0-based index of the first returned record. Defaults to 0; use page.nextOffset from the previous page. Cannot be combined with \"afterId\"."},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Page size, 1-100. Defaults to 20. This caps the page EVERY successful call echoes - a mutation included, not just a read - so pass `limit: 1` on any add, patch or remove whose list you do not need: a record the call changed arrives in `entry` whatever `limit` you sent when exactly ONE changed, and EVERY record it deleted arrives in the `removed` array. A batch that changed SEVERAL records answers with the page instead of `entry`, and it names what it wrote with three id lists that ignore `limit` entirely: `addedIds` for every id it minted, `changedIds` for every id it really patched, and `noopIds` for every id whose patch wrote nothing. Each list appears whenever the call did that kind of write, AT ANY COUNT and independently of the others, so a batch of one add plus one patch names BOTH ids - and an id that appears only in `noopIds` wrote nothing and bumped no `rev`. (`removedIds` is the `tasks` wrapper's key, not this surface's, and keeps its own rule: two or more deletions, where a singular `removed` could not name them all.) So `limit: 1` stays the cheap call even for a batch - the ids of your own write arrive whatever the page says, and you never re-read the collection to confirm the write landed."},"afterId":{"type":"string","pattern":"^[0-9]+$","description":"Keyset cursor: an id, and the walk it drives runs in ID ORDER - not the page order, which on a collection with a sortable field is a different order. Returns the records of THAT collection with a higher id, which cannot skip or repeat one when another agent deletes a record mid-walk, unlike \"offset\". Never mix the two modes inside one walk: switching from \"offset\" to \"afterId\" part-way (or back) can skip or repeat records, so follow one cursor throughout; if you do switch, the only safe cursor is the page.nextAfterId an offset page of a sortable collection sets to the LARGEST id it returned. Walking \"afterId\" from below the smallest id is the complete walk - ids start at 1, so `afterId: \"0\"` is that sentinel and walks every record. Sets page.nextAfterId while page.hasMore. The `page.offset` a keyset page echoes is the EFFECTIVE index, informational only: it is not a cursor you can send back beside \"afterId\". Cannot be combined with a non-mutating, non-empty `ids` read, whose answer is exactly the records it names (the cursor would be ignored); `ids: []` is still an ordinary keyset page, and a mutating call may page its result with `afterId`."},"where":{"type":"object","description":"Equality filter for a list read: { field: value }, AND across the keys. Applied BEFORE ordering and paging, so the page and its cursors move over the matching records and \"counts\" - facets and total - describe the FILTERED set; an unfiltered read still counts the whole collection. Any declared field may be filtered, including a getOnly field a page withholds. Values are text, integer or boolean; an enum value must be one the field declares; a strings field cannot be filtered. Terms are STRICT equality: an absent field never matches and `null` is not a valid term. A boolean term matches only an explicitly stored value - a boolean facet counts stored `true`, so an optional boolean's complement includes records whose field was never set. Give the field `default: false` when a two-state boolean must keep its facet and `where: { field: false }` in agreement. Cannot be combined with \"since\", because the change feed is the unfiltered log of the whole collection, nor with \"ids\", which answers with the records it names rather than a filtered page.","additionalProperties":{"type":["string","integer","boolean"]}},"describe":{"type":"boolean","description":"true with a \"collection\" and nothing else returns that collection's own definition: every field with key, type, required, maxLength, maxItems, values, max, default, getOnly, sortable and count, plus maxRecords and responseBudgetBytes. It is the same `definition` object a `define` answer echoes - `describe` is how you read back a collection you registered in an earlier turn. Read on its own - it takes no \"entries\", \"remove\", \"ids\", \"since\", \"offset\", \"limit\", \"afterId\" or \"where\" - and it never writes."},"mergeDisjoint":{"type":"boolean","description":"true applies a stale content patch anyway when every concurrent change since your read touched only fields your patch does not set; an overlapping field still rejects. Never merges a removal, and it belongs to a PATCH: a call that sends no patch - an `ids` read, a removal, an addition - is refused rather than accepted and ignored, because the flag would be guarding nothing."},"define":{"type":"object","description":"Registers a NEW collection, on its own (no other field): a \"collection\" beside it is an error, never a merge that discards the collection you named. `name` is taken verbatim - plural is recommended, not enforced. `fields` declares each field in the order a page emits it; caps and types are enforced engine-side. A name that already exists is an error, never a redefinition. The answer echoes the spec the engine ACCEPTED as `definition` - validated, with the engine defaults you omitted (`maxRecords`, `responseBudgetBytes`) filled in - so the caps you just created are readable without a second call.","properties":{"name":{"type":"string","maxLength":200,"description":"The collection name, e.g. \"notes\" or \"locations\"."},"fields":{"type":"array","maxItems":16,"description":"The field spec, in canonical order. At least one field.","items":{"type":"object","properties":{"key":{"type":"string","description":"Field name. Never id, rev, updatedBy, updatedThreadId or updatedAt - the entry owns those."},"type":{"type":"string","enum":["text","boolean","integer","enum","strings"],"description":"The value type this field holds."},"required":{"type":"boolean","description":"true means an ADD must supply it (non-empty for text) UNLESS the field also declares `default` - the default is then what an omitted field stores, so the requiredness is already satisfied. An explicit value still wins over the default."},"maxLength":{"type":"integer","minimum":1,"maximum":4000,"description":"Character cap for a text field, or per entry for a strings field, counted as UTF-16 CODE UNITS: one astral-plane emoji is 2 of them, so a 4000-unit body holds 2000 emoji. Only valid on a text or strings field - a boolean or enum with `maxLength` is refused at define, not ignored."},"maxItems":{"type":"integer","minimum":1,"maximum":32,"description":"How many entries a strings array may carry, counted AFTER trimming and de-duplication - so `[\"x\",\"x\",\"  x  \"]` is 1 entry, and an addition, or a patch that changed at least one field, that dropped entries reports it as `droppedEntries`; a wholly no-op patch stores nothing and reports none. A blank or whitespace-only entry is REFUSED outright (`invalid-field`), never silently dropped or counted. Only valid on a strings field."},"values":{"type":"array","items":{"type":"string"},"description":"For an enum: the allowed values, in count order. Only valid on an enum field - `values` beside an integer or text field is refused at define rather than dropped."},"max":{"type":"integer","minimum":1,"description":"For an integer: the inclusive magnitude bound, checked on the signed value (a `max: 10` field refuses both 99 and -99 with `field-out-of-range`). Only valid on an integer field."},"default":{"description":"The value an ADD stores when the caller omits the field. It satisfies `required`: a required field WITH a default may be omitted on an add, and an explicit value still overrides it."},"getOnly":{"type":"boolean","description":"true withholds the field from pages AND from every mutation result (including the record a write echo returns), so a long body cannot flood an answer. Only valid on a text or strings field - any other type carrying it is refused at define. Only a read that NAMES ids returns it: an `ids` read is answered per record, so one id and several ids alike carry the `getOnly` fields whole (a chapter body arrives that way). `getOnly` is NOT a permission or a secret boundary: it is a page-projection size rule, and no write refusal discloses it either."},"sortable":{"type":"boolean","description":"true on an integer field makes it the collection's ascending sort key. At most ONE field per collection may carry it: a second is refused at define naming the field that already holds it, because two sort keys would leave the page order (and every `offset` cursor over it) undefined."},"count":{"description":"Count facets derived from the whole collection, naming the STRINGS that appear as keys of `counts` (they are output key names, never booleans): `true` on an enum (one count per declared value), or { key, complement } on a boolean. On a boolean, `key` is the counts key for records whose stored value is `true`, and `complement` (optional) is the key for `total` minus that count, so an ABSENT value counts in `complement` exactly like an explicit false. `where` is strict equality, so an absent field never matches a term (and `null` is not a term). Give the field `default: false` when a two-state boolean must keep its facet and its `where: { field: false }` filter in agreement - tasks does this for `completed`.","oneOf":[{"type":"boolean","enum":[true],"description":"Enum facet: one count per declared value."},{"type":"object","properties":{"key":{"type":"string","minLength":1,"description":"The `counts` key for records whose stored value is `true`."},"complement":{"type":"string","minLength":1,"description":"Optional `counts` key for `total` minus the `key` count."}},"required":["key"],"additionalProperties":false,"description":"Boolean facet: { key, complement? } naming the two output keys."}]}},"required":["key","type"],"additionalProperties":false}},"maxRecords":{"type":"integer","minimum":1,"maximum":200,"description":"Store bound for the collection. Defaults to 200; a larger number is refused, not clamped."},"responseBudgetBytes":{"type":"integer","minimum":1024,"maximum":65536,"description":"Byte allowance for ONE response of this collection, in bytes, charged in one pass over the whole answer rather than per key: the projected page pays first, then the bodies this call echoes back - a singular `entry`, the `removed` bodies, and the records an `ids` read names - so a 1,024-byte budget cannot answer with a page of the same record repeated. Whatever no longer fits is WITHHELD, not truncated: an echo collapses to `{ id, rev }`, an `ids` read stops at the last whole body and hands back `page.nextOffset`, and the answer carries `budgetTruncated: true` beside the envelope plus `page.budgetTruncated` on the page. The FIRST record of each kind always fits, so a budget never returns an empty page or a write with no content. The page alone is measured on its records (the fixed keys of the envelope - `counts`, cursors, `storeRev` - are absorbed by its first-row allowance), while the echoes are charged against the answer as it already stands, page and \"since\" change feed included, so the two never pay for one record twice. A feed is budgeted inside the page step, which is why a feed-bearing answer can come back a little over this number. Defaults to 65536; outside 1024-65536 is refused, not clamped. The ceiling deliberately sits ABOVE the 32,768 payload bytes the harness delivers for one tool result: this budget is what the store pages by, and an answer still over the cap is trimmed at the delivery seam at a whole-record boundary, so a page sized by a 64 KiB budget still arrives - with `page.hasMore`, `page.nextOffset`/`page.nextAfterId` pointing at the first row it withheld, `page.budgetTruncated`, and `deliveryBudgetBytes: 32768` saying the CAP, not your budget, did the cutting. Raising this number cannot lift the cap; only a smaller `limit` can. A single record larger than the cap arrives with its leading fields and every withheld field key named in `fieldsWithheld`, never as an empty page."}},"required":["name","fields"],"additionalProperties":false},"drop":{"type":"boolean","description":"true with a \"collection\" removes that collection - only if it is empty and only if an agent defined it. A built-in collection and a non-empty one are refused, because dropping them would delete history. It is answered ON ITS OWN: it takes no \"entries\", \"remove\", \"ids\", \"since\", \"offset\", \"limit\", \"afterId\", \"where\" or \"describe\" beside it, and the pair is refused as invalid input - a drop answers no page and no feed, so a control beside it could only be silently ignored. The answer confirms the drop with `dropped: true`, because an empty page alone could not be told from a read of an empty collection."}},"additionalProperties":false}"#,
+        "the canonical record-store schema, whole"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// W3 — the `screenshot` registration flip (the ON half; the OFF half is pinned inside
+// `the_catalogue_lists_every_group_in_the_published_order` above, and the callable half in
+// `tests/screenshot.rs`)
+// ---------------------------------------------------------------------------
+
+/// The supplied browser dependency posture: the test host allowlisted, at documented defaults.
+fn configured_browser() -> typecrate_harness::config::BrowserOptions {
+    typecrate_harness::config::BrowserOptions {
+        executable: None,
+        endpoint: None,
+        headless: true,
+        no_sandbox: false,
+        allow_private_hosts: false,
+        allowed_hosts: vec!["example.com".to_owned()],
+        max_bytes: 0,
+        max_tiles: 4,
+        timeout_ms: 30_000,
+        max_concurrency: 2,
+        max_instances: 4,
+    }
+}
+
+#[test]
+fn the_screenshot_row_is_live_and_searchable_when_a_browser_is_configured() {
+    let options = Options {
+        web_keys: Default::default(),
+        fetch_enabled: true,
+        browser: Some(configured_browser()),
+        canvas: None,
+        ..Options::default()
+    };
+    let runtime = ToolRegistry::with_options(Options {
+        web_keys: Default::default(),
+        fetch_enabled: true,
+        browser: Some(configured_browser()),
+        canvas: None,
+        ..Options::default()
+    });
+
+    let entry = catalogue::find("screenshot").expect("a row");
+
+    // THE FLIP: registered (Live), not Absent — the row the management inventory keeps and the
+    // seed may spend a cap slot on.
+    assert_eq!(
+        typecrate_harness::tools::registration_of(&options, entry),
+        typecrate_harness::tools::Registration::Live
+    );
+    assert!(runtime.is_registered("screenshot"));
+
+    // Available, with the unverified sentence (the TS `BROWSER_LOCAL_UNVERIFIED_HINT` shape):
+    // startup launches no browser, so the first call is where a missing binary reports itself.
+    let availability = runtime.availability_of(entry).expect("states availability");
+
+    assert_eq!(availability.state, ToolAvailabilityState::Available);
+    assert_eq!(
+        availability.hint.as_deref(),
+        Some(typecrate_harness::tools::screenshot::BROWSER_ENABLED_HINT)
+    );
+
+    // SEARCHABLE, not core: never auto-declared — reached through `toolRequest`/the seed.
+    let alone = runtime.declarations(&ToolPolicy::default());
+    assert!(
+        !alone.iter().any(|decl| decl.name == "screenshot"),
+        "a configured browser row is still reached by discovery, not declared"
+    );
+
+    let granted = runtime.declarations(&ToolPolicy {
+        enabled: vec!["screenshot".to_owned()],
+        ..ToolPolicy::default()
+    });
+    assert!(
+        granted.iter().any(|decl| decl.name == "screenshot"),
+        "the session's grant declares it"
+    );
+
+    // W4: the OTHER three browser rows flip with it — Live when configured, Available with
+    // the same enabled hint, searchable like `screenshot`, and OUT of the missing-capability
+    // list (their hint is now `None`).
+    for name in ["browser", "userClick", "userType"] {
+        let entry = catalogue::find(name).expect("a row");
+
+        assert_eq!(
+            typecrate_harness::tools::registration_of(&options, entry),
+            typecrate_harness::tools::Registration::Live,
+            "{name} is Live when a browser is configured"
+        );
+        assert!(runtime.is_registered(name));
+        assert!(typecrate_harness::tools::missing_capability_hint(name).is_none());
+
+        let availability = runtime.availability_of(entry).expect("states availability");
+
+        assert_eq!(availability.state, ToolAvailabilityState::Available);
+        assert_eq!(
+            availability.hint.as_deref(),
+            Some(typecrate_harness::tools::screenshot::BROWSER_ENABLED_HINT)
+        );
+        assert_eq!(
+            availability.environment,
+            Some(vec![
+                "HARNESS_BROWSER_EXECUTABLE".to_owned(),
+                "HARNESS_BROWSER_ENDPOINT".to_owned(),
+            ])
+        );
+
+        // SEARCHABLE, not core — the same discovery posture `screenshot` keeps.
+        let alone = runtime.declarations(&ToolPolicy::default());
+        assert!(
+            !alone.iter().any(|decl| decl.name == name),
+            "{name} is reached by discovery, not declared"
+        );
+
+        let granted = runtime.declarations(&ToolPolicy {
+            enabled: vec![name.to_owned()],
+            ..ToolPolicy::default()
+        });
+        assert!(
+            granted.iter().any(|decl| decl.name == name),
+            "the session's grant declares {name}"
+        );
+    }
+
+    // The synthetic no-canvas-options posture leaves those three rows Unconfigured with the
+    // dependency hint; production's loader always supplies a canvas posture.
+    for name in ["canvas", "userDraw", "userView"] {
+        let entry = catalogue::find(name).expect("a row");
+
+        assert_eq!(
+            typecrate_harness::tools::registration_of(&options, entry),
+            typecrate_harness::tools::Registration::Unconfigured,
+            "{name} is Unconfigured without synthetic canvas options"
+        );
+
+        assert!(typecrate_harness::tools::missing_capability_hint(name).is_none());
+
+        let availability = runtime.availability_of(entry).expect("states availability");
+
+        assert_eq!(availability.state, ToolAvailabilityState::Unconfigured);
+        assert_eq!(
+            availability.environment,
+            Some(vec![
+                "HARNESS_CANVAS_BROWSER_EXECUTABLE".to_owned(),
+                "HARNESS_CANVAS_BROWSER_ENDPOINT".to_owned(),
+            ])
+        );
+        assert_eq!(
+            availability.hint.as_deref(),
+            Some(typecrate_harness::tools::CANVAS_UNCONFIGURED_HINT)
+        );
+    }
 }

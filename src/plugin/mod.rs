@@ -17,10 +17,8 @@
 //!      ^
 //!   host.rs         the host - resolve/replace-in-place, scoped api, the enablement gate
 //!      ^
-//!   *.rs (plugins)  the shipped policies this build has PORTED - async-ping and
-//!                   context-compaction. `context-trimmer` is still unported; its
-//!                   catalogue row exists, but a module that did nothing would overstate
-//!                   the build, so it is deliberately absent until it is ported.
+//!   *.rs (plugins)  the shipped policies this build has PORTED - async-ping,
+//!                   context-compaction and context-trimmer.
 //! ```
 //!
 //! `diagnostics.rs` and `settings.rs` sit beside that stack: they are the two planes the host wires
@@ -54,11 +52,15 @@ pub mod context;
 // over the seam. async-ping is first because it is the reference example for the reserved `enabled`
 // switch outside the framework (its timers are its own, not the bus's). context-compaction is the
 // lane slice issue 0017 needed: its `turn.before` commits the instruction and raises the display
-// lane through the store-backed runtime.
+// lane through the store-backed runtime. context-trimmer is the last context item (W12c): the
+// ONLY trimmer this build ships - guards, the 17-key settings read, the five-axis plan over
+// `crate::core_trimming`, and the withhold-only writer over the real inclusion writes.
 pub mod async_ping;
 pub mod context_compaction;
-// `context-trimmer` is NOT declared: no module exists, and the catalogue row is metadata only.
-// The port plan in this module's header says what is left.
+// context-trimmer is the third shipped policy (W12c): its pure plan half lives in
+// `crate::core_trimming` beside `core_pruning`, and this layer's module owns the guards, the
+// settings read, the pause/write/resume writer and the diagnostics.
+pub mod context_trimmer;
 pub mod diagnostics;
 pub mod event;
 pub mod hooks;
@@ -73,6 +75,7 @@ pub use context::{
 pub use context_compaction::{
     CONTEXT_LIMIT_DEFAULT, ContextCompactionPlugin, MODE_EXCLUDE, MODE_SUMMARIZE,
 };
+pub use context_trimmer::{ContextTrimmerPlugin, PLUGIN_NAME as TRIMMER_PLUGIN_NAME};
 pub use diagnostics::{
     DiagnosticEvent, DiagnosticKind, DiagnosticReporter, DiagnosticSink, RecordingDiagnosticSink,
     SinkReporter, kind_label, now_ms, settings_written_data,

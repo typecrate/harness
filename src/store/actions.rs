@@ -747,6 +747,24 @@ impl ActionHost for StoreActionHost {
             }
         })
     }
+
+    /// R1 hold read (`harness.ts:14126-14134`): THIS session's questions whose recorded turn
+    /// is `turn_id` and whose promise is still live. The ledger is session-wide and keyed by
+    /// request id; the owner scope the predicate compares is the run's turn (the scheduler
+    /// scope spelling), and a question a DIFFERENT turn parked never holds this one.
+    fn owns_unsettled_question(&self, turn_id: &str) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        guard.sessions.get(&self.session_id).is_some_and(|state| {
+            state
+                .pending_actions
+                .iter()
+                .any(|entry| entry.is_live() && entry.turn_id.as_deref() == Some(turn_id))
+        })
+    }
 }
 
 /// `actionClosedReason` (`sessions.ts:361-370`): the contract's closed `action.closed` reason set

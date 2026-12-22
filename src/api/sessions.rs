@@ -34,8 +34,9 @@ use crate::contract;
 use crate::error::ApiError;
 use crate::store;
 
-/// The fields `POST {root}/sessions` accepts (`api.ts:1990`).
-const CREATE_FIELDS: [&str; 3] = ["harness", "title", "settings"];
+/// The fields `POST {root}/sessions` accepts (`api.ts:1990`, widened by ISSUE 0005 (C) to admit
+/// the seeded transcript: `['harness', 'title', 'settings', 'messages']`).
+const CREATE_FIELDS: [&str; 4] = ["harness", "title", "settings", "messages"];
 
 /// The fields `PATCH {root}/sessions/{session_id}` accepts (`api.ts:2053`).
 const PATCH_FIELDS: [&str; 2] = ["agent_models", "title"];
@@ -200,6 +201,38 @@ pub async fn post_session(ctx: &mut Ctx) -> ApiResult {
         }
     };
 
+    // ISSUE 0005 (C) — THE OPTIONAL SEEDED TRANSCRIPT, validated BEFORE anything exists
+    // (`api.ts:3337-3365`). WHY THE ORDER MATTERS: `messages` is the one piece of recorded state a
+    // client may hand the built-in session API (importing a history, forking at turn N). A
+    // transcript PUT deliberately accepts a broken document (it is stored raw as `unreadable`,
+    // because an operator's editor buffer is the user's own data). A SEED has no such
+    // reader-repair story: a half-created session whose conversation is an unreadable placeholder
+    // is a broken session, so the seed is refused with a 400 and NOTHING is created.
+    //
+    // The reader IS this port's own: `serde_json::from_value::<Vec<HarnessMessage>>` is the crate's
+    // `readHarnessMessages` (`store/transcript.rs:297` states the equivalence), the attachment leg
+    // runs on top (`store::transcript::attachment_refusal`), and every absent `messageId` is
+    // backfilled (`msg-<n>`, `crate::turn::backfill_message_ids`) - so a seed that passes here is
+    // exactly the list the transcript read will show later, and an id already present is carried
+    // verbatim (idempotence). A NON-STRING/structure refusal quotes the port's reader wording, the
+    // same bounded divergence `docs/parity.md` "Body refusals that still quote the serialiser"
+    // records for every hand-validated route here.
+    //
+    // An EMPTY array is a VALID seed - "start this conversation with no transcript at all" - and so
+    // is a list with no `system` entry, which is the client's decision, not a server error.
+    let seed = if let Some(value) = body.get("messages") {
+        let messages: Vec<contract::HarnessMessage> = serde_json::from_value(value.clone())
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+
+        if let Some(violation) = store::transcript::attachment_refusal(&messages, "body.messages") {
+            return Err(ApiError::bad_request(violation));
+        }
+
+        Some(crate::turn::backfill_message_ids(messages))
+    } else {
+        None
+    };
+
     // THE `settings` BLOCK, sentence for sentence (`settingsInputOf`, `api.ts:599-631`).
     //
     // WHY NOT A SERDE DECODE HERE: `decode_body` puts the PARSER's wording in the body
@@ -255,6 +288,54 @@ pub async fn post_session(ctx: &mut Ctx) -> ApiResult {
         settings,
     };
     let body = ctx.runtime.store.create_session(&request).await?;
+
+    // ISSUE 0005 (C) — the seed is written through the SAME store call the transcript PUT makes
+    // (`store::transcript::put_transcript`), so it inherits that write's whole contract: the
+    // second, idempotent validation pass, the live-work guard, the durable commit BEFORE this
+    // route answers, and the `transcript.updated` signal that moves the `transcript` /
+    // `transcript_messages` counters (and the conversation ROW's counter, which the store's own
+    // bump list carries - `api.ts:3427-3431`'s extra `thread` bump is already inside the
+    // outcome). REPLACE, not append: the seed is a transcript DOCUMENT, exactly like the PUT.
+    //
+    // THE TARGET is the ENTRY agent's DEFAULT conversation, `agent:<entry>` - the row every
+    // session has (materialized on demand here, `store/threads.rs` `resolve_thread`). The entry
+    // agent is the FROZEN definition's entry (`state.primary_agent()`), not a registry lookup that
+    // may have moved since the create (`api.ts:3402-3406`).
+    if let Some(seed) = seed {
+        let session_id = body
+            .pointer("/session/id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+
+        let store = ctx.runtime.store.as_ref();
+        let mut inner = store.lock();
+
+        let thread_id = {
+            let state = inner
+                .sessions
+                .get_mut(&session_id)
+                .ok_or_else(|| store.unknown_session(&session_id))?;
+
+            // THE DEFAULT CONVERSATION, materialized with its id verbatim (`agent:<entry>` -
+            // TS pre-creates the row on harness build; see `SessionState::ensure_agent_thread`).
+            state.ensure_agent_thread(&state.primary_agent())
+        };
+
+        let value = serde_json::to_value(&seed).unwrap_or(Value::Null);
+
+        let (_, mut outcome) = store.put_transcript(
+            &mut inner,
+            &session_id,
+            &thread_id,
+            &contract::UpdateThreadTranscriptRequest {
+                messages: value,
+                if_revision: None,
+            },
+        )?;
+
+        store.commit(&inner, &session_id, &mut outcome)?;
+    }
 
     // The new session's own row counter, which the create bumped before this answer (`api.ts:2031`).
     let session_id = body

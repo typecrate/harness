@@ -17,7 +17,7 @@
 //! stays inside the repository) and is removed when the guard drops.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -50,6 +50,10 @@ use typecrate_harness::ports::{
 use typecrate_harness::registry::HarnessRegistry;
 use typecrate_harness::store::actions::{StoreActionHost, StoreTaskHost};
 use typecrate_harness::store::{self, Store, StoreConfig};
+use typecrate_harness::tools::browser::gate::GatePosture;
+use typecrate_harness::tools::browser::instances::InstanceRequest;
+use typecrate_harness::tools::browser::stub::{StubEngine, StubHandle, StubLauncher};
+use typecrate_harness::tools::browser::{BrowserHostMap, HostLauncher};
 
 // ---------------------------------------------------------------------------
 // Collaborator doubles
@@ -448,6 +452,7 @@ impl ToolRuntime for MockRuntime {
                     content: format!("probed {}", ctx.arguments),
                     panels: None,
                     media: None,
+                    attachments: Vec::new(),
                     error: None,
                     duration_ms: 3,
                 };
@@ -458,6 +463,7 @@ impl ToolRuntime for MockRuntime {
                 content: String::new(),
                 panels: None,
                 media: None,
+                attachments: Vec::new(),
                 error: Some(format!("unknown tool \"{}\"", ctx.name)),
                 duration_ms: 0,
             }
@@ -857,13 +863,9 @@ fn refused(error: ApiError) -> (u16, String) {
 
 /// The session ids the durable document holds, which is the only honest durability check.
 fn persisted_ids(store: &Store) -> Vec<String> {
-    let path = store
-        .config()
-        .state_dir()
-        .join(persistence::HARNESS_DATABASE_FILE);
-
-    persistence::read_harness_database_file(&path)
+    persistence::read_harness_database(&store.config().root)
         .expect("the document is readable")
+        .expect("the tree exists")
         .sessions
         .iter()
         .map(|record| record.id.clone())
@@ -2536,6 +2538,103 @@ async fn a_broken_transcript_is_accepted_as_raw_and_the_live_view_keeps_a_placeh
     assert!(state.transcript_invalid(&thread).is_none());
 }
 
+/// THE RESTORE-PATH RESIDUAL AT THE WRITE DOOR: the shared reader's attachment leg
+/// (`core/snapshot.ts:859-871`) re-validates a persisted tool message's media on the DOWNLOAD
+/// profile, and a violation is the SAME data outcome the structural decode produces - stored
+/// raw, explained, placeholder live (`sessions.ts:12894-12925`). The five-entry list is past
+/// the download profile's count gate, and the refusal sentence is the reader's own:
+/// `{label}[{index}].attachments {detail}`.
+#[tokio::test]
+async fn a_transcript_whose_tool_media_breaks_the_download_profile_is_accepted_as_raw() {
+    let fixture = Fixture::with_scripts("transcript-tool-media", Vec::new());
+    let store = &fixture.store;
+    let id = fixture.session(None).await;
+    let thread = fixture
+        .thread(&id, &json!({"agent": "instruct", "origin": "host"}))
+        .await;
+
+    // Five structurally valid attachments (each passes the grammar leg) - the COUNT gate is
+    // what the download profile refuses.
+    let attachments: Vec<Value> = (1..=5)
+        .map(|index| {
+            json!({
+                "id": format!("att-{index}"),
+                "kind": "image",
+                "marker": format!("[Image {index}]"),
+                "name": "shot.png",
+                "mime": "image/png",
+                "size": 8,
+                "data": "iVBORw0KGgo=",
+            })
+        })
+        .collect();
+    let messages = json!([{
+        "role": "tool",
+        "content": "saved",
+        "toolCallId": "call-1",
+        "name": "download",
+        "attachments": attachments,
+    }]);
+
+    let (receipt, mut outcome) = {
+        let mut inner = store.lock();
+        store
+            .put_transcript(
+                &mut inner,
+                &id,
+                &thread,
+                &UpdateThreadTranscriptRequest {
+                    messages: messages.clone(),
+                    if_revision: None,
+                },
+            )
+            .expect("a profile violation is data here, not a refused write")
+    };
+
+    assert_eq!(receipt.accepted_as, TranscriptAcceptedAs::Raw);
+    assert_eq!(receipt.message_count, 1, "the placeholder is one entry");
+    let invalid = receipt.invalid.expect("the write explains itself");
+    assert_eq!(
+        invalid.error,
+        format!(
+            "thread \"{thread}\" messages[0].attachments attachments may contain at most 4 entries; received 5."
+        ),
+        "the reader's sentence: entry label, the field, then the validator's own detail"
+    );
+
+    store
+        .commit(&store.lock(), &id, &mut outcome)
+        .expect("the write is durable");
+
+    // The live transcript is the placeholder, and the raw document is kept for the editor.
+    let (placeholder, document) = {
+        let inner = store.lock();
+        let state = inner.session(&id).expect("the session");
+
+        assert!(state.transcript_is_unreadable(&thread));
+
+        (
+            state
+                .transcript_messages(&thread)
+                .expect("the conversation"),
+            store.transcript_document(state, &thread, "instruct"),
+        )
+    };
+
+    assert_eq!(placeholder.len(), 1);
+    match &placeholder[0] {
+        HarnessMessage::System { content, .. } => assert_eq!(
+            content.as_str(),
+            format!(
+                "[transcript unreadable: thread \"{thread}\" messages[0].attachments attachments may contain at most 4 entries; received 5.]"
+            )
+        ),
+        other => panic!("the placeholder is a system entry, got {other:?}"),
+    }
+    assert_eq!(document.document, messages.to_string());
+    assert_eq!(document.transcript_state, TranscriptState::Unreadable);
+}
+
 // ---------------------------------------------------------------------------
 // 7. Attachments and the pending cap
 // ---------------------------------------------------------------------------
@@ -3428,6 +3527,103 @@ async fn an_action_request_waits_answers_and_expires_with_its_run() {
             "The run ended before the action request was answered. Ask again if the question is still required."
         );
     }
+}
+
+/// T28/W14a — the R1 hold read (`harness.ts:14126-14134` `ownsUnsettledActionRequest`): the
+/// store-side predicate the turn loop's head re-parks on. Live questions count for the turn
+/// that parked them and for NO OTHER turn; an answer or an expiry settles the hold.
+#[tokio::test]
+async fn the_hold_read_names_the_turn_that_owns_an_unsettled_question() {
+    let fixture = Fixture::with_scripts("hold-read", Vec::new());
+    let store = &fixture.store;
+    let id = fixture.session(None).await;
+
+    let host = Arc::new(StoreActionHost::new(
+        store.inner_arc(),
+        store.hub_arc(),
+        &id,
+        "turn-hold",
+        None,
+        "instruct",
+    ));
+    let other = StoreActionHost::new(
+        store.inner_arc(),
+        store.hub_arc(),
+        &id,
+        "turn-other",
+        None,
+        "instruct",
+    );
+
+    // Nothing parked: nobody owns a hold.
+    assert!(!host.owns_unsettled_question("turn-hold"));
+    assert!(!other.owns_unsettled_question("turn-other"));
+
+    let question = json!({
+        "question": "Which build should I ship?",
+        "recommended": "debug",
+        "options": [
+            {"id": "release", "label": "Release"},
+            {"id": "debug", "label": "Debug", "description": "slower, with symbols"},
+        ],
+    });
+
+    let waiting = {
+        let host = Arc::clone(&host);
+        let question = question.clone();
+        tokio::spawn(async move { host.request(question).await })
+    };
+
+    fixture
+        .wait_until("the question to be parked", || {
+            (fixture.waiting_actions(&id).len() == 1).then_some(())
+        })
+        .await;
+
+    // The question is live under the turn that parked it — and under NO OTHER turn: two runs
+    // of one session never hold each other (`harness.ts:14122-14125`).
+    assert!(host.owns_unsettled_question("turn-hold"));
+    assert!(!other.owns_unsettled_question("turn-other"));
+    assert!(!host.owns_unsettled_question("turn-other"));
+
+    // The answer settles it.
+    let request_id = fixture.waiting_actions(&id)[0].request.request_id.clone();
+    {
+        let mut inner = store.lock();
+        store
+            .answer_action_option(&mut inner, &id, &request_id, "release")
+            .expect("the owner answered");
+    }
+    let _ = waiting.await.expect("the run's task");
+
+    assert!(!host.owns_unsettled_question("turn-hold"));
+
+    // Parked again, then EXPIRED by the run ending: an expired question owns no hold either
+    // (the release door's fact — `releaseActionRequestForCall`, `harness.ts:14111-14119`).
+    let waiting = {
+        let host = Arc::clone(&host);
+        let question = question.clone();
+        tokio::spawn(async move { host.request(question).await })
+    };
+
+    fixture
+        .wait_until("the second question to be parked", || {
+            (fixture.waiting_actions(&id).len() == 1).then_some(())
+        })
+        .await;
+    assert!(host.owns_unsettled_question("turn-hold"));
+
+    {
+        let mut inner = store.lock();
+        let state = inner.session_mut(&id).expect("the session");
+        state.expire_actions(store::session::ACTION_RUN_ENDED_MESSAGE, None);
+    }
+    let _ = waiting
+        .await
+        .expect("the run's task")
+        .expect_err("an expiry is a failure");
+
+    assert!(!host.owns_unsettled_question("turn-hold"));
 }
 
 #[tokio::test]
@@ -5398,8 +5594,7 @@ async fn the_session_endpoint_is_the_sessions_own_provider_view() {
         "the session's own key is what the presence flag states"
     );
 
-    let document = std::fs::read_to_string(fixture.store.config().state_dir().join("state.json"))
-        .expect("the document is written");
+    let document = durable_text(&fixture.directory);
 
     assert!(
         !document.contains("session-key") && !document.contains("deployment-key"),
@@ -5647,17 +5842,35 @@ fn patch_map(entries: Value) -> serde_json::Map<String, Value> {
 /// One session's durable record, read off the document. The only honest durability check: what
 /// matters is the bytes the next boot reads, not what a second round trip reports.
 fn persisted_session(store: &Store, id: &str) -> persistence::HarnessSessionRecord {
-    let path = store
-        .config()
-        .state_dir()
-        .join(persistence::HARNESS_DATABASE_FILE);
-
-    persistence::read_harness_database_file(&path)
+    persistence::read_harness_database(&store.config().root)
         .expect("the document is readable")
+        .expect("the tree exists")
         .sessions
         .into_iter()
         .find(|record| record.id == id)
         .expect("the session is in the document")
+}
+
+/// The durable tree as TEXT - `index.json` plus every `session.json` shard - which is what a
+/// "no secret anywhere in the bytes" check reads, rather than a second round trip.
+fn durable_text(directory: &Path) -> String {
+    let mut text = std::fs::read_to_string(persistence::index_file_path(directory))
+        .expect("the index is written");
+
+    let sessions = persistence::sessions_dir(directory);
+
+    if let Ok(entries) = std::fs::read_dir(&sessions) {
+        for entry in entries.flatten() {
+            let file = entry.path().join(persistence::HARNESS_SESSION_FILE);
+
+            if let Ok(shard) = std::fs::read_to_string(&file) {
+                text.push('\n');
+                text.push_str(&shard);
+            }
+        }
+    }
+
+    text
 }
 
 /// This conversation's EFFECTIVE value for one declared key, off its own row.
@@ -5937,7 +6150,7 @@ async fn the_session_plugin_store_refuses_an_unknown_session_or_plugin_before_an
         ),
         (
             400,
-            "Unknown setting \"nope\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, enabled, minTokens, safetyTurns, mode."
+            "Unknown setting \"nope\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, headroomRatio, enabled, minTokens, safetyTurns, mode."
                 .to_owned(),
         )
     );
@@ -6078,13 +6291,9 @@ async fn a_session_agent_rank_is_durable_and_a_legacy_document_still_restores() 
 
     // HALF 2 - THE OLDER DOCUMENT. Every `rank` member is stripped from the bindings, which is the exact
     // shape a pre-migration build wrote, and the file is handed back to the loader untouched otherwise.
-    let mut database = persistence::read_harness_database_file(
-        &store
-            .config()
-            .state_dir()
-            .join(persistence::HARNESS_DATABASE_FILE),
-    )
-    .expect("the document is readable");
+    let mut database = persistence::read_harness_database(&fixture.directory)
+        .expect("the document is readable")
+        .expect("the tree exists");
 
     for record in &mut database.sessions {
         let Some(entries) = record
@@ -6142,4 +6351,110 @@ async fn a_session_agent_rank_is_durable_and_a_legacy_document_still_restores() 
         "every member restored IDENTICALLY apart from the rank, so a missing additive key cost this \
          session nothing else"
     );
+}
+
+// ---------------------------------------------------------------------------
+// W4b: the per-session browser registries die with the session
+// ---------------------------------------------------------------------------
+
+/// The W4b map over stub seams — the shape the runtime build hands `set_browser_hosts`
+/// (the production map is Chromium-seamed; the semantics are identical), plus the launcher
+/// the test observes through.
+fn browser_stub_map() -> (Arc<StubLauncher>, Arc<BrowserHostMap>) {
+    let launcher = Arc::new(StubLauncher::default());
+    let map = Arc::new(BrowserHostMap::with_seams(
+        Arc::new(StubEngine::new(None, None, true)),
+        HostLauncher::stub(Arc::clone(&launcher)),
+        GatePosture {
+            allow_private_hosts: false,
+            allowed_hosts: vec!["example.com".to_owned()],
+            resolver: typecrate_harness::tools::ssrf::Resolver::unavailable(),
+        },
+        4,
+    ));
+
+    (launcher, map)
+}
+
+/// The launcher's most recent stub handle (the test's window into the scripted instance).
+fn last_stub_handle(launcher: &StubLauncher) -> Arc<StubHandle> {
+    Arc::clone(
+        &launcher
+            .last_handle
+            .lock()
+            .expect("handle")
+            .clone()
+            .expect("a handle"),
+    )
+}
+
+#[tokio::test]
+async fn deleting_a_session_disposes_its_browser_instances() {
+    let fixture = Fixture::with_scripts("browser-dispose", Vec::new());
+    let (launcher, map) = browser_stub_map();
+    fixture.store.set_browser_hosts(Arc::clone(&map));
+
+    let id = fixture.session(None).await;
+
+    // The session's first browser-family use mints its registry and starts `browser-1`.
+    map.for_session(&id)
+        .registry()
+        .start(InstanceRequest::default())
+        .await
+        .expect("must start");
+    let handle = last_stub_handle(&launcher);
+    assert_eq!(handle.closes.load(Ordering::SeqCst), 0);
+
+    // THE DISPOSAL HOOK (TS harness `dispose()` on teardown): deleting the session kills
+    // exactly its instances — stub-observable.
+    fixture
+        .store
+        .delete_session(&id)
+        .await
+        .expect("the session deletes");
+    assert_eq!(handle.closes.load(Ordering::SeqCst), 1);
+
+    // A NEW session starts EMPTY and mints its own `browser-1` (isolation at the store
+    // level: the disposed id's registry is gone, and the new id never shared one).
+    let other = fixture.session(None).await;
+    let summary = map
+        .for_session(&other)
+        .registry()
+        .start(InstanceRequest::default())
+        .await
+        .expect("must start");
+    assert_eq!(summary.id, "browser-1");
+}
+
+#[tokio::test]
+async fn resetting_a_session_disposes_its_browser_instances() {
+    let fixture = Fixture::with_scripts("browser-reset", Vec::new());
+    let (launcher, map) = browser_stub_map();
+    fixture.store.set_browser_hosts(Arc::clone(&map));
+
+    let id = fixture.session(None).await;
+
+    map.for_session(&id)
+        .registry()
+        .start(InstanceRequest::default())
+        .await
+        .expect("must start");
+    let handle = last_stub_handle(&launcher);
+
+    // A reset starts a NEW conversation, so the old one's instances die with it.
+    fixture
+        .store
+        .reset_session(&id)
+        .await
+        .expect("the session resets");
+    assert_eq!(handle.closes.load(Ordering::SeqCst), 1);
+
+    // The session's next browser-family use re-mints `browser-1` (fresh registry, same id).
+    let summary = map
+        .for_session(&id)
+        .registry()
+        .start(InstanceRequest::default())
+        .await
+        .expect("must re-start");
+    assert_eq!(summary.id, "browser-1");
 }

@@ -29,7 +29,7 @@
 //! tests strip its `contextLane` so the conversation starts on lane 0, which is the state the issue
 //! says a Rust session can never leave.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,13 +43,12 @@ use typecrate_harness::contract::{
     ContextBlock, HarnessEvent, HarnessMessage, HarnessThread, SubmitTaskRequest, TurnOutcome,
 };
 use typecrate_harness::events::EventHub;
+use typecrate_harness::persistence;
 use typecrate_harness::persistence::HarnessThreadRecord;
 use typecrate_harness::plugin::context::{
     ContextEntry, ControlError, PluginRuntime, SendFuture, TurnControls,
 };
-use typecrate_harness::plugin::context_compaction::{
-    CONTEXT_LIMIT_DEFAULT, ContextCompactionPlugin, PLUGIN_NAME,
-};
+use typecrate_harness::plugin::context_compaction::{ContextCompactionPlugin, PLUGIN_NAME};
 use typecrate_harness::plugin::diagnostics::{DiagnosticEvent, DiagnosticReporter};
 use typecrate_harness::plugin::event::{
     Contribution, LifecycleEvent, Payload, PendingTool, RunLifecycle, TurnAfterPayload,
@@ -69,6 +68,14 @@ use typecrate_harness::store::{self, Store, StoreConfig, TurnState};
 /// The one session the recorded fixture captured, and the conversation the pass raises.
 const SESSION_ID: &str = "d8aa98d7-1886-4d3f-a6db-f4869a6623d4";
 const THREAD_ID: &str = "thread-1";
+
+/// The ceiling every round-level test patches in (the descriptor's own minimum): the fixture
+/// conversation is ~2.9k tokens, so this puts it over the effective limit (500) while a 500-token
+/// overage stays below the dead-run ceiling (1000) - the trigger fires on the real transcript.
+const SMALL_CONTEXT_LIMIT: u64 = 1_000;
+
+/// The overage that carries the round over the small ceiling without making the round dead.
+const SMALL_LIMIT_OVERAGE: f64 = 500.0;
 
 // ---------------------------------------------------------------------------
 // Fixture access
@@ -165,6 +172,7 @@ impl ToolRuntime for NoToolsRuntime {
                 content: ctx.name,
                 panels: None,
                 media: None,
+                attachments: Vec::new(),
                 error: Some("this store never executes a tool".to_owned()),
                 duration_ms: 0,
             }
@@ -212,19 +220,9 @@ impl FixtureRoot {
     }
 
     fn with_document(self, document: &Value) -> Self {
-        std::fs::write(
-            self.state_file(),
-            serde_json::to_string(document).expect("the document serializes"),
-        )
-        .expect("the fixture checkpoint is writable");
+        write_fixture_document(&self.directory, document);
 
         self
-    }
-
-    fn state_file(&self) -> PathBuf {
-        self.directory
-            .join("harness")
-            .join(typecrate_harness::persistence::HARNESS_DATABASE_FILE)
     }
 
     fn open(&self) -> Store {
@@ -248,10 +246,7 @@ impl FixtureRoot {
     }
 
     fn checkpoint(&self) -> Value {
-        serde_json::from_str(
-            &std::fs::read_to_string(self.state_file()).expect("the checkpoint is readable"),
-        )
-        .expect("the checkpoint is JSON")
+        read_fixture_document(&self.directory)
     }
 }
 
@@ -301,23 +296,21 @@ fn assistant(content: &str) -> HarnessMessage {
 /// the instruction commit under test a commit rather than a recorded intent.
 struct StoreTurnControls {
     store: Arc<Store>,
-    estimate: f64,
+    overage: f64,
     commits: Arc<Mutex<Vec<Vec<HarnessMessage>>>>,
+    overrides: Arc<Mutex<Vec<Vec<HarnessMessage>>>>,
     pauses: Arc<AtomicUsize>,
     resumes: Arc<AtomicUsize>,
     fail_commit: bool,
 }
 
 impl StoreTurnControls {
-    fn new(
-        store: Arc<Store>,
-        estimate: f64,
-        commits: Arc<Mutex<Vec<Vec<HarnessMessage>>>>,
-    ) -> Self {
+    fn new(store: Arc<Store>, overage: f64, commits: Arc<Mutex<Vec<Vec<HarnessMessage>>>>) -> Self {
         Self {
             store,
-            estimate,
+            overage,
             commits,
+            overrides: Arc::new(Mutex::new(Vec::new())),
             pauses: Arc::new(AtomicUsize::new(0)),
             resumes: Arc::new(AtomicUsize::new(0)),
             fail_commit: false,
@@ -362,7 +355,12 @@ impl TurnControls for StoreTurnControls {
     }
 
     fn current_estimated_tokens(&self) -> f64 {
-        self.estimate
+        // THE LIVE FIGURE, computed the way the production round computes it: the real estimate
+        // over the committed transcript plus the injected overage. A frozen figure disconnected
+        // from the transcript is the dead-run shape the guard exists to block, so every test
+        // injects the Overage and the machine derives the rest.
+        typecrate_harness::core_pruning::estimate_context_tokens(&self.current_messages(), &[])
+            + self.overage
     }
 
     fn set_included(
@@ -393,10 +391,16 @@ impl TurnControls for StoreTurnControls {
         Err(ControlError::new("entry edits are outside the lane slice"))
     }
 
-    fn set_transcript(&self, _messages: &[HarnessMessage]) -> Result<(), ControlError> {
-        Err(ControlError::new(
-            "request-only rewrites are outside the lane slice",
-        ))
+    fn set_transcript(&self, messages: &[HarnessMessage]) -> Result<(), ControlError> {
+        // THE REQUEST-ONLY OVERRIDE is part of the machine now (the shrink plan's adopted request
+        // rides it), so the double accepts it. The production path pins the override's CONTENT in
+        // `tests/context_compaction_machine.rs` through the real controls; this file's subject is
+        // the lane, so recording is enough.
+        if let Ok(mut overrides) = self.overrides.lock() {
+            overrides.push(messages.to_vec());
+        }
+
+        Ok(())
     }
 
     fn replace_history(&self, messages: &[HarnessMessage]) -> Result<(), ControlError> {
@@ -529,25 +533,42 @@ fn turn_before_payload(estimate: f64) -> Payload {
     })
 }
 
-/// One `turn.before` round over the real store, with the estimate the trigger compares.
+/// The estimate the trigger compares for one overage: the store's real figure plus the
+/// overage, which is also the request's irreducible floor as far as the guard can see.
+fn estimate_for(store: &Arc<Store>, overage: f64) -> f64 {
+    let messages = store
+        .thread_messages(SESSION_ID, THREAD_ID)
+        .unwrap_or_default();
+
+    typecrate_harness::core_pruning::estimate_context_tokens(&messages, &[]) + overage
+}
+
+/// One `turn.before` round over the real store, with the Overage the trigger's estimate carries.
 async fn dispatch_turn_before(
     bus: &HookBus,
     store: &Arc<Store>,
-    estimate: f64,
+    overage: f64,
     commits: &Arc<Mutex<Vec<Vec<HarnessMessage>>>>,
 ) -> Contribution {
     let turn = Arc::new(StoreTurnControls::new(
         Arc::clone(store),
-        estimate,
+        overage,
         Arc::clone(commits),
     ));
 
     bus.emit_with(
         LifecycleEvent::TurnBefore,
-        turn_before_payload(estimate),
+        turn_before_payload(estimate_for(store, overage)),
         turn,
     )
     .await
+}
+
+/// Patches the small ceiling every round-level test runs under (see `SMALL_CONTEXT_LIMIT`).
+fn patch_small_limit(store: &Arc<Store>) {
+    store
+        .update_plugin_settings(PLUGIN_NAME, &context_limit_patch(SMALL_CONTEXT_LIMIT))
+        .expect("contextLimit 1000 is a declared, in-bounds value");
 }
 
 fn mode_patch(mode: &str) -> Map<String, Value> {
@@ -575,13 +596,13 @@ async fn a_summarize_compaction_raises_the_lane_at_the_instruction_commit() {
     let runtime: Arc<dyn PluginRuntime> =
         Arc::new(StorePluginRuntime::new(Arc::clone(&store), SESSION_ID));
     let (bus, report) = compaction_host(&store, runtime, probe.clone(), &plugin);
+    patch_small_limit(&store);
 
     assert_eq!(report.names(), ["context-compaction"]);
     assert!(report.is_builtin(PLUGIN_NAME));
 
     let commits = Arc::new(Mutex::new(Vec::new()));
-    let contribution =
-        dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 50_000.0, &commits).await;
+    let contribution = dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE, &commits).await;
 
     assert_eq!(contribution, Contribution::nothing());
 
@@ -628,8 +649,7 @@ async fn a_summarize_compaction_raises_the_lane_at_the_instruction_commit() {
 
     // EXACTLY ONCE: a second boundary while the pass is in flight commits nothing and does not
     // bump again.
-    let second =
-        dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 50_000.0, &commits).await;
+    let second = dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE, &commits).await;
 
     assert_eq!(second, Contribution::nothing());
     assert_eq!(
@@ -656,10 +676,11 @@ async fn a_finished_summarize_keeps_the_raise_and_a_terminal_run_does_not_revert
     let runtime: Arc<dyn PluginRuntime> =
         Arc::new(StorePluginRuntime::new(Arc::clone(&store), SESSION_ID));
     let (bus, _report) = compaction_host(&store, runtime, probe.clone(), &plugin);
+    patch_small_limit(&store);
 
     let commits = Arc::new(Mutex::new(Vec::new()));
 
-    dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 1.0, &commits).await;
+    dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE, &commits).await;
 
     assert_eq!(plugin.pended(), vec![THREAD_ID.to_owned()]);
 
@@ -722,10 +743,11 @@ async fn an_abandoned_summarize_reverts_the_raise_on_run_failure() {
     let runtime: Arc<dyn PluginRuntime> =
         Arc::new(StorePluginRuntime::new(Arc::clone(&store), SESSION_ID));
     let (bus, _report) = compaction_host(&store, runtime, probe.clone(), &plugin);
+    patch_small_limit(&store);
 
     let commits = Arc::new(Mutex::new(Vec::new()));
 
-    dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 1.0, &commits).await;
+    dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE, &commits).await;
 
     assert_eq!(
         store.thread_context_lane(SESSION_ID, THREAD_ID),
@@ -771,10 +793,11 @@ async fn an_idle_compacting_pass_without_an_answer_reverts_the_raise() {
     let runtime: Arc<dyn PluginRuntime> =
         Arc::new(StorePluginRuntime::new(Arc::clone(&store), SESSION_ID));
     let (bus, _report) = compaction_host(&store, runtime, probe.clone(), &plugin);
+    patch_small_limit(&store);
 
     let commits = Arc::new(Mutex::new(Vec::new()));
 
-    dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 1.0, &commits).await;
+    dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE, &commits).await;
 
     assert_eq!(
         store.thread_context_lane(SESSION_ID, THREAD_ID),
@@ -805,6 +828,7 @@ async fn an_exclude_pass_never_touches_the_lane_and_a_live_patch_reaches_the_pol
     let runtime: Arc<dyn PluginRuntime> =
         Arc::new(StorePluginRuntime::new(Arc::clone(&store), SESSION_ID));
     let (bus, _report) = compaction_host(&store, runtime, probe.clone(), &plugin);
+    patch_small_limit(&store);
 
     // A real store patch through the shared handle, AFTER the host installed the policy.
     store
@@ -813,7 +837,7 @@ async fn an_exclude_pass_never_touches_the_lane_and_a_live_patch_reaches_the_pol
 
     let commits = Arc::new(Mutex::new(Vec::new()));
 
-    dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 50_000.0, &commits).await;
+    dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE, &commits).await;
 
     assert!(
         commits.lock().map(|list| list.is_empty()).unwrap_or(true),
@@ -835,7 +859,10 @@ async fn an_exclude_pass_never_touches_the_lane_and_a_live_patch_reaches_the_pol
         .update_plugin_settings(PLUGIN_NAME, &mode_patch("summarize"))
         .expect("summarize is a declared value");
 
-    dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 50_000.0, &commits).await;
+    // The flip alone is not a crossing: the exclude dispatch RECORDED the re-trigger watermark
+    // (both modes record before the action), so the summarize round must grow past the 5% margin
+    // to fire - the regrowth rule is mode-blind.
+    dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE + 100.0, &commits).await;
 
     assert_eq!(commits.lock().map(|list| list.len()).unwrap_or_default(), 1);
     assert_eq!(
@@ -908,10 +935,11 @@ async fn a_refused_lane_write_reports_and_the_compaction_still_starts() {
     let probe = Arc::new(LaneProbeReporter::new(Arc::clone(&store)));
     let runtime = Arc::new(RefusingLaneRuntime::new(Arc::clone(&store)));
     let (bus, _report) = compaction_host(&store, runtime.clone(), probe.clone(), &plugin);
+    patch_small_limit(&store);
 
     let commits = Arc::new(Mutex::new(Vec::new()));
 
-    dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 1.0, &commits).await;
+    dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE, &commits).await;
 
     // The compaction STARTED: the instruction is committed.
     assert_eq!(commits.lock().map(|list| list.len()).unwrap_or_default(), 1);
@@ -945,7 +973,7 @@ async fn a_refused_lane_write_reports_and_the_compaction_still_starts() {
 
     // The pass is in flight, so a second boundary does not start another one even though the
     // lane never moved.
-    dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 1.0, &commits).await;
+    dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE, &commits).await;
 
     assert_eq!(commits.lock().map(|list| list.len()).unwrap_or_default(), 1);
 }
@@ -963,10 +991,11 @@ async fn a_purged_conversation_drops_the_undo_instead_of_writing_a_lane_onto_it(
     let runtime: Arc<dyn PluginRuntime> =
         Arc::new(StorePluginRuntime::new(Arc::clone(&store), SESSION_ID));
     let (bus, _report) = compaction_host(&store, runtime, probe.clone(), &plugin);
+    patch_small_limit(&store);
 
     let commits = Arc::new(Mutex::new(Vec::new()));
 
-    dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 1.0, &commits).await;
+    dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE, &commits).await;
 
     assert_eq!(plugin.pended(), vec![THREAD_ID.to_owned()]);
 
@@ -1014,10 +1043,11 @@ async fn the_raised_lane_is_stamped_on_the_next_event_and_painted_on_the_turn() 
     let runtime: Arc<dyn PluginRuntime> =
         Arc::new(StorePluginRuntime::new(Arc::clone(&store), SESSION_ID));
     let (bus, _report) = compaction_host(&store, runtime, probe.clone(), &plugin);
+    patch_small_limit(&store);
 
     let commits = Arc::new(Mutex::new(Vec::new()));
 
-    dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 1.0, &commits).await;
+    dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE, &commits).await;
     bus.emit(
         LifecycleEvent::TurnAfter,
         Payload::TurnAfter(TurnAfterPayload {
@@ -1123,6 +1153,7 @@ async fn a_raise_inside_a_running_turn_splits_its_bar_into_two_rows() {
     let runtime: Arc<dyn PluginRuntime> =
         Arc::new(StorePluginRuntime::new(Arc::clone(&store), SESSION_ID));
     let (bus, _report) = compaction_host(&store, runtime, probe.clone(), &plugin);
+    patch_small_limit(&store);
 
     // The turn STARTS on lane 0 (the recorded fixture's seed-turn state).
     let record = typecrate_harness::persistence::SessionTurn {
@@ -1160,7 +1191,7 @@ async fn a_raise_inside_a_running_turn_splits_its_bar_into_two_rows() {
     // The summarize pass raises the lane mid-run; the recorder reads the conversation live.
     let commits = Arc::new(Mutex::new(Vec::new()));
 
-    dispatch_turn_before(&bus, &store, CONTEXT_LIMIT_DEFAULT + 1.0, &commits).await;
+    dispatch_turn_before(&bus, &store, SMALL_LIMIT_OVERAGE, &commits).await;
 
     let raised = store
         .thread_context_lane(SESSION_ID, THREAD_ID)
@@ -1383,13 +1414,17 @@ async fn a_real_submit_through_the_run_loop_raises_the_lane_once_and_keeps_it() 
 
     assert_eq!(instruction_count(&after), before_instructions + 1);
 
+    // THE FIRST RUN: the executor ran on the transcript the round committed. A SECOND run may
+    // follow by the time this reads - the idle finalize SENT the continuation nudge, and its turn
+    // is a real submit through the same pump (the TS nudge run queues behind the dying run's
+    // actor lock). The pin is on the FIRST transcript and on what the continuation does NOT add.
     let seen = executor
         .transcripts
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
 
-    assert_eq!(seen.len(), 1, "one real run executed the submitted turn");
+    assert!(!seen.is_empty(), "one real run executed the submitted turn");
     assert_eq!(
         instruction_count(&seen[0]),
         before_instructions + 1,
@@ -1510,9 +1545,16 @@ async fn the_session_installer_registers_the_compaction_policy_and_shares_the_se
 
     assert_eq!(
         installed.report.names(),
-        ["async-ping", "context-compaction"]
+        // The catalogue's scan order, all three built-ins (W12c installed the trimmer).
+        ["async-ping", "context-compaction", "context-trimmer"]
     );
     assert!(installed.report.is_builtin("context-compaction"));
+    assert!(installed.report.is_builtin("context-trimmer"));
+    assert_eq!(
+        installed.report.subscribed("context-trimmer"),
+        vec!["turn.before"],
+        "the trimmer's one declared hook"
+    );
     assert_eq!(
         installed.report.subscribed("context-compaction"),
         vec![
@@ -1538,4 +1580,201 @@ async fn the_session_installer_registers_the_compaction_policy_and_shares_the_se
         root.checkpoint()["sessions"][0]["core"]["threads"][0]["contextLane"],
         json!(3)
     );
+}
+
+// ---------------------------------------------------------------------------
+// The v2 fixture seam
+// ---------------------------------------------------------------------------
+
+/// Writes `document` as the v2 shard tree: `harness/index.json` plus one
+/// `harness/sessions/<id>/session.json` per session (every `core.threads[]` row stripped of
+/// `messages`) plus one `threads/<tid>.json` per transcript - the layout `write_harness_database`
+/// commits (`src/persistence.rs`). The document's own `version` member is IGNORED and the shards
+/// carry v2, which is what lets the recorded lane-compaction fixture (a v1 `state.json`) feed the
+/// v2 reader: the v1 file itself is never read, migrated or rewritten, exactly the crate's stance.
+fn write_fixture_document(directory: &Path, document: &Value) {
+    let state = directory.join("harness");
+
+    std::fs::create_dir_all(&state).expect("a fixture directory is creatable");
+
+    let mut index = serde_json::Map::new();
+
+    index.insert(
+        "version".to_string(),
+        serde_json::json!(persistence::HARNESS_DATABASE_VERSION),
+    );
+    index.insert(
+        "savedAt".to_string(),
+        document
+            .get("savedAt")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(0)),
+    );
+
+    for key in [
+        "registry",
+        "deleted",
+        "globalSettings",
+        "pluginSettings",
+        "toolSettings",
+    ] {
+        if let Some(value) = document.get(key) {
+            index.insert(key.to_string(), value.clone());
+        }
+    }
+
+    let rows = document
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    index.insert(
+        "sessions".to_string(),
+        Value::Array(
+            rows.iter()
+                .enumerate()
+                .map(|(position, row)| {
+                    serde_json::json!({ "id": row.get("id").cloned().unwrap_or(Value::Null), "ordinal": position + 1 })
+                })
+                .collect(),
+        ),
+    );
+
+    std::fs::write(
+        state.join(persistence::HARNESS_INDEX_FILE),
+        serde_json::to_string(&Value::Object(index)).expect("the index serializes"),
+    )
+    .expect("the fixture index is writable");
+
+    for row in &rows {
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .expect("the fixture names every session");
+        let session_dir = state.join("sessions").join(id);
+
+        std::fs::create_dir_all(&session_dir).expect("a session directory is creatable");
+
+        // Split, exactly as `split_session_record` does on the typed record: the row keeps every
+        // key but `messages`, and the transcript rides its own shard.
+        let mut record = row.clone();
+        let mut transcripts: Vec<(String, Value)> = Vec::new();
+
+        if let Some(threads) = record
+            .get_mut("core")
+            .and_then(|core| core.get_mut("threads"))
+            .and_then(Value::as_array_mut)
+        {
+            for row in threads.iter_mut() {
+                let Some(object) = row.as_object() else {
+                    continue;
+                };
+
+                let Some(thread_id) = object.get("id").and_then(Value::as_str).map(str::to_string)
+                else {
+                    continue;
+                };
+
+                if !persistence::thread_id_is_grammar_ok(&thread_id)
+                    || !object.contains_key("messages")
+                {
+                    continue;
+                }
+
+                transcripts.push((thread_id, row["messages"].clone()));
+
+                if let Some(object) = row.as_object_mut() {
+                    object.remove("messages");
+                }
+            }
+        }
+
+        std::fs::write(
+            session_dir.join(persistence::HARNESS_SESSION_FILE),
+            serde_json::to_string(&record).expect("the session record serializes"),
+        )
+        .expect("the fixture session record is writable");
+
+        for (thread_id, messages) in transcripts {
+            let threads_dir = session_dir.join(persistence::HARNESS_THREAD_DIRECTORY);
+
+            std::fs::create_dir_all(&threads_dir).expect("a threads directory is creatable");
+
+            std::fs::write(
+                threads_dir.join(format!("{thread_id}.json")),
+                serde_json::to_string(&persistence::thread_shard_payload(
+                    id, &thread_id, &messages,
+                ))
+                .expect("the shard serializes"),
+            )
+            .expect("the fixture thread shard is writable");
+        }
+    }
+}
+
+/// The tree read back as ONE merged document: `index.json` with `sessions` replaced by each
+/// `session.json` record, every transcript re-attached from its thread shard (the raw stored
+/// value, marker and all), in index order - the same graph `read_harness_database` reassembles.
+fn read_fixture_document(directory: &Path) -> Value {
+    let index_text = std::fs::read_to_string(persistence::index_file_path(directory))
+        .expect("the checkpoint index is readable");
+    let mut merged: Value =
+        serde_json::from_str(&index_text).expect("the checkpoint index is JSON");
+
+    let rows = merged["sessions"].as_array().cloned().unwrap_or_default();
+
+    let sessions: Vec<Value> = rows
+        .iter()
+        .map(|entry| {
+            let id = entry["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("the index names session \"{entry}\""));
+            let text = std::fs::read_to_string(persistence::session_file_path(directory, id))
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{}: {error}",
+                        persistence::session_file_path(directory, id).display()
+                    )
+                });
+            let mut record: Value =
+                serde_json::from_str(&text).expect("the session record is JSON");
+
+            // Re-attach the transcripts the way the reader does.
+            if let Some(threads) = record
+                .get_mut("core")
+                .and_then(|core| core.get_mut("threads"))
+                .and_then(Value::as_array_mut)
+            {
+                for row in threads.iter_mut() {
+                    let Some(thread_id) = row.get("id").and_then(Value::as_str).map(str::to_string)
+                    else {
+                        continue;
+                    };
+
+                    if !persistence::thread_id_is_grammar_ok(&thread_id) {
+                        continue;
+                    }
+
+                    let shard = persistence::thread_file_path(directory, id, &thread_id);
+
+                    if let Ok(text) = std::fs::read_to_string(&shard)
+                        && let Ok(envelope) = serde_json::from_str::<Value>(&text)
+                        && let Some(messages) =
+                            envelope.as_object().and_then(|row| row.get("messages"))
+                    {
+                        row.as_object_mut()
+                            .expect("a thread row is an object")
+                            .insert("messages".to_string(), messages.clone());
+                    }
+                }
+            }
+
+            record
+        })
+        .collect();
+
+    merged["sessions"] = Value::Array(sessions);
+
+    merged
 }

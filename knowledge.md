@@ -67,10 +67,13 @@ stage can re-check it instead of re-deriving it.
     them (see "T9"). The plugin host is NO LONGER unported, and since 2026-12-05 it is WIRED into the
     production run path (issue 0017): `src/plugin/` carries the bus/host/seam, `src/store/plugin_runtime.rs`
     is the store-backed `PluginRuntime`, the pump dispatches the lifecycle hooks, and
-    `context-compaction`'s summarize lane slice plus `async-ping` are Rust `Plugin` impls. What remains
-    unported there is the rest of the compaction machine and `context-trimmer` (`README.md` Deviations
-    item 16 restates the current shape). A fourth gap this list did not carry: the session record engine
-    (`api/records.rs` answers 500).
+    `context-compaction`'s FULL machine (the trigger ladder, the overflow ladder, the exclude
+    writer, the range finalize and the continuation nudge - W12b/T24) plus `async-ping` are Rust
+    `Plugin` impls, and since 2026-12-21 (W12c/T25) `context-trimmer` is a Rust `Plugin` impl too
+    (`plugin::context_trimmer` over the pure plan in `src/core_trimming.rs`), closing the last
+    context item (`README.md` Deviations item 16 restates the current shape). A fourth gap this list did not carry: the session record engine
+    (`api/records.rs` answers 500) — CLOSED by W9a/T19 (the engine, `src/store/records.rs`) and
+    W9b/T20 (the observation plane + the live route).
 
 ## Decisions
 
@@ -225,11 +228,15 @@ type, so a later stage cannot send a misspelled field on those paths.
   lazily inside `mergeSettings`; a single `HarnessRuntimeSettings` pair cannot represent "key
   retained but out of scope", so the observable answer (the key a provider call would send) is
   identical.
-- A `null` write to `api_key` is a **no-op** in `apply_settings_patch`, whereas TS restores the
-  *boot* credential (`api.ts:1428-1431`). The Rust settings struct has one key slot, so the boot
-  credential is what it already holds. `null` on `base_url`/`model` restores this crate's built-in
-  default rather than the boot document's value, for the same reason. A later stage that persists
-  a `defaults` block separately should pass those in explicitly.
+- A `null` write restores the **shipped channel**, and T27 gave the pure helper one:
+  `apply_settings_patch` takes `shipped: &HarnessRuntimeSettings` - the reset target TS names
+  (`api.ts:2249-2258` "the reset target is `defaults`") - so `base_url`/`model`/`api_key` nulls
+  land on the SHIPPED trio, not on the live values they replace and not on this crate's built-in
+  constants (which are only the shipped values when the boot environment stated nothing). The
+  ROUTE path carries the same channel as `CredentialState`'s boot trio; the pure helper takes it
+  as an argument because a settings pair cannot name its own origin. Pinned by
+  `tests/foundation.rs::config_scopes_the_credential_to_its_provider` (the shipped trio differs
+  from the live one ON PURPOSE, so the pins prove the distinction).
 - `merge_settings` (the per-session/discovery merge of `config.ts:408-449`) is ported alongside it,
   with the same caps and messages, because sessions and model discovery need the scoped-key rule
   too.
@@ -321,16 +328,18 @@ brief and `persistence.ts` disagreed is recorded with the side that won and why.
 
 ### On-disk shape
 
-> **Still the shape this crate writes - but "compatible with the TypeScript server" is no longer true.**
-> `persistence::HARNESS_DATABASE_VERSION` is `1` and the document is still the single
-> `harness/state.json` (`src/persistence.rs:70`/`:77`), so everything below is current for THIS crate.
-> What has moved is the other side: the reference is at **v2** and never opens `state.json`
-> (`packages/underload/harness/src/server/persistence.ts:223`, `:31-33`), and it neither shares the
-> default root's meaning nor keeps this envelope for `agents.json` (its `readHarnessAgentRecords`
-> requires a bare array, `:3570`). "Audit re-verification - 2026-11-27", item 4, and `README.md`
-> Deviations item 18 carry the consequence - one root serves one runtime, and the reference's erase
-> pass can destroy this crate's journals. A line cite into the reference's `persistence.ts` from before
-> that split is stale on its own: the file is 3608 lines now.
+> **SUPERSEDED BY W13 (2026-12-21): the crate writes the reference's v2 shard tree.**
+> `persistence::HARNESS_DATABASE_VERSION` is `2` and the document is
+> `harness/index.json` + `harness/sessions/<id>/session.json` +
+> `harness/sessions/<id>/threads/<tid>.json` + the co-located `events.jsonl`
+> (`src/persistence.rs`), committed per shard in the fixed order thread shards → session record →
+> index LAST. Everything below still describes the RECORD shapes (which did not move - only where
+> the bytes live), and the v1 `state.json` is never read, migrated, rewritten, renamed or deleted by
+> either build: a root carrying v1 files starts empty beside them. `agents.json` is now the bare
+> array both readers require (the `{version, records}` envelope is refused). "Audit re-verification
+> - 2026-11-27", item 4, and `README.md` Deviations item 18 carry the consequence - one root serves
+> one runtime, because each side's erase pass removes the other's footprints. A line cite into the
+> reference's `persistence.ts` from before its split is stale on its own: the file is 3669 lines now.
 
 - **`baseURL`, capital `URL`.** `rename_all = "camelCase"` would print `baseUrl`, which is NOT what
   TS writes (`persistence.ts:134-137`, `sessions.ts databaseRecord`), so `base_url` carries an
@@ -671,10 +680,12 @@ expires that conversation's unanswered action requests, and checkpoints before i
   answer is capped at 4,000 UTF-16 code units on BOTH answer doors (`src/action_wire.rs`
   `ACTION_CUSTOM_TEXT_MAX`), so an oversized answer is a 400 instead of a batch document the
   budget must refuse whole. The batch is the only way to have more than one live owner question per
-  run on this build's sequentially executed turn loop. The reserved CALL-LEVEL `async` boolean is
-  accepted and stripped before the exact-key validator (TS accepts it on `actionRequest`), but this
-  crate has no background tool-call mode, so the switch is ignored and the call always runs inline;
-  a non-boolean is a readable type refusal, and every other undeclared key stays rejected. The
+  run. W5b-i UPDATE: the turn loop is no longer sequential (the scheduler delta below), and the
+  reserved CALL-LEVEL `async` boolean is HONOURED — `actionRequest` declares sync (it joins the
+  message's sync group), an explicit `async:true` on the call launches it in the background, and
+  the switch is stripped before the exact-key validator exactly as before (TS accepts it on
+  `actionRequest`); a non-boolean is a readable type refusal, and every other undeclared key stays
+  rejected. The
   strict question validator (`src/action_wire.rs`) is shared by the model tool path, the host seam
   and the answer route, so those three cannot drift. Every bounded text description in the
   catalogue mirror states UTF-16 code units ("one astral character such as an emoji counts as 2"),
@@ -780,7 +791,11 @@ missing-capability hint set; `tests/http_host.rs` pins the 41-row page. `threadD
 unported (the port-owner decision) and `testFlaky` stays excluded. The reference-side factory counts
 in `README.md`'s parity row remain the 2026-11-14 measurement; the cross-package gateway pin
 (`packages/typecrate/services/tests/harness_gateway.rs`) was updated to the 41 LISTED rows as part
-of this change, and its `harness_gateway` suite passes.
+of this change - and the "its `harness_gateway` suite passes" claim recorded here was STALE: the
+test's durable-document assert still pinned the v1 single-file `state.json`, which persistence v2
+deliberately never writes (`src/persistence.rs`'s `HARNESS_INDEX_FILE`), so it failed at that
+assert before the 41-row listing check ever ran. W14c/T30 (2026-12-21) repointed the assert at
+`harness/index.json`; the suite now passes end to end, the listing assertion included.
 
 **R3 — restore auto-seed.** `restore_session` (`src/store/mod.rs`) now runs the create/reset
 full-toolbox seed as a UNION after its prune pass: the persisted enabled order keeps its leading
@@ -1088,15 +1103,38 @@ one is a rule a later stage might otherwise re-break:
 * `textSummarize` always takes the documented local condense fallback: there is no agent-runner seam
   in the `ToolRuntime` contract yet, so the `Options` field that would carry one is present and
   unused (`Options`, `tools/mod.rs:127-133`).
-* Tool calls in one message run SEQUENTIALLY, in the order the model asked. TS launches a message's
-  calls through its scheduler concurrently; sequential execution keeps file side effects in the
-  requested order and keeps the event order deterministic for the projector.
-* The reference's reserved per-call `async` argument (`{"async":true}` asks for a BACKGROUND launch,
-  `false` a sync one, absence the tool's own default; a LONE `delegate` call now defaults to SYNC)
-  asks for exactly the scheduler this crate does not have, so `async: true` has no effect here: every
-  call still runs inline and awaited, and `tool_result` always settles with `pending: []`
-  (`turn.rs:708`), the same reason no `pending:set` is ever minted (see "The projector seam's limits").
-  `HarnessPendingTool` is the wire type for a pending call and is never minted (`contract.rs:891-896`).
+* W5b-i (2026-12-20) CLOSED the sequential-execution delta: every launched call — sync and async
+  alike — now runs on the store's `TaskScheduler` (`src/scheduler.rs`, one board per store, built in
+  `Store::open`), scoped by the run's TURN id, with the body observing the task's own child token.
+  The launch round (`turn.rs::launch_round`) mirrors `harness.ts:13258-13850`: the id guard rolls a
+  duplicate/empty-id turn back before anything launches; the `tool_call` frame fires for every call
+  whatever its mode; the mode precedence reads the reserved `async` switch TOLERANTLY from the raw
+  arguments (step 1), else the declared side-table (`tools::DECLARED_ASYNC_TOOLS` — still empty:
+  W5b-ii registered `sleep` SYNC, which is the table's default, and `delegate`/`threadFork` join
+  it as async names in W7), else
+  sync (step 2; the lone-`delegate` refinement, step 3, is a documented W7 stub). A sync call joins
+  the message's SYNC GROUP at launch and the batch gate parks the run until the whole group
+  delivered (`settleWindow`'s bounded 256-pass drain + `waitForSyncBatch`), so N sync calls cost
+  exactly ONE follow-up request; an async call joins no group and wakes the run itself. Delivery is
+  the run's private unbounded channel (`deliverTask` at the head drain): results insert at their
+  CALL-ORDER slot (`resultInsertIndex`), `tool_result.pending` is the board after removal, and a
+  tool-free turn with pending work emits `done{pending}` and PARKS on a per-run `Notify` — released
+  by a completion, a steer (`steer_into_thread` wakes the registry), the board's `on_wake`, or the
+  run token (checked after registering). `abandon_scope` runs before the rollback return, so a late
+  delivery never mutates a replaced transcript. SINGLE FLIGHT is preserved by construction:
+  background tasks only wake the parked run; the lane pump still owns the conversation.
+  DELIVERED DIVERGENCES: the launch gates stay inside `tools::mod`'s dispatch (same TS order, one
+  layer down) and the parse stays before them; no run tool-scope exists (W7); the `withheld`
+  result placeholder landed with the inclusion skip-filter in W12a (see the W12a section below);
+  the actionRequest
+  question hold (`harness.ts:17389-17424`) is NOT wired — the sync-group gate approximates it, but
+  a soft wake (async sibling, steer) can still re-project an open question's placeholder; wiring it
+  needs a store-side "owns an unsettled question" read the turn loop has no seam for (see
+  `store/turns.rs`'s `action_sink` note).
+* The reserved per-call `async` argument is now MEANINGFUL (see the delta above): `{"async":true}`
+  launches in the background and `false` forces sync; the switch is consumed before schema
+  validation, exactly as TS reads it from raw args. `HarnessPendingTool` IS minted now (the board's
+  pending views), and `done{pending}` / `tool_result.pending` carry it.
 * That acceptance has TWO SHAPES, and they must not be conflated. The two MANAGEMENT entries
   (`toolList`/`toolManage`) enforce their declared schemas through `src/tools/validate.rs` (T15-F4):
   top-level `type`/`required`/`properties`/`additionalProperties`, each property's `type`, `enum`,
@@ -1138,8 +1176,11 @@ labels the invocation join provides.
   store's `Store::open` expects, and each is `Send + Sync`.
 * A `ToolRegistry` resolves availability WHEN BUILT (`Options::default()` reads the environment), so
   a host that loads `.env` later must build the registry afterwards, or it advertises the wrong state.
-  The credential VALUES never reach a wire field: `/tools` names environment variables only
-  (`tests/tools.rs::a_keyless_host_reports_search_unconfigured_and_never_leaks_a_credential`).
+  Browser/canvas dependency options are always constructed from their remaining `HARNESS_BROWSER_*`
+  / `HARNESS_CANVAS_*` settings (there are no family enable switches); a missing search key is an
+  invocation-time dependency error. Credential
+  VALUES never reach a wire field: `/tools` names environment variables only
+  (`tests/tools.rs::a_keyless_host_reports_search_available_and_never_leaks_a_credential`).
 * `ToolExecCtx::cwd` is the run's working directory, and the file tools are UNSANDBOXED: relative
   paths resolve against it, absolute paths are used as given. Results are posix-styled; an absolute
   path is echoed the way the platform spells it, exactly like `path.resolve()`.
@@ -2175,10 +2216,14 @@ auto-scanned in TypeScript, so the only thing an operator can change is a settin
   (`src/store/turns.rs` `pump_loop` -> `dispatch_turn_before`) drives `PluginHost::run` for
   `turn.before` / `turn.after` / `run.finished` / `run.failed` / `thread.idle`,
   `src/store/plugin_runtime.rs` supplies the real `PluginRuntime`, and `context-compaction`'s
-  summarize lane slice (`src/plugin/context_compaction.rs`) plus `async-ping` are Rust `Plugin` impls.
-  What remains true from the original decision: `context-trimmer` is metadata only, the rest of the
-  compaction machine is not ported (`README.md` Deviations item 16), and the contract the UI consumes
+  summarize lane slice grew into the FULL machine (`src/plugin/context_compaction.rs` over the pure
+  half in `src/core_pruning.rs` - W12b/T24) plus `async-ping` are Rust `Plugin` impls.
+  What remains true from the original decision: the contract the UI consumes
   is still metadata + values + validation + durability; the added half is production dispatch.
+  `context-trimmer` LEFT its metadata-only state on 2026-12-21 (W12c/T25): its module
+  (`plugin::context_trimmer` + the pure `src/core_trimming.rs`) is ported, installed as the third
+  built-in, and its catalogue row was re-synced to the current TS descriptor the same day
+  (`README.md` Deviations items 16 and 21).
 * **The plugin store lives inside `StoreInner`.** `state.json` has exactly one writer
   (`Store::database_of` → `persistence::write_harness_database`), so owning the overrides inside the
   guarded store is what makes a settings patch durable in the SAME atomic commit as the sessions
@@ -2211,7 +2256,8 @@ auto-scanned in TypeScript, so the only thing an operator can change is a settin
   why: every running session was handed the value the instant it was applied, so rolling it back would
   report a failure the process does not have. `tests/plugins.rs` pins it by turning the rename target
   into a directory.
-* **`pluginSettings` is additive and does NOT bump `HARNESS_DATABASE_VERSION`.** Still `1`. The loader
+* **`pluginSettings` is additive and did not bump `HARNESS_DATABASE_VERSION`** (the bump to `2`
+  belongs to the W13 shard split, not to this member). The loader
   is STRICT about shape - a nested object or an array names the exact slot and aborts the boot, which
   is the persistence rule for every other member of this document - and LENIENT about identity: a
   plugin or a key this build no longer declares is dropped by the restore, as is a stored value that
@@ -2270,9 +2316,13 @@ auto-scanned in TypeScript, so the only thing an operator can change is a settin
    lands, which is the point of porting the surface first.
    **Status 2026-12-05: INTEGRATED (issue 0017 closed).** The bus, host and seam are ported, the
    store's pump drives `PluginHost::run` for the five lifecycle hooks, `src/store/plugin_runtime.rs`
-   is the real `PluginRuntime`, and `async_ping` + `context_compaction`'s summarize lane slice are
-   Rust `Plugin` impls. What remains open is the REST of the compaction machine and a
-   `context-trimmer` module; the trigger is the RUN boundary, not every model round. `README.md`
+   is the real `PluginRuntime`, and `async_ping` + `context_compaction` are
+   Rust `Plugin` impls. **Status 2026-12-21: the REST OF THE COMPACTION MACHINE LANDED
+   (W12b/T24)** - the trigger ladder, the overflow ladder, the exclude writer, the range finalize
+   and the continuation nudge all run over the real store. **Status 2026-12-21: the TRIMMER LANDED
+   (W12c/T25)** - `plugin::context_trimmer` + `src/core_trimming.rs` are the last context item, and
+   the catalogue's trimmer row was re-synced to the current 17-key TS descriptor. What remains open
+   is the trigger granularity: the RUN boundary, not every model round. `README.md`
    Deviations item 16.
 2. Widening `MODEL_TOOL_RESULT_BUDGET_BYTES` to the contract's 256 KiB belongs to the tool stage: it
    changes what a model is shown, and `tests/tools.rs`'s budget envelope moves with it.
@@ -2421,13 +2471,14 @@ snapshot reader's accept/refuse pair with the written-`0` normalization.
 
 ### Follow-ups this pass deliberately left open
 
-1. **Proposal step 5 — CLOSED 2026-12-05 (issue 0017).** The summarize pass is the only producer of a
+1. **Proposal step 5 — CLOSED 2026-12-05 (issue 0017); the machine CLOSED 2026-12-21 (W12b/T24).**
+   The summarize pass is the only producer of a
    lane bump (`src/plugins/context-compaction.plugin.ts:1059-1113`). The port now RAISES, persists,
    keeps and reverts a lane: the production pump drives `turn.before`, the store-backed runtime writes
-   the durable `contextLane`, and `src/plugin/context_compaction.rs` implements the summarize lane
-   slice. The limits recorded there still hold: the trigger is the RUN boundary, not every model
-   round, and the rest of the compaction machine (per-model trigger, overflow, exclude prune, range
-   finalize, continuation nudge) is not ported.
+   the durable `contextLane`, and `src/plugin/context_compaction.rs` implements the whole compaction
+   machine - lane slice included. The limits recorded there still hold: the trigger is the RUN
+   boundary, not every model round. `context-trimmer` CLOSED on 2026-12-21 (W12c/T25): the module
+   (`plugin::context_trimmer` + `src/core_trimming.rs`) is ported and installed.
 2. **Prose bar segments.** Until a streamed prose window mints its own segment, a lane-1 turn's Rust bar
    holds only the tool and non-event segments, and parity against a TypeScript display covers that
    subset. The recorded lanes of the prose segments are pinned in `tests/context_lane.rs` so the port
@@ -2492,7 +2543,7 @@ module list) and the reference's tree, 2026-11-27.
 | `src/turns.rs` **(8 live cites in this file, e.g. `turns.rs:114-298`)** | `src/turn.rs` - 805 lines, so every line range carried with a `turns.rs` cite must be re-found. `tests/turn.rs` is the target; `tests/turns.rs` never was one. `src/store/turns.rs` is a DIFFERENT module and its cites are fine |
 | `src/templates/**`, `src/templates/{presets,profiles}.rs`, `src/tool_runtime.rs` | layout drift with no live cite in either document today: the cards are `src/registry/presets.rs` + `src/registry/descriptor.rs`, the profiles are `src/agents/profiles.rs`, and the tool runtime is `src/tools/**` with the seam in `src/ports.rs` (`ToolRuntime`, `ToolExecCtx`, `ToolPolicy`) |
 | `src/session.rs`, `src/sessions/**` | no live cite uses those paths: `src/store/session.rs` (the spelling this file's cites use, and it is current) and `src/api/sessions.rs` |
-| `src/store/records.rs`, `src/records/**` | **not landed** - there is no record-store module to cite, only the route: `src/api/records.rs` answers the placeholder |
+| `src/store/records.rs`, `src/records/**` | `src/store/records.rs` — LANDED (W9a/T19): the whole per-session engine; W9b/T20 added the observation plane (`view`/`changes_since`/the store-wide feed), and `src/api/records.rs` answers the route |
 | `src/plugins/**` **(1 live cite here)** | `src/plugins.rs` (the metadata + settings table) and `src/plugin/**` (the host) |
 | `src/wasm.rs` | gone - the crate is native-only: `Cargo.toml` says so in its header (`:19-22`) and names no `wasm32`/`wasm_bindgen` target |
 | `noobscript-core`, and the `noobscript_core::…` / `src/core/**` paths that came with it | **no crate by that name exists in this repository as of 2026-11-27** - see the note below the table |
@@ -2522,14 +2573,14 @@ The README now states only what the manifest says.
 
 | Surface | Current fact | Pinned by |
 |---|---|---|
-| Route table | `pub static ROUTES: [Route; 52]` at `src/api/mod.rs:704`; the `(operation, method)` entries run to `:1062`; the split is GET 42, POST 14, PATCH 11, DELETE 6, PUT 1 | `tests/routes.rs::the_table_carries_the_52_contract_templates_in_the_contracts_order`, `::the_table_declares_seventy_four_operations_with_the_contracts_verb_split`, `::this_build_mounts_every_contract_operation_with_nothing_held_back` |
-| Reference table | `HARNESS_PATH_TEMPLATES` is an object of 52 template keys at `src/engine/shared/harness-api.ts:54-107` (keys on `:55-106`) | the same 52 `(id, template)` pairs in `tests/routes.rs` |
-| Plugin catalogue | `BUILTIN_PLUGINS: [PluginMetadata; 3]` at `src/plugins.rs:159`, declared in the reference's scan order: `async-ping` (1 settings key - `intervalMs`), `context-compaction` (6 - `contextLimit`, `modelLimits`, `enabled`, `minTokens`, `safetyTurns`, `mode`), `context-trimmer` (12 - `enabled`, `dropSupersededToolCalls`, `dropInvalidToolCallsOnceAnswered`, `invalidOutcomes`, `dropOldThoughts`, `thoughtKeepUnits`, `supersedeMatch`, `dropDuplicateCalls`, `minTokens`, `minThoughtChars`, `safetyUnits`, `maxUnits`) | `tests/plugins.rs::the_catalogue_answers_both_builtins_with_their_declared_metadata_and_values` (the NAME still says "both" while the table ships three rows) plus the settings-count assertions in that file; `src/plugins.rs:1193` and `:1824` are what "in scan order" means |
+| Route table | `pub static ROUTES: [Route; 55]` at `src/api/mod.rs`; the split is GET 42, POST 17, PATCH 11, DELETE 6, PUT 1 (T27 mounted the three held-back routes - regenerate, sample, sample/stream - so the held-back set is EMPTY) | `tests/routes.rs::the_table_carries_the_55_contract_templates_in_the_contracts_order`, `::the_table_declares_seventy_seven_operations_with_the_contracts_verb_split`, `::this_build_mounts_every_contract_operation` |
+| Reference table | `HARNESS_PATH_TEMPLATES` is an object of 55 template keys at `src/engine/shared/harness-api.ts:54-108` | the same 55 `(id, template)` pairs in `tests/routes.rs` |
+| Plugin catalogue | `BUILTIN_PLUGINS: [PluginMetadata; 3]` at `src/plugins.rs:159`, declared in the reference's scan order: `async-ping` (1 settings key - `intervalMs`), `context-compaction` (7 - `contextLimit`, `modelLimits`, `headroomRatio`, `enabled`, `minTokens`, `safetyTurns`, `mode`), `context-trimmer` (17 since the 2026-12-21 re-sync - `enabled`, `trimInvalidTools`, `invalidToolTurns`, `invalidOutcomes`, `trimThoughts`, `thoughtTurns`, `minThoughtChars`, `dropSupersededToolCalls`, `supersededTurns`, `supersedeMatch`, `dropDuplicateCalls`, `duplicateTurns`, `truncateToolRequests`, `truncateTurns`, `minTokens`, `safetyUnits`, `maxUnits`) | `tests/plugins.rs::the_catalogue_answers_both_builtins_with_their_declared_metadata_and_values` (the NAME still says "both" while the table ships three rows) plus the settings-count assertions in that file; `src/plugins.rs:1193` and `:1824` are what "in scan order" means |
 | Agent profiles | EIGHT, in `src/agents/profiles.rs::shipped_profiles()` at `:283`: general, instruct, research, workspace, reviewer, planner, debugger, summarizer | `tests/data_plane.rs::catalogue_ships_eight_profiles_and_replays_operator_edits` |
 | Preset cards | EIGHT in `src/registry/presets.rs::shipped_presets()`: general, instruct, research, workspace, reviewer, planner, debugger, chat. The `chat` card (`:347-355`) reuses the **general** profile with an empty toolbox, and `summarizer` ships as a profile with no card | `tests/data_plane.rs::registry_ships_edits_and_tombstones_the_eight_presets` |
 | Tool-result budgets | `MODEL_TOOL_RESULT_BUDGET_BYTES = 32 * 1024` (`src/contract.rs:141`), `PUBLISHED_TOOL_RESULT_BYTES` derived from it (`:148`), aggregate `MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES = 96 * 1024 = 98304` (`:142`) | the `R7` follow-up below is closed on the NUMBERS; the NUMBERS and the CURRENCY are matched as of 2026-11-28 (`src/payload.rs` prices the escaped payload bytes the gate charges, and `READ_CONTENT_BUDGET`/`LIST_CONTENT_BUDGET`/`SEARCH_CONTENT_BUDGET` ARE that cap); the residuals are the lone-surrogate arm and the crate pricing its own serializer, and `tests/tools.rs` proves the four file tools deliver a full page under the cap |
 | Projector op kinds | it mints 14 of the contract's 18 - attempt:commit, attempt:discard, context:add, context:remove, context:set, node:append, node:insert, node:set, section:open, section:set, step:set, tail:clear, tail:set, usage - and never mints `turn`, `section:remove`, `node:remove` or `pending:set` | the `"op": "..."` literals in `src/projector.rs`; see the note below about its own header |
-| Session records | mounted, answers 500 through `api::records::record_store_missing` (`src/api/records.rs:118-121`); the 404 and malformed-`since` 400 gates run first | `tests/wave_one.rs::the_records_route_runs_its_gates_before_the_placeholder` |
+| Session records | LIVE (W9b/T20): the snapshot/delta read over the engine's observation plane (`src/api/records.rs`); the 404 and malformed-`since` 400 gates run first, and the 500 placeholder is gone | `tests/wave_one.rs::the_records_route_runs_its_gates_then_answers_the_read_surface`, `::the_records_read_surface_answers_the_snapshot_and_the_delta` |
 | Integration targets | 19 binaries, one per `.rs` directly under `tests/`: context_lane, contract_message_flags, data_plane, foundation, http_host, http_sessions, plugin_host, plugins, projector, routes, runtime_execution, store, store_restore, stream, tools, transport, turn, wave_one, worker_execution_http | `Cargo.toml` carries no `[[test]]` table and no `autotests` key, so cargo's autodiscovery IS the inventory |
 
 **Two in-crate doc comments now contradict the code they document** (the `.rs` files were out of scope
@@ -2551,9 +2602,9 @@ for this documentation pass, so they are recorded here rather than edited):
    (`src/store/turns.rs` `pump_loop` / `dispatch_turn_before`) drives `PluginHost::run` for
    `turn.before` / `turn.after` / `run.finished` / `run.failed` / `thread.idle`, the real
    `PluginRuntime` is `src/store/plugin_runtime.rs` (`StorePluginRuntime`), and two shipped policies
-   exist (`async_ping` and `context_compaction`'s summarize lane slice). `NullRuntime` survives only
-   as the no-op fallback, not as the production implementation. What is still absent is the rest of
-   the compaction machine and a `context-trimmer` module; `README.md` Deviations item 16 carries the
+   exist (`async_ping` and `context_compaction`'s FULL machine - W12b/T24). `NullRuntime` survives only
+   as the no-op fallback, not as the production implementation. `context-trimmer` joined them on
+   2026-12-21 (W12c/T25); `README.md` Deviations item 16 carries the
    current wording.
 2. **A session agent's `role` became a `rank`.** `contract::AgentRank` is the vocabulary (its
    `rank_index_of` / `rank_below` helpers at `src/contract.rs:461`/`:516`), `SessionAgentBinding` carries
@@ -2578,16 +2629,13 @@ for this documentation pass, so they are recorded here rather than edited):
    `::the_block_write_shapes_use_the_contract_spellings` and `::the_block_write_guards_answer_before_the_segment_lookup`.
    The route's own comment at `src/api/mod.rs:1019` still labels it "Wave 1", which is the wave that
    mounted it, not a statement about the handler.
-4. **The reference moved to persistence v2; this crate is still v1.** `persistence::HARNESS_DATABASE_VERSION`
-   is `1`, and the document is still the single `harness/state.json` (`src/persistence.rs:70`/`:77`) the
-   T2 section describes. What moved is the OTHER side: the reference has been at **v2** since its shard
-   split (`HARNESS_DATABASE_VERSION = 2` at `packages/underload/harness/src/server/persistence.ts:223`)
-   and never opens `state.json` (`:31-33`). Neither side migrates a v1 document. On this side the legacy
-   roster fields are tolerated on read (`primary: Option<String>`, and `subagents` read as a rank
-   statement and dropped on the next write, `src/persistence.rs:174-204`) while `context_lane` stays
-   `Option<u64>` (`:936`). `README.md` Deviations item 18 carries the shape and the destructive
-   consequence - the reference's commit pass erases `harness/sessions/<id>` as ONE footprint, which is
-   the directory this crate writes its journals into.
+4. **CLOSED BY W13 (2026-12-21): the crate moved to persistence v2.** Both sides now write the shard
+   tree (`HARNESS_DATABASE_VERSION = 2` on both; `src/persistence.rs`, and
+   `packages/underload/harness/src/server/persistence.ts:223`), and neither migrates a v1 document -
+   a v1 `state.json` beside a tree is never read by either build. The legacy roster tolerance and
+   `context_lane` as `Option<u64>` are unchanged. `README.md` Deviations item 18 carries what remains:
+   one root serves one runtime, because each side's commit pass erases the footprints its header no
+   longer names - `harness/sessions/<id>` is one footprint on both sides, journal included.
 5. **The `availability` vocabulary is honest per state.** `tools/mod.rs::availability_of` (`:224`)
    fills `availability.hint` from `MISSING_CAPABILITY` (`:78`) for the rows this build lists but cannot
    execute, so a model gets the capability it is missing rather than a bare `missing`. The earlier
@@ -2603,8 +2651,8 @@ These are the places where a reader would take a dated figure for a current one:
 
 * "The route table is `pub static ROUTES: [Route; 45]`" and the "64 operations ... GET 37, POST 13,
   PATCH 7, DELETE 6, PUT 1" split in the T5a section, and the "45 templates / 64 operations" line in
-  the wave-3 section, are the counts those stages pinned. Current: 52 templates / 74 operations with
-  the split in the table above.
+  the wave-3 section, are the counts those stages pinned. Current: 55 templates / 77 operations with
+  the split in the table above (T27 mounted the last three held-back routes).
 * "`shared/harness-api.ts:54-100`" - the file moved and the range grew: `src/engine/shared/harness-api.ts:54-107`.
 * The "six entries ... six names instead of TS's eight" sentence in T3's decisions is superseded twice
   over: the tool catalogue is `src/tools/catalogue.rs` (`ENTRIES`), and the agent/preset counts are the
@@ -2632,7 +2680,8 @@ These are the places where a reader would take a dated figure for a current one:
   load through `state.json`'s per-turn `events` array, so do not claim journal-FILE interoperability
   beyond what that section claims.
 * The per-stage verification blocks name targets that no longer exist (`turns`) and a target that was
-  never there (`store_durable`); the 19 names above are the current inventory.
+  never there (`store_durable`); the 19 names above are the current inventory (W5b-ii, 2026-12-20:
+  **17** — `toolCancel` and `sleep` left the list when the scheduler landed).
 
 ### Numbers this pass deliberately did not state
 
@@ -2706,6 +2755,10 @@ destination is proven before the transfer: an absolute `path`, a drive colon, or
 refused rather than normalized, and the summary reports `saved` / `path` / `saveError` plus the note
 the file tools need. The published summary key set is the reference's, with `Null` values ABSENT
 rather than null; the bytes ride the `__toolMedia` envelope, not the model's text.
+
+**P0 delivery fix (2026-12-20, `docs/tasks/2026-11-28-screenshot-tool.md` §2):** the envelope's bytes used to stop at the descriptor projection - `ToolExecOutcome` had no attachments field and `turn.rs` committed an empty list, so the model never saw a download's bytes. `ToolExecOutcome.attachments` now carries them, `completed_outcome` fills it from the peeled `__toolMedia`, `turn.rs` commits it on `HarnessMessage::Tool`, and the transport's existing tool-media flush turns it into the labelled `image_url`/file parts. The dispatch gate (`tools::mod`, via `result::tool_media_cap_refusal`) refuses a list past the download profile - `result::MAX_DOWNLOAD_ATTACHMENT_BYTES` (20 MiB), `MAX_DOWNLOAD_ATTACHMENTS` (4), `MAX_DOWNLOAD_TOTAL_ATTACHMENT_BYTES` (80 MiB) - with the reference's own sentences through `failed_outcome`. The grammar/signature validation stays in `attachments.rs` at the wire boundary, and the direct HTTP route keeps answering descriptors only (spec §12).
+
+**Tool-media parity residuals closed (2026-12-20, same spec §2 row 3 + the restore-path row):** (1) the transport's `AttachmentPolicy` gained a `limits` field (`transport.rs` `MediaLimits`): tool media groups at the DOWNLOAD profile's count/total (4 / 80 MiB - the retired 4/8 MiB provider constants are gone) and every synthetic media message re-validates under that profile via `result::download_media_refusal`, while user messages keep the unbounded upload profile and are never grouped. (2) The restore path re-validates persisted media on load like `core/snapshot.ts`: `store/transcript.rs::attachment_refusal` is the reader's attachment leg (user entries on the upload profile, tool entries on the download profile, refusal `{label}[{index}].attachments {detail}`), run by the whole-document write (`put_transcript` -> placeholder + invalid record, `sessions.ts:12894-12925`) and by the boot restore (`restore_session` -> `tolerateThreadTranscripts`, `sessions.ts:4690-4733`; TS's persisted-vs-fresh invalid-record reconciliation is simplified to insert/overwrite by id). (3) `normalize_media` no longer drops a malformed `__toolMedia` entry: `unwrap_tool_result` fails with the reference's `Cannot attach tool media: {detail}` (`tool-media.ts:77`), the dispatch gate turns it into the same `Tool "<name>" failed: ...` delivery, and a direct `completed_outcome` caller gets the sentence with `ok: false`.
 
 ### The destination, and why it is a cross-module fact
 
@@ -2951,7 +3004,10 @@ core/slotless name moves only the withheld set. Repeating a decision is accepted
 `changed` reports either set. A model call answers the conversation sentence; the manual door runs
 the tool anyway. The toolbox's four figures stay four questions (`session_tool_rows`,
 `src/store/tools.rs:324-431`): `declared` = core view minus switch, `enabled` = call axis minus
-switch, `origin` = created/discovered/catalogue keyed on the capped set, `protected` = the LIVE
+switch PLUS one pending-only exception — `toolCancel` reads `declared: false` (pending-only: never
+in the frozen `coreTools`, never seeded) yet `enabled: true` unless the conversation withheld it,
+a registered slotless control no other row takes the exception for (R4/T10) — `origin` =
+created/discovered/catalogue keyed on the capped set, `protected` = the LIVE
 registration's core visibility (`is_protected`, `src/store/tools.rs:158-169`). `scope` is
 `session_required` only for `CORE_TOOL_NAMES` (`toolRequest`, `tasks`), `session_only` otherwise,
 including protected `toolCancel` and core `read` (`src/store/tools.rs:454-464`).
@@ -3069,9 +3125,10 @@ LIVE INVENTORY (T15-F3). `tools::registration_of(options, entry)` is the three-w
 
 * `Absent` = a `MISSING_CAPABILITY` name. `toolList`, `toolManage list`, `details` and `source`
   omit/refuse it with "not registered", matching a registry underload never built.
-* `Unconfigured` = `search` without a credential and `fetch` when the deployment disabled it. The
-  row is kept in the inventory and its details row carries the explicit `availability` block with
-  `enabled: false`.
+* `Unconfigured` = `fetch` when the deployment disabled it, or a synthetic caller-owned `Options`
+  with no browser/canvas posture. The row is kept in the inventory and its details row carries the
+  explicit `availability` block with `enabled: false`. `search` is always Live; no provider key is an
+  invocation-time dependency error.
 * `Live` keeps the old visibility/policy rule. `ToolRuntime::is_registered` carries the same gate to
   the seed and the `toolRequest` pool, so neither can enable an absent name. The catalogue table is
   untouched: all five management entries remain.
@@ -3190,6 +3247,12 @@ its availability hint) stays, because `GET /tools` is the catalogue inventory, n
 claim. The missing pending-tool capability is the documented delta; no fake row was added. Pinned by
 `tests/http_sessions.rs::the_session_toolbox_states_origin_scope_and_the_reversible_switch` and the
 discovery seed test.
+**W5b-ii REVERSED THIS (2026-12-20):** the scheduler landed, so `toolCancel` registers, the session
+toolbox carries its row (declared false / catalogue / protected; `enabled` TRUE unless the switch
+withheld it — R4/T10 correction: the pending-only row is the one exception to "enabled = call axis",
+because the axis cannot state it), the identified read answers `session_only`, the switch takes it
+like any catalogue entry and is reversible on the row, and DELETE refuses with the protected
+sentence. See the W5b-ii section below.
 
 **T18-F8/F12 — the restore prune reads the LIVE registry (`src/store/mod.rs:1679-1712`).** Restore
 prunes both persisted tool lists against `is_registered`: a missing-capability name, a conditional row
@@ -3330,7 +3393,7 @@ sections that quote a retired cap are marked SUPERSEDED in place above.
 | Body caps: 1,000,000 / 16 MiB, declared-length fast 413 | `contract::MAX_BODY_BYTES` / `MAX_SUBMIT_BODY_BYTES`, `api/mod.rs::body_limit_for`/`read_bounded`/`declared_length` | Deleted. `BodyReader` has no limit; `read_json` streams to end. Media-type 415, malformed-JSON 400, whitespace-as-`{}` and lazy reading stay. `DefaultBodyLimit::disable()` on the standalone router keeps future extractors unbounded. `BODY_DRAIN_GRACE_BYTES` survives only as a DRAIN budget after an early semantic refusal; it never rejects. |
 | Task text 200,000 chars | `contract::MAX_INPUT_CHARS`, `store/session.rs::validate_input` | Deleted; trim + non-empty rule stay. |
 | Base URL 2048 / model 256 chars | `config::{MAX_BASE_URL_LENGTH,MAX_MODEL_LENGTH}`, `config.rs` (3 sites), `api/config.rs` (2 sites) | Deleted. Non-empty and absolute http(s) rules stay (redacted refusal included). |
-| Attachments: 4 per turn, 4 MiB each, 8 MiB total | `contract::{MAX_ATTACHMENTS_PER_TURN,MAX_ATTACHMENT_BYTES,MAX_TOTAL_ATTACHMENT_BYTES}`, `attachments.rs` | Deleted. Grammar, required fields, MIME tables, magic signatures, canonical base64, decode>=1 and size==decoded stay. `decoded_bytes` uses saturating arithmetic (the retired `div_ceil(3)*4+4` ceiling was the `usize::MAX` overflow hazard). Provider media grouping in `transport.rs` keeps its own 4/8 MiB constants - that is provider-message shaping, not admission. |
+| Attachments: 4 per turn, 4 MiB each, 8 MiB total | `contract::{MAX_ATTACHMENTS_PER_TURN,MAX_ATTACHMENT_BYTES,MAX_TOTAL_ATTACHMENT_BYTES}`, `attachments.rs` | Deleted. Grammar, required fields, MIME tables, magic signatures, canonical base64, decode>=1 and size==decoded stay. `decoded_bytes` uses saturating arithmetic (the retired `div_ceil(3)*4+4` ceiling was the `usize::MAX` overflow hazard). Tool-media grouping and wire revalidation ride the DOWNLOAD profile (4 entries / 80 MiB, `AttachmentPolicy.limits` in `transport.rs`, constants in `tools::result`) - provider-message shaping, not admission; user media stays on the unbounded upload profile. |
 | `#LABEL` results: 16 per task | `contract::MAX_RESULT_REFERENCES`, `store/turns.rs::bind_references` | Deleted; reference grammar and target binding stay. |
 | Pending tasks: 100 -> 429 | `contract::MAX_PENDING_TASKS`, `store::{MAX_PENDING_TASKS}`, `store/turns.rs::submit_queued` | Deleted; sequencing, lanes and the pump stay. |
 | Page size 100 | `contract::PAGE_LIMIT_MAX`, `paging::resolve_limit` | `PAGE_LIMIT_MAX` is now `UNBOUNDED_LIMIT`; default 25, lower bound 1 and JS safe-integer coercion stay. The 400 message names the new ceiling. |
@@ -3377,3 +3440,1612 @@ contract pin re-reads the live TypeScript source and observed a NEW `POST
 `cargo fmt -- --check` clean. `cargo check --all-targets` clean. `cargo clippy --all-targets -- -D
 warnings -A clippy::doc_lazy_continuation` clean; the bare clippy command still fails on a
 PRE-EXISTING `doc_lazy_continuation` in `src/tools/mod.rs:1221-1223`, untouched by this wave.
+
+## T10/W2 (2026-12-20): the browser engine foundation (`src/tools/browser/`)
+
+The ENGINE layer of the `screenshot`/`browser`/`userClick`/`userType` port: launch/connect, the
+one-shot capture pool, the per-harness instance registry, the SSRF request gate, the
+actionability helper and the capture primitives — all behind trait seams, all network-free in
+tests. NO tool row, dispatch arm or catalogue change landed here (those are W3/W4). CURRENT POSTURE:
+the loader builds the dependency options from the remaining settings; there is no family switch.
+
+### What exists
+
+- `src/tools/browser/mod.rs` — the three stable interfaces (session, registry, trait seams),
+  documented for W3/W4 without re-reading the TypeScript.
+- `src/tools/browser/gate.rs` — the route gate port (`playwright.ts:821-983`): allowlist →
+  posture → address form → resolved address; `file:` needs file mode AND lexical-prefix +
+  `canonicalize` containment (the symlink escape closes); `gate_page_url` is the top-level
+  posture; `host_allowed` is the exact `*.suffix`/`.suffix`/bracket/trailing-dot matcher.
+- `src/tools/browser/pool.rs` — the TS pool port: per-entry cap fixed by the first acquirer
+  (default 2), 60 s idle close, single-flight launch, failures NOT memoised, both close races.
+  Generic over `PooledBrowser`, so the math is unit-tested against `stub::StubBrowser`.
+- `src/tools/browser/instances.rs` — the registry port: `browser-N` monotonic per harness and
+  never reused (in-memory only; a restored harness re-mints `browser-1`), cap 4 counting
+  in-flight launches, disconnect eviction, kill/killAll/dispose, title cap 200 + `…`.
+- `src/tools/browser/capture.rs` — the value types and the PURE helpers: `inject_base_href` /
+  `has_base_href` (TS `:1318-1358`), the settlement/geometry scripts, the file policy
+  (`.html/.htm/.xhtml/.svg`, NUL refused, stat+read preflight), the `file://` spellings
+  (percent-encoding incl. `..` segments; directory URLs keep the trailing slash).
+- `src/tools/browser/actionability.rs` — the wait-then-act poll (visible/enabled/hit-target),
+  the strict-mode and timeout SENTENCE builders (TS `instances.ts:143-195`).
+- `src/tools/browser/chromium.rs` — the chromiumoxide impl: `Handler` polled in a dedicated
+  task (its stream end IS the disconnect signal), endpoint wins over executable, downloads
+  denied, Fetch-domain gate pump, dialog auto-dismiss, popup closer, lifecycle waits matched
+  by loader id, viewport/colour-scheme/scroll primitives, the instance handle's moving page
+  and per-source grant replacement.
+- `src/tools/browser/stub.rs` — `StubEngine`/`StubLauncher`/`StubHandle`/`StubSession`: the
+  tool waves' browser-free test doubles.
+- Config (`src/config.rs`): `BrowserOptions` + `load_browser_config(env)` — always builds the
+  dependency posture from the remaining settings; defaults headless true, no-sandbox/allow-private false, max-bytes 0, max-tiles 4
+  (TS `MAX_TILES`), timeout 30000, concurrency 2 (TS `DEFAULT_BROWSER_MAX_CONCURRENCY`); bad
+  values aggregate into one `Invalid runtime settings: …` refusal. `Options.browser` carries
+  it; `Options::default()` reads the environment lossily (None on any problem).
+- `Cargo.toml`: `chromiumoxide = "0.9"` (0.9.1) — default features only; external binary, no
+  bundled browser, no Node sidecar.
+
+### Deliberate divergences (from the TS reference)
+
+- `networkidle` is best-effort: the faithful `load` wait plus a Network-domain quiet window
+  (no in-flight request for 500 ms). `load`/`domcontentloaded` are faithful.
+- The instance gate attributes requests by URL only (CDP `Fetch.requestPaused` carries a
+  frameId, but per-request frame attribution costs a round trip); the grant containment still
+  closes the disk surface. The TS frame-attribution refinement (`:2496-2549`) is a later wave.
+- `html` sources wait via chromiumoxide's `Page::set_content` internal navigation wait.
+- An abandoned QUEUED pool acquire keeps its queue position until the entry drops (the TS
+  pool's behaviour; the drain reserves slots before waking).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+800 passed / 0 failed across every target, `tests/browser_engine.rs` 37 passed + 1 ignored
+(the ignored one needs a Chromium binary; this box has none, so it returns early — the spine
+is compile-verified only). Gates run with browser config ABSENT (zero behaviour change) and
+with `HARNESS_BROWSER=1` present the engine is constructible and dormant (pinned by
+`the_chromium_impl_is_constructible_and_dormant`).
+
+## T11/W3 (2026-12-20): the `screenshot` tool door (`src/tools/{fit,screenshot}.rs`)
+
+The first tool consumer of the T10/W2 engine: the `screenshot` row flips from catalogued-only
+to LIVE when `Options.browser` is present (Unconfigured with the env-surface hint when it is
+not), the dispatch arm runs the body, and the ctx carries the engine seam. `browser`,
+`userClick` and `userType` stay Absent until W4. That original absent-config posture is
+synthetic only in the current runtime: production always supplies browser options, and there is no
+family enable switch.
+
+### What exists
+
+- `src/tools/fit.rs` — the §7 size ladder as a PURE module (TS `fit.ts` in full): the target
+  formula (`clamp_target`), the tile planner (`tile_count_for`/`plan_tiles`, equal bands, cap
+  4), the rung order (PNG device → PNG css → JPEG q90/80/70/60 device then css), the failure
+  labels (`FitLabels`, parameterized for the canvas wave) and the target-specific sentence
+  (`fit_labels_for_target`), plus the band header readers TS keeps in `playwright.ts`
+  (`readImageDimensions`/`bandGeometryMatches`, ±1 px). NOT under `tools/browser/`: the
+  engine's `mod.rs` is the engine wave's file and this module must not edit it.
+- `src/tools/screenshot.rs` — the door (TS `browser/index.ts:561-945` + `media.ts:91-108` +
+  `instances.ts:773-815`): the argument policy (exclusivity, the bounded reads, the
+  `browserId` refusals, the file policy — all TS-verbatim), both arms (one-shot via
+  `BrowserHost::open`, live via `BrowserHost::instance`), the band capturer (primary
+  document-relative clip + header verification, fallback = resize/scroll/plain shot + viewport
+  restore; the scroll is NEVER restored — TS's own behaviour, mirrored with a comment), the
+  `__toolMedia` tail (`shot-N` / `[Image N]` / `screenshot.png` / `screenshot-2.png`, empty
+  content), and `ChromiumHost` — the production `BrowserHost` (one `ChromiumEngine` per store).
+- `src/ports.rs` — `BrowserHost` (the seam: `open` / `instance` / `shutdown`) +
+  `ToolExecCtx.browser` + `TurnInput.browser_host`; the builders wire it
+  (`turn.rs`, `store/tools.rs`, `store/turns.rs`, `api/tools.rs`) from the store's
+  `browser_host` (`OnceLock`, set once at startup), the `task_host` pattern one field further.
+- `src/runtime.rs` — the STRICT `load_browser_config` at the deployment path (a bad
+  `HARNESS_BROWSER_*` value aborts startup with the aggregated refusal, the engine wave's
+  documented follow-up), and the one `ChromiumHost` per store when it resolves.
+- `src/tools/mod.rs` — the flip: `screenshot` out of `MISSING_CAPABILITY` (23 → 22),
+  `registration_of`'s gate, `availability_of`'s browser branch (the row names
+  `HARNESS_BROWSER*` in `environment`), the dispatch arm (bare-string → `{url}`, declared-schema
+  gate, then the body), and the `BROWSER_UNCONFIGURED_HINT` re-export.
+
+### The engine gap the `browserId` arm carries (reported, not papered over)
+
+`BrowserRegistry` exposes start/navigate/list/kill/kill_all/dispose and NO per-id handle, and
+`InstanceHandle` has no capture/settle/measure verbs — so a PRODUCTION live capture cannot
+reach the instance page yet. `ChromiumHost::instance` answers `None` and the door refuses
+with the registry's own unknown-id sentence (already the correct answer for a gone id). The
+seam (`BrowserHost::instance -> Option<Arc<dyn BrowserSession>>`) is shaped so the fix is
+engine-side (expose the handle / a session adapter) with no change to the door. TS reaches it
+through `instances.ts`'s `capture`; the Rust registry never grew the accessor.
+
+### Deliberate divergences
+
+- The delay lives in `settle` (`SettleRequest.delay_ms`), never in `OpenRequest.delay_ms`
+  (the engine consumes it only there; setting both would double the wait if the engine ever
+  starts honouring the open field).
+- The live arm's viewport box falls back to the deployment default (1280×720): the registry
+  stores no viewport and the session seam exposes none (TS reads `entry.viewport`). It only
+  feeds the tile planner's width/height on a tall or escalated `fullPage` capture.
+- `maxBytes`/`delayMs`/`timeoutMs` bounds are declared in the catalogue schema, so
+  `validate::against_entry` refuses them FIRST with the validator's sentence; the body's
+  TS-verbatim range sentences stand for the doors that skip validation (the same AJV-vs-body
+  split TS keeps).
+- `BrowserOptions.max_tiles` (1..=16, default 4) has NO consumer in this wave: TS's ladder
+  hard-codes `MAX_TILES` = 4 (the attachment profile's count cap), and a configurable cap
+  would falsify the verbatim `TILE_CAP_MESSAGE`. W4/canvas may consume it.
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green across every target — `tests/screenshot.rs` 32 passed (ladder, both arms, media, caps),
+`tests/tools.rs` 61 passed (the flip's pins), and the prior waves unchanged (browser_engine 37
++ 1 ignored). Network-free: the gate's allowlist names the test hosts and every engine is a
+stub.
+
+## T12/W4 (2026-12-20): the `browser`/`userClick`/`userType` doors + the engine instance-verb extension
+
+The three remaining browser-family rows flip from catalogued-only to Live when
+`Options.browser` is present (Unconfigured with the SAME env-surface hint when it is not —
+`BROWSER_ROWS` is the one list the registration gate and the availability branch read), and
+the engine grew the instance verbs W3 reported missing. The absent-options case is now a synthetic
+library/test posture only; production always supplies the dependency posture.
+
+### The engine extension (`src/tools/browser/`, the one engine change)
+
+- `BrowserRegistry::session(id) -> Option<Arc<dyn BrowserSession>>` — the per-id accessor:
+  the live instance page AS a session (a `HandleSession` adapter delegating every verb to
+  the handle; `close` tears the INSTANCE down). This is the seam
+  `BrowserHost::instance` consumes, so the screenshot `browserId` arm's shape is unchanged.
+- `InstanceHandle` grew the capture/settle/measure/set_viewport/scroll_to verbs (mirroring
+  `BrowserSession` on the instance page — the rung model, the settlement waits) and the
+  three interaction verbs `click(selector, button, click_count, timeout)`,
+  `type_into(selector, text, timeout)`, `press_enter(selector, timeout)`. `press_enter`
+  does NOT open a fresh window: the keystrokes and the Enter share ONE refusal window
+  (TS runs both in one `handle.type` call).
+- `BrowserRegistry::click` / `BrowserRegistry::type_into` drive the verbs with the labelled
+  unknown-id sentence (`userClick`/`userType` wording) and own the `interactionFailure`
+  reshape (TS `instances.ts:143-195`): `InteractionFailure::{Multiple, TimedOut, Other}` →
+  the strict-mode / effective-timeout / generic sentences.
+- `chromium.rs`: the instance handle stores its launch viewport + timeout; the verbs are
+  `wait_actionable` behind CDP input events (mouse moved/pressed/released with the button
+  and click count; per-character raw `Input.dispatchKeyEvent` — `pressSequentially`
+  semantics for EVERY Unicode scalar, not only chromiumoxide's layout table; Enter as a
+  raw keyDown/keyUp pair because 0.9's `Page` carries no key helper).
+- `stub.rs`: scripted-instance support — `script_blocked`/`script_blocked_during` (the
+  begin-op + mid-op pump discipline), `script_interaction_error`, and the click/type/Enter
+  logs; the begin-op discipline is modelled (window-opening verbs clear; `press_enter`
+  does not).
+
+### The doors
+
+- `src/tools/surface.rs` — the shared family layer: the labelled readers (TS
+  `index.ts:1036-1169`), `resolve_surface_target` (the `resolveSurfaceTarget` port with the
+  router's shape/reserved sentences and the per-verb canvas refusals), and
+  `blocked_navigation_note`. The router is the KIND table alone (canvas's registry arrives
+  with the canvas wave; the capability table is deliberately not ported — static kinds make
+  it unreachable).
+- `src/tools/browser_tool.rs` — the lifecycle body: the five action branches with the
+  per-action argument tables and the named-drop sentences (the `maxBytes` body defense,
+  the `id`-on-start refusal, the viewport-on-navigate refusal), the result projections
+  (`{id,url,title,blockedNavigation?}`, `{instances:[...]}`, `{id,killed}`, `{killed:[...]}`).
+- `src/tools/user_click.rs` / `src/tools/user_type.rs` — the surface target FIRST (text
+  checks first for `userType`), then the verb's reads in the TS input order, then the click
+  inside the call's cancellation bound. Results report the page AFTER the interaction.
+- `src/tools/mod.rs` — the flip (22 → 19 in `MISSING_CAPABILITY`), `BROWSER_ROWS`, the
+  `registration_of`/`availability_of` branches over all four rows, the browser host map on
+  `ToolRegistry` (built ONLY when `Options.browser` is present; the cap was the engine
+  default 4 here — `BrowserOptions` grew the `HARNESS_BROWSER_MAX_INSTANCES` knob in
+  T28/W14a, wired through `BrowserHostMap::new`), and the three dispatch arms
+  (`validate::against_entry` first, then the body). W4b: the map is PER SESSION
+  (`browser::hosts::BrowserHostMap`) — see the T12b/W4b section below.
+
+### The W3 gap, closed and proven
+
+`tests/browser_tools.rs`: the registry's session accessor hands the live page over (canned
+capture bytes, geometry, url, the instance-tearing close), and the screenshot `browserId`
+arm completes END TO END through the production door function over a registry-backed host
+(`RegistryHost`), the instance staying live afterwards. The residual wiring gap W4 reported
+(`runtime.rs` wired the pool-only `ChromiumHost`, so the PRODUCTION `browserId` arm answered
+`None`) is CLOSED by T12b/W4b below: the runtime wires the registry-owning
+`browser::hosts::BrowserHostMap`, and the build_runtime-shaped end-to-end pin lives in
+`tests/browser_tools.rs::the_production_shaped_wiring_starts_in_a_session_and_captures_by_browser_id`.
+
+### Deliberate divergences
+
+- ~~The registry is PER DEPLOYMENT (one per `ToolRegistry`), not per session-harness~~ —
+  CLOSED by T12b/W4b: the registry is now PER SESSION (`browser::hosts::BrowserHostMap`,
+  one per store, keyed by session id). Ids are monotonic per registry and never reused, as
+  before.
+- `surfaceId` kind resolution needs no registration for `canvas` (the wave has no canvas
+  registry to register): `canvas-N` earns the per-verb refusal directly; TS's unconfigured
+  sentence is unreachable here until the canvas wave decides otherwise.
+- Typing is raw CDP per character (every Unicode scalar), not chromiumoxide's layout table
+  (ASCII + named keys only).
+- `BrowserRegistry::session`'s close tears the instance down (no pool slot exists behind an
+  instance); the screenshot live arm never closes.
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+853 passed / 0 failed across every target — `tests/browser_tools.rs` 20 passed (action tables,
+reshaped failures, refusal families, the flip's callable half, the W3 gap closed), the prior
+waves unchanged (browser_engine 37 + 1 ignored, screenshot 32, tools 61). Network-free: the
+gate posture is resolver-less and every launcher/session is a stub.
+
+## T12b/W4b (2026-12-20): per-session browser registries + the production wiring
+
+The two residuals W4 reported, closed.
+
+### THE OWNERSHIP MODEL
+
+- **`src/tools/browser/hosts.rs` (new)** — `BrowserHostMap`: one per store, owning the
+  deployment-global one-shot capture pool (TS `playwright.ts`, keyed by launch identity —
+  NOT per-session, unchanged) PLUS `session-id -> BrowserRegistry`, minted LAZILY at a
+  session's first browser-family use. TS's per-harness `createBrowserInstanceRegistry`
+  (`instances.ts:344`) maps to PER SESSION here, because this crate serves every
+  conversation through one store. The cap (`maxInstances`, default 4) and the `browser-N`
+  id counter live with the registry, so both are per-session by construction.
+- **`HostLauncher`** (same file): the launcher enum the map's registries run over — the
+  production Chromium spine or a seam test's stub. ONE concrete type keeps every session
+  registry the same `BrowserRegistry<HostLauncher>`, so the untouched generic doors
+  (`browser_tool::run`, `user_click::click`, `user_type::type_into` — generic over a SIZED
+  launcher) accept the map's registry without a bound change.
+- **`SessionBrowserHost`** (same file): one session's `BrowserHost` — `instance` is the
+  session's own `BrowserRegistry::session` (the `screenshot` `browserId` arm), `open`/
+  `shutdown` ride the shared pool. The store wires it per session
+  (`Store::browser_host_for`), so the production `browserId` arm and the interaction rows
+  answer from the CALLING session's registry.
+- **`BrowserHostMap` as `BrowserHost`**: the NO-SESSION bucket — the deployment-global
+  posture a session-less call reaches ("behaves as today": one registry, unknown ids
+  failing there). `Store::browser_host()` (the global manual door, `api/tools.rs`) keeps
+  this shape.
+- **Disposal hooks**: `Store::delete_session` and `Store::reset_session` call
+  `dispose_browser_instances(id)` (TS harness `dispose()` on teardown) — the registry
+  leaves the map and kills its live instances; the session's NEXT use mints a fresh EMPTY
+  registry (`browser-1` again — no persistence, no resurrection). `Store::begin_shutdown`
+  calls `BrowserHostMap::shutdown` (best-effort: a runtime-current caller spawns the full
+  async `dispose_all`, a runtime-less one marks every registry disposed via the new
+  `BrowserRegistry::mark_disposed`).
+- **Wiring**: `runtime.rs` hands the store the map the `ToolRegistry` built
+  (`tools.browser_hosts()` → `store.set_browser_hosts`) — the dispatch's per-session
+  registry resolution (`registry_for(ctx.session_id)`) and the store's per-session host
+  wiring are the SAME registries. `ToolRegistry::with_browser_hosts` is the test seam that
+  injects a stub-seamed map; the registration gate stays `Options.browser`'s. The strict
+  `load_browser_config` at boot keeps its abort-on-bad-env role (its value is no longer
+  handed to the store directly). `ChromiumHost` (pool-only, `instance` → `None`) was no
+  longer the wired host here, and T28/W14a REMOVED it from `src/tools/screenshot.rs` (the
+  door file's header and the `ChromiumEngine`/`BrowserEngine` imports went with it).
+- **Docs-only**: `ports.rs`'s `BrowserHost::instance` / `TurnInput::browser_host` /
+  `ToolExecCtx::browser` comments updated (the "engine gap" sentence was stale since W4);
+  no signature changed, no door touched.
+
+### Tests
+
+`tests/browser_tools.rs` (+7, 27 total): the build_runtime-shaped wiring starts in session A
+and captures by `browserId` (instance stays live); each session mints its own `browser-1`
+and ids never cross (B's registry answers the unknown-id FAILURE for A's `browser-2`); kill
+is per-session; the cap is per-session; a session-less call reaches the global bucket;
+session disposal kills stub-observable and the next use re-mints `browser-1`; `dispose_all`
+kills every session's instances. `tests/store.rs` (+2, 44 total): `delete_session` and
+`reset_session` dispose the session's instances (stub-observable close) and the next use
+re-mints `browser-1`. The prior wave's `RegistryHost` proofs are KEPT unchanged (they pin
+the engine seam).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+862 passed / 0 failed across every target (853 + the nine new pins). Network-free: the gate
+posture is resolver-less and every launcher/session is a stub.
+
+## T13/W5a (2026-12-20): the transport liveness fixes + the pure scheduler core
+
+### Transport (`src/transport.rs`)
+
+Ports the 2026-11-19 tool-call-composition liveness fixes from
+`packages/underload/harness/src/engine/transport/openai.ts` (task doc
+`docs/tasks/2026-11-19-tool-call-composition-visibility.md`):
+
+- **D1 name-echo guard** (`mergeToolCallDelta`, F2 revision): name fragments APPEND; the
+  ONLY drop is a fragment byte-identical to the slot's whole accumulated name. No
+  argument-length clause — `deleg` + `ate` across an argument byte is `delegate`.
+- **D2 `harness-call-N` ids** (`finishToolCalls`): an id-less call flushes
+  `harness-call-<slot>` (`SYNTHETIC_TOOL_CALL_ID_PREFIX`, collision-bumped `-1`, `-2`, …),
+  never `''`; both transcript sides read the same minted string.
+- **D3 de-multiplexing** (`slotForFragment`): numeric `index` authoritative → known `id` →
+  unseen `id` OPENS a slot one past the highest in use → else the streaming slot
+  (`open_index`, 0 when the provider never sent an index).
+- **D4 `completeToolRound`**: a body closing without `[DONE]`/`finish_reason` survives when
+  every slot's arguments parse to a plain JSON object (`is_plain_json_object`, the
+  `wire_arguments` rule); `''` arguments keep the conservative retry.
+- **R5 progress frames: N/A.** `StreamEvent` has no progress kind and the transport has no
+  channel toward the projector (display-plane only) — documented in the module header, not
+  ported. The TS timeout probes of the liveness test file are also N/A: this transport
+  carries no provider timers.
+
+`tests/transport_tool_call_liveness.rs` (+14) mirrors the TS pin list; every prior
+transport pin stays green unchanged (no pre-existing pin observed a behaviour the fixes
+alter — every old test either sends indexes/ids or has no tool block).
+
+### Scheduler (`src/scheduler.rs`, NEW)
+
+Ports `src/engine/core/scheduler.ts` (whole file) as a PURE module: no timers, no
+transport, no persistence. Public surface for the integration wave (next): `schedule`
+(generic body `FnOnce(CancellationToken) -> Fut`, `Result<T, E>` both type-erased,
+`DuplicateToolCall` on a reused `(scope, call_id)`, `self: &Arc<Self>` + `tokio::spawn`),
+`find` / `cancel` (pending-only; mark-dead → token → detach → remove → notify-last),
+`abandon_scope` / `dispose` (release without notifying), `pending(agent)` /
+`pending_of_scope(scope)` → `Vec<HarnessPendingTool>` sorted by launch, and the injectable
+`on_wake` hook (`wake(agent)` claims only agents WITH pending work). The board owns no
+timer (R4): the async-ping plugin drives `wake()`. Scope naming is the integrator's.
+Divergences (spawn-based start, watcher-task abort propagation with a `detached` token,
+type-erased result/error, unspecified cross-agent wake order) are documented in the module
+header. 10 in-module unit pins: settle-once, remove-before-notify, duplicate-key error,
+abandon-no-notify, parent-abort cascade, already-cancelled launch never starts, pending
+ordering + elapsed (fake clock), find-only-pending, late resolution after cancel recorded
+but never double-notified, wake claims.
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+886 passed / 0 failed / 2 ignored (the two pre-existing ignores) across every target.
+
+## T14/W5b-ii (2026-12-20): the `toolCancel` + `sleep` flips, the pending-only window, the async-ping board
+
+The wave after W5b-i's scheduler integration. `delegate`/`threadFork` stay Absent (W7).
+
+### What exists
+
+* **`toolCancel` — the control dispatch (`src/turn.rs::answer_tool_cancel`).** Out of
+  `MISSING_CAPABILITY` (19 → 17): the row registers always-live, stays UNLISTED
+  (`catalogue::UNLISTED`), searches, and is session-bound per its row. The MODEL path never reaches
+  `tools::mod`'s dispatch: the launch round intercepts the name AFTER the `tool.before` hook, the
+  `tool_call` frame and the two switch gates (a disabled control REFUSES with the gate's sentence —
+  `harness.ts:13364-13385`), and answers inline through the `immediateResult` shape (readable result,
+  per-arm outcome, `durationMs: 0`, `pending` read AFTER the board answer). The arms (R2 idempotence):
+  pending under this run's scope → `scheduler.cancel` (remove-before-acknowledge) + the question-side
+  release + `{cancelled, callId, name}`; settled (a Tool message with that call id in the run's
+  history — `toolResultOf`'s scan) → `{cancelled, callId, name, alreadySettled: true}` SUCCESS;
+  unknown/foreign → `DeliveryKind::Rejected` (the new variant: `outcome: 'rejected'`, no span) with
+  the reference's exact sentence. A `branch-N` address resolves as unknown (the fork map is W7).
+  The registry-level arm carries the baseline entry's throw (`toolCancel.tool.ts:88-92`) verbatim.
+* **The question-side release (`src/store/turns.rs`).** TS addresses it PER CALL
+  (`actionRequestCalls`: `callTraceKey(scope, callId)` → every minted requestId, recorded where the
+  questions are reserved, `harness.ts:14044-14054` + `:15405-15412`). THIS PORT'S SEAM DROPS THE CALL
+  IDENTITY — the `ActionHost` trait carries only the request body, `StoreActionHost` mints the ids
+  inside its own future, and the store's pending entries carry TURN identity only — so the door is
+  TURN-scoped: `build_input` installs a per-turn release door (a process-wide turn-id → closure
+  registry; turn ids are unique), the launch round calls it when the cancelled call is named
+  `actionRequest` (the name guard preserves TS's lookup-miss semantics for every other call), and
+  `release_turn_action_requests` rejects every live question the run owns with
+  `ACTION_CANCELLED_MESSAGE`, settles them in settlement order, and publishes one `action.closed`
+  frame per release with reason `cancelled`. The batch shape (one call owning N questions) releases
+  all N, as TS does; the divergence is confined to one turn owning questions from TWO concurrent
+  `actionRequest` calls and cancelling one. `settle_turn` and the turn-start failure path remove the
+  door; a session delete/reset leaves it (a settled run already expired its questions, so a stale
+  door is a no-op — recorded, not papered over).
+* **`sleep` — the sync-mode timer door (`src/tools/sleep.rs`, NEW).** Out of `MISSING_CAPABILITY`;
+  registered mode SYNC (`sleep.tool.ts:214`), which is the side-table's DEFAULT — `DECLARED_ASYNC_TOOLS`
+  stays empty until W7's async names. Listed, searchable, session-bound per its catalogue row
+  (`session_bound: false` — TS omits the flag; the row mirrors it as-is). Dual-shape read (the
+  dispatch's bare-number carve-out wraps back into `{seconds}` BEFORE the required check, matching
+  `resolveToolParameters`' order); synchronous validation (0-3600, `number` not `integer`, fractions
+  honored, `receivedLabel`'s wording); the wait is `tokio::select!` between the timer and the task's
+  child token — an already-cancelled signal arms NO timer; `Math.round`'s float guard; the result is
+  `{sleptMs, sleptSeconds, requestedSeconds, cancelled, reason?, message}` with honest elapsed and
+  never a failure on cancellation. On the cancel doors the payload is DISCARDED and the delivery's
+  cancelled arm substitutes the harness's notice (the W5b-i machinery). Sync mode means it rides the
+  batch gate: the run parks, the timer settles, the delivery drains, the next request carries the
+  real result — pinned end to end.
+* **The pending-only declaration window (`src/store/tools.rs`).** `declarations_for` appends the
+  `toolCancel` row iff the session's board is non-empty (per-active-run actor key: `thread:<id>` or
+  the turn id) AND the name is not withheld — a per-request read, no rebuild
+  (`offerDeclarations`, `harness.ts:8027-8043`). The row's advertised copy carries the reserved
+  `async` switch (`properties.async`, inert: the control answers inline). The standing set never
+  carries it (`is_declared` stays false; the seed is the searchable rows). `alreadyAvailable`
+  (`SessionDiscovery::request`) reports it under the same window, MINUS the calling `toolRequest`
+  call's own board entry (dropped by name — a lane is single-flight, so at most one such entry is
+  this actor's), which is the T28 false-yes guard.
+* **async-ping on the real board (`src/plugin/async_ping.rs`, `src/store/plugin_runtime.rs`).**
+  `async_pending`/`async_pending_for` read the store's `TaskScheduler` (the W5b-i honest-empty is
+  gone); `async_wake` routes into the parked-run notify registry. The ASYNC-ONLY filter is the
+  name-based `isAsyncPending` port (current TS parity): an unanswerable name wakes ANYWAY; a known
+  name reads the side-table (empty today → every known name is sync, so a sync pending call alone
+  never arms); arm/tick/sweep all filter through `has_async_work`. Divergences documented in the
+  module header: TS's definition-mode step collapses into the one side-table (catalogue rows carry
+  no mode), the upstream per-call `mode`-payload fix is still open (an `{"async":true}` call on a
+  sync-named tool does not arm HERE either — parity), and the plugin reads the static catalogue only
+  (a created tool's pending call reads as unanswerable → over-ping, the safe direction).
+
+### Deliberate divergences
+
+* The release door is turn-scoped, not per-call (the seam's call-identity gap — see above).
+* The receipt carries no `branchId`/`invocationId`/`threadId` echo (forks are W7; the reference
+  appends them only when it can PROVE them, and this port proves none today).
+* `sleep`'s cancelled result never carries `reason` (`CancellationToken` has no payload).
+* The `toolCancel` window row advertises the reserved `async` switch; ordinary declarations still
+  do not (the crate's pre-existing posture — `transport::wire_tool` verbatim).
+* The window's board read is SESSION-wide (`declarations_for` and the discovery port carry no
+  requesting-run identity): a sibling thread's pending work declares/reports the control on this
+  session's requests too. TS reads the REQUESTING actor's board only. The direction is safe — the
+  control still cancels only the calling run's work, and a sibling's id is refused (scope-locality
+  pin) — recorded as the seam's shape, not papered over.
+
+### Tests
+
+`tests/tool_cancel_sleep.rs` (NEW, 15 pins): the pending arm (receipt + cancelled sentence + the
+late result ignored exactly once + the receipt frame's zero span and omitted empty `pending`), the
+settled arm (`alreadySettled:true`), the foreign refusal (exact sentence, `rejected` outcome, no
+span), scope locality (a sibling run's id is foreign — two bare runs over one board), the
+actionRequest release (real store: question settled, one completed settlement, the cancelled
+delivery's sentence), the declaration window (standing omission, board-non-empty inclusion, withheld
+exclusion, the advertised switch), `alreadyAvailable` (negative: the caller's own call only;
+positive: a parked sibling), sleep's dual shape / fractions / refusals / the already-cancelled arm /
+the sync-group end-to-end / the cancel-doors notice, the heartbeat predicate (sync alone does not
+arm; unknown name wakes anyway) + the arm/sweep call sites through the host, and `async_pending`
+over the real board. Updated pins: `tests/tools.rs` (the executable-core hint set gains `sleep`; `sleep` leaves
+the stated-capability set; `toolCancel` leaves the catalogued-only loop and gains the baseline-throw
++ missing-callId pins), `tests/discovery.rs` (SEED gains `sleep`; the cap/restore expectations
+shift one row; the tools-command inventory lists `toolCancel`; the session-toolbox row matrix),
+`tests/http_sessions.rs` (the toolCancel row matrix: declared false / enabled false / catalogue /
+protected, `session_only` detail, switch 200, DELETE 403).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (see the wave report for the exact counts).
+
+## T14/W6 (2026-12-20): the agent-identity seam, the invocation ledger, and the `agentManage`/`agentResult` flips
+
+The wave after W5b-ii's scheduler. `delegate`/`threadFork`/the thread tools stay Absent (W7/W8), but
+the seam they consume — the caller's resolved agent identity on the tool context — landed here, and
+the two agent-inspection doors flipped out of `MISSING_CAPABILITY` (17 → 15).
+
+### The identity seam (the W7-facing contract)
+
+* **`ports::AgentIdentity { name, rank, model }`** — the caller's resolved identity. The store's turn
+  claim (`store/turns.rs::build_input`) resolves it from the thread's own agent binding when the
+  submit named a conversation, else the definition's entry agent: the name is the binding's, the rank
+  rides `read::session_agent_rank` (session override -> frozen definition map -> `Z`), and the model
+  rides `read::agent_model` (the same ladder the provider trio uses). `AgentIdentity::default()` is
+  the UNRESOLVED posture — an empty name and `LOWEST_AGENT_RANK`, never the `Default` derive's `A`.
+* **`TurnInput.agent`** carries it into the run; **`ToolExecCtx`** carries `agent` + `thread_id` +
+  `run_depth` (u32, 0 at the top level) out to every tool body. The turn loop applies its
+  `PRIMARY_AGENT` fallback to an empty name; a REST manual call (`store/tools.rs::tool_ctx`) states
+  the session's ENTRY agent with the empty thread and depth 0; the global door (`api/tools.rs`)
+  states the unresolved default and no ledger handle.
+* **W7 reads exactly these fields**: `delegate` takes `ctx.agent.name`/`rank` for the
+  `contract::is_lower_rank` arithmetic and the child's owner; `threadSend`/`threadDelete` address
+  `ctx.thread_id` (the empty spelling is "no conversation"); the nesting bound reads `run_depth`.
+  The ledger record carries the same trio (`store::session::AgentInvocationRecord`), so a listing row
+  and its envelope never name different agents.
+
+### The invocation ledger (`src/store/session.rs`)
+
+* **The ring** (`SessionState::agent_results`, `agent_sequence`, `agent_completed_order`): every run
+  of the session, registration order, bounded to `AGENT_RESULT_RETENTION` (64) TERMINAL rows — the
+  TS prune rule exactly (`pruneInvocationRecords`: oldest terminal by sequence; running rows are
+  retained without bound). `register_invocation` stamps the sequence; `finish_invocation` stamps
+  `completedOrder` and writes TS's field split (`content` + the answer address for a completed row;
+  `error`/`partialContent`/`cancelledAtMessage`/`toolActivity` for the unfinished ones).
+* **The hooks** (`src/turn.rs`): register at run start (the run's own minted invocation id, the
+  resolved identity, kind `Root`, the epoch-clock start stamp), finish at terminalization — success
+  records the final assistant message as the answer (its 0-based slot in the run's returned
+  transcript is `answerMessageIndex`), failure/cancellation records the forensic pair read BEFORE the
+  store's rollback replaces the transcript. The candidate capture takes the run's substantive
+  TOOL-FREE turns besides the answer, the LAST `AGENT_ANSWER_CANDIDATE_CAP` (4), oldest first, each
+  cut at `AGENT_ANSWER_CANDIDATE_CHARS` (32,000 UTF-16 units) with `truncated` saying the cap spoke.
+  issue 0032's tally is counted at the two honest points (scheduled / delivery-processed) and
+  projected onto unfinished rows only.
+* **The doors' read half** (`ports::AgentRuns`) and the **write half** (`ports::AgentLedger`) are one
+  store-backed type (`SessionAgentRuns`, the `SessionDiscovery` posture): the turn loop writes
+  through `TurnInput::agent_ledger`; the two catalogue doors read through `ToolExecCtx::agent_runs`
+  (built for those names only, in both the turn-loop and REST builders). A bare executor carries
+  neither and every hook stays silent.
+* **The view/selector math** (`agent_manage_view`, `agent_result_for`) ports `agentManageView`
+  (`harness.ts:6084-6140`) and `agentResultFor` (`:6254-6600`) verbatim: the roster in declaration
+  order with rank/model from the session's own ladders; previews at `AGENT_MANAGE_PREVIEW_CHARS`
+  (200, UTF-16 units, trimmed, ellipsis-marked, `contentLength` untrimmed); the running-only
+  `startedAt`/`ageMs` pair; `answerMessageIndex` on completed rows; `hiddenResults` = ring-wide
+  remainder; per-agent `truncated` on cap overflow only. The selector: explicit id with the
+  agent-scoped fallback and the foreign refusal naming the DISTINCT sorted owners; omitted id ->
+  newest TERMINAL by `completedOrder` (completed first); the `message` selector's four refusal
+  sentences; `resultPageOf`'s page arithmetic with the STRICT-overshoot clamp note; all four status
+  envelopes with TS's key order and absence-conditionals. The recorded answer only — never
+  transcript or tool bodies (0020's boundary).
+* **The durable half**: `core.agentResults` (`write_core_into`) carries the TERMINAL rows in
+  registration order — TS's snapshot excludes running runs by construction — and
+  `restore_agent_results` re-seeds the ring tolerantly (a `running` row in a hand-edited document is
+  dropped like a malformed one), raising both high-waters. `initial_core_value` states the empty key;
+  `reset_session` clears the ring and both counters with the conversation.
+
+### Deliberate divergences
+
+* **No `stopReason` writer yet**: the `HarnessRunStopReason` vocabulary is W7+'s; every row leaves the
+  key absent and both doors project it when a writer states one.
+* **The answer address counts the run's returned transcript** (system instruction excluded — this
+  port projects it per request, never stores it), where TS's index origin is the thread transcript
+  with a system seed at 0. Documented at the capture site.
+* **`resultPageOf`'s surrogate repairs are absent by construction**: a JS slice cuts UTF-16 units and
+  can land mid-pair; a Rust slice cuts characters and never does. The clamp flag stays STRICT
+  (requested > stored length), TS's rule.
+* **The cancelled marking is the RUN's own terminalization** (`Failure.cancelled` -> the cancelled
+  row): this port has no per-call ledger row, so W7's toolCancel-of-a-delegation will drive the same
+  transition through the child's finish. The `DeliveryKind::Cancelled` path settles the tool RESULT
+  and leaves the ledger alone.
+* **The ledger stamps on the STORE's epoch clock** (`events::now_millis`), not the board's monotonic
+  delivery clock: the doors read age against `store::now_ms()`, and TS's ring is `Date.now()`-based
+  end to end.
+* **Generation preference collapses**: ids are per-run uuids and a restore re-seeds terminal rows
+  only, so an id names at most one live row per agent — the agent-scoped fallback and the owners
+  scan keep TS's refusals exact without the epoch machinery.
+* **`pending` never appears**: the brief's status union carried it; no writer in this port produces
+  it (register happens at run start = `Running`), and TS's record has no such state either.
+
+### Tests
+
+`tests/agent_ledger.rs` (NEW, 10 pins): register/finish ordering and shapes; the candidate capture
+(≤4, tool-free only, cap keeps the newest, addresses exact); the cancelled marking (exact shape,
+absence-conditional forensic pair); the identity seam on the turn path (bound agent + thread + depth;
+the primary default when unbound); the REST manual door's entry identity; agentManage's roster view
+(exact shapes, 200-char clip, running-only age pair, `hiddenResults`/`truncated` math); agentResult's
+four envelopes, the foreign/unknown/unregistered refusals, the newest-terminal default (completed
+outranks later failed/cancelled), the three message refusals, paging + the clamp note, and the
+recorded-answer-only boundary; the snapshot round-trip (restore re-seeds, running rows do not, reset
+clears) and the retention-64 eviction (terminal-only). Updated pins: `tests/tools.rs` (the
+executable-core hint set gains `agentManage`/`agentResult`; both leave the stated-capability set and
+the catalogued-only loop, gaining the baseline-throw pins; the management inventory's fifth row is
+`agentManage`), `tests/discovery.rs` (SEED gains both names — the full-toolbox seed lists every LIVE
+searchable registration; the cap/restore expectations shift two rows), and the mechanical
+`TurnInput`/`ToolExecCtx` literal updates across `tests/{turn,scheduler_turn,tool_cancel_sleep,tools,
+discovery,screenshot,browser_tools,web_surface}.rs` (the additive identity/ledger fields).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (921 passed, 0 failed — the 911-suite plus the 10 new pins).
+
+## T15/W7 (2026-12-21): the `delegate` door and the nested-run host
+
+The delegation wave. `delegate` left `MISSING_CAPABILITY` (15 → 14): the door is
+`src/tools/delegate.rs`, the child run rides `store/turns.rs`'s `SessionDelegationHost` — the
+store's own lane machinery under a `RunSeed` carrier, not a second execution path.
+
+### The door (`src/tools/delegate.rs`)
+
+* **The ordered gates, verbatim from `delegateFor` (`harness.ts:7062-7513`)**: the host seam (a
+  session-less call answers the session-required sentence `toolRequest` keeps); the RANK RULE
+  (strictly-lower; the refusal names the caller's rank AND the legal targets; the opt-out ladder
+  tail distinguishes "nobody is junior" from "every junior registered `delegate: false`" via the
+  two sets — `legalTargets` excludes the opt-outs, `lowerRankedNames` includes them); the OPT-OUT
+  AT ITS SITE (rank-legal but opted out — the rank refusal stays first, `:7157-7176`); the
+  NON-EMPTY INPUT; the `requireClarification` BRIEF GATE before the child runs (zero child turns
+  on refusal — `missingBriefParts` `:5955-6022`: the counted artifact nouns + quantities, the
+  named-format shape, the bare bound, the D4 two-character abbreviation fix, the case-sensitive
+  target test, and the acceptance list with the singular `criterion`); the SCOPE NOTES
+  (`delegateScopeNotesOf` `:7021-7040` + `:7874-7910` — an unresolvable name is a NOTE, never an
+  error; the granted names close the sentence); and the PAGE CLAMP (issue 0026 — the flag+note
+  pair is reachable on the HOST path only; the model path's schema gate refuses `> 8000` first).
+* **The call trace** (`DelegateCallTrace`, `:6860-6887`): `(run_scope, call_id)` → oneshot
+  envelope. The delivery's Cancelled arm (`src/turn.rs`) takes the trace and awaits it; the run
+  purges its whole scope at terminalization; the door's error path purges the one call (its
+  sender drops, so a late cancel of a SIBLING keeps its own trace).
+* **The envelopes**: completed (the final content paged); live-unfinished (the child's unfinished
+  facts with the caller's chosen error sentence — the timeout arm speaks only when `timeoutMs` is
+  finite); released (`released_envelope`, `callCancelled: true`, the answer prefers the final
+  content). Identity keys ride ONLY when the ledger row is observable; `!record_found &&
+  status != Completed` is the FAILED class (`:7443-7450` rethrows — no fabricated envelope for
+  work that never registered).
+* **The projection**: `projected_declaration` embeds the TS allowlist description (the
+  `{targets}` placeholder re-minted per request by `store/tools.rs::declarations_for`); a flat
+  roster declares nothing and a direct call refuses with the rank rule's no-lower sentence.
+
+### The nested-run host (`store/turns.rs::SessionDelegationHost`) — the W7b contract
+
+* **The seam** (`ports::DelegationHost`): `roster() -> Vec<DelegationRosterEntry{name, rank,
+  delegatable}>` + `run_child(DelegationRequest) -> BoxFuture<Result<DelegationOutcome, String>>`.
+  W7b (`threadFork`) reuses THIS seam detached — the request carries the child's whole identity
+  (target, input, page limit, timeout, maxTurns, scope, caller thread, parent pair, lineage,
+  caller agent, depth, signal); the outcome carries the status, the terminal record, and the
+  never-started refusal text.
+* **`RunSeed` on `TurnInput`** (`ports.rs`): `invocation_id` (host-minted), `kind`
+  (`AgentRunKind`), `parent_call_id`/`parent_scope`, `lineage`, `depth`, `tool_scope`, `max_turns`,
+  `link: Option<CancellationToken>` — the claim MINTS the run token as `link.child_token()`, so
+  toolCancel and the timeout watcher cascade into the child's tools. Root runs carry `None`.
+* **The child thread**: a host-origin caller (non-empty thread id) mints a Host thread OWNED by
+  the caller's conversation; a threadless caller re-enters the target's DEFAULT conversation —
+  id `thread-N`, LABEL `agent:<name>`, origin "agent", no owner.
+* **The guards, before anything exists**: the cycle guard (target ∈ lineage), the depth ceiling
+  (the DISTINCT-rank count of the definition map — TS's wording, `:18789-18803`), the stopped
+  thread. Each refusal is the host's `Err(String)` — the door reports it as the call's failure.
+* **The enqueue**: `build_queued_turn` + `TurnState::seeded` + the run seed + the lane queue +
+  save + publish + a waiter installed in the static `DELEGATION_WAITERS` table (`settle_turn`
+  sends `Some`, `end_pump`/early returns send `None`) + `spawn_pump`. `run_child` awaits the
+  waiter, links the parent token + the timeout watcher, and reads the terminal record by the
+  SEEDED invocation id (addressed, never matched by "newest").
+* **`build_input` CLONES the seed** (`input.run_seed.clone()`): the scope gate and the
+  declaration-side filter read it back on every request of the child's run.
+
+### The turn-loop side (`src/turn.rs`)
+
+* **The mode pre-pass + the lone-delegate refinement** (`harness.ts:13387-13442`): a message with
+  exactly ONE async-resolved call and no per-call switch flips that call to SYNC — one follow-up
+  request carrying the real result, no placeholder round-trip. The declared-mode carrier is the
+  `DECLARED_ASYNC_TOOLS` side table (`src/tools/mod.rs`; `delegate` is its first member).
+* **The scope gate**: a launch of a name outside `run_seed.tool_scope` answers inline
+  (`Tool "X" is outside this run's scope. Allowed: ….`) — this port's `Result(ok:false)` shape;
+  `toolRequest` is always kept (the escape hatch); `current_declarations` filters the offered set
+  by the same allowlist.
+* **The Cancelled delivery arm** awaits the trace's envelope and commits it in the call-order
+  slot; terminalization purges the run's trace scope.
+
+### Deliberate divergences
+
+* **The declaration enum is definition-relative**: the session's `delegate: false` bindings change
+  the REFUSALS (the ladder names them) but never the offered enum — the declaration reads the
+  definition's roster, not the session's bindings.
+* **The scope refusal is inline** (`Result(ok:false)`), where TS throws — the port's launch-round
+  shape for a gated launch, documented at the gate.
+* **No `stop_reason` classification**: the ledger's closed vocabulary still has no writer (W6
+  stated W7+'s; the delegation rows project the four status envelopes without it).
+* **The default conversation's LABEL is `agent:<name>`** while its id is the store's `thread-N`
+  mint — the label, not the id, is the target's conversation name.
+* **No branch-write refusal**: the TS `delegateFor` refuses a write into a branch context; this
+  port has no branch runtime, so the arm is absent (W8's `threadFork` will state it).
+
+### Tests
+
+`tests/delegate.rs` (NEW, 17 pins): the rank rule (same/higher/registered refusals with the legal
+targets named); the opt-out at the site + the ladder sentence; the cycle guard + depth ceiling
+(nothing started); the non-empty input; the brief gate (zero child turns + the exact missing
+parts + the passing brief runs); the timeout arms only when finite + `maxTurns` exhaustion; the
+async flow end-to-end (parent continues, placeholder interim, the paged envelope in the
+call-order slot, the host thread's owner, the ledger row); the lone-delegate refinement (one
+follow-up request, the real result); two delegates keep the fan-out (staggered settles, each
+wake delivers); toolCancel-of-a-live-delegate (the cascade, the released envelope with
+`callCancelled`, the forensic pair, the ledger row cancelled); the envelope paging/truncation/
+clamp-past-the-schema-gate; the scope allowlist (gate + declaration filter + `toolRequest` ran +
+empty array + the unresolvable-name note); the activation pair (legal-targets enum vs the flat
+roster); the thread shapes (host thread owned; threadless re-entry into `agent:general`).
+Updated pins: `tests/tools.rs` (5 — delegate declared/Live), `tests/discovery.rs` (4 — the seed +
+capability sets), `src/tools/manage.rs` (2), `src/tools/mod.rs` (1); the mechanical `ToolExecCtx`/
+`TurnInput` literal additions across `tests/{turn,scheduler_turn,tool_cancel_sleep,browser_tools,
+discovery,screenshot,tools,web_surface,agent_ledger}.rs` and `src/api/tools.rs`.
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (938 passed, 1 ignored, 0 failed — the 921-suite plus the 17 new pins).
+
+---
+
+## W7b/T16 — `threadFork` + the branch runtime (2026-12-21)
+
+The wave that lands the branch runtime the W7 section left open. `threadFork` left
+`MISSING_CAPABILITY` (**14 → 13**), and `DECLARED_ASYNC_TOOLS` (`src/tools/mod.rs`) is now
+`["delegate", "threadFork"]` — the fork door is declared ASYNC by default; an explicit
+`async:false` joins the sync batch through the existing mode precedence (the fork arm joins
+the sync group only when `call_async == false`).
+
+### What landed
+
+* **NEW `src/tools/thread_fork.rs`** — the fork runtime's pure core: the frozen bounds
+  (`MAX_FORK_CONCURRENT = 4`, `MAX_FORK_DEPTH = 2`, `MAX_FORK_HISTORY_BYTES`,
+  `MAX_BRANCH_RECORDS = 64`, `FORK_PARTIAL_PREVIEW_CHARS = 240`), the process-wide `branch-N`
+  mint (+ `peek_branch_sequence`, the test-facing read), the FORK MAP
+  `(scope, call_id) → branch_id` (`install_fork_call` / `branch_of_call` / `call_of_branch` /
+  `purge_fork_scope` — purged at run terminalisation beside `delegate::purge_scope`), the
+  materializer (the self-call placeholder, the `call_branch-N_<n>` id remap, the history cap),
+  the delivery sentences, `branch_write_refusal` and `settlement_outcome`.
+* **The seam WIDENED (not just seeded)**: `DelegationHost` gained `begin_branch(ForkRequest) →
+  Result<BranchHandle, String>` (the synchronous gates + creation; a refusal is a
+  `failBranchTool`-shape Rejected that starts nothing) and `await_branch(BranchHandle,
+  task_signal, timeout_ms) → BranchOutcome` (the detached await riding the branch's own lane).
+  The W7a note said "extend the seed, don't widen" — this wave widened anyway; documented here
+  as the divergence it is.
+* **Branch id doubles as the invocation id** (`RunSeed.invocation_id = branch_id`, kind `Fork`):
+  the ledger row `agentResult` pages by is addressed by exactly this value. The branch thread
+  row `branch-N` is origin `agent`, status `running`, owner = the requester's conversation, and
+  EPHEMERAL — `SessionState::branch_threads` marks it and `write_core_into` filters it out (TS
+  excludes branches from the snapshot). The `thread_seq` ordinal IS consumed by the mint (a
+  documented gap for branch rows).
+* **The fork claim flow**: `RunSeed.branch: Option<BranchClaim>` → `build_input` stamps
+  `AgentIdentity.branch` → the turn loop flows it onto `ToolExecCtx.agent` → `delegate.rs`'s
+  FIRST gate reads `ctx.agent.branch` through `thread_fork::branch_write_refusal`. The W7
+  section's "No branch-write refusal" divergence is CLOSED (the `threadSend`/`threadDelete`
+  halves of the same gate join in W8).
+* **Over-cap**: past the 32,768-byte delivery cap the envelope is refused WHOLE — the existing
+  `bound_tool_result` retained-handle refusal names `branchId` — while the branch record keeps
+  the full text (`agentResult` pages it).
+* **Timeout**: a `timed_out` flag on the handle; the watcher is `run_child`'s shape; the verdict
+  sentence is `Thread branch "branch-N" exceeded its {ms}ms timeout and was stopped.` A branch
+  the clock stopped is recorded `cancelled` (the honest control outcome), never `failed`.
+* **`toolCancel`'s branch arm**: a `branch-N` address resolves through the fork map to its call
+  within this run's scope BEFORE the arm (`callIdOfBranchAddress`); the receipt echoes the ids
+  it can PROVE (`branchId`/`invocationId` for a fork's call, `threadId` for any run that owns a
+  conversation — M6), and the cancelled delivery carries the fork variant sentence.
+* **THE FORK BACKSTOP (`settle_turn`, W7b)**: a fork task whose token is cancelled before its
+  body's first poll is skipped by the board's aborted-launch guard (`scheduler.rs:411-424`) —
+  TS cannot hit this shape because its body starts EAGERLY inside `schedule`. `settle_turn`
+  now terminalises a still-`running` branch record when the fork task is provably dead
+  (`board.find(scope, call_id)` answers `None`): `cancelled` + the abort reason + the branch's
+  committed transcript. A fork task that is STILL PENDING owns the terminalisation — the
+  timeout verdict is the watcher's alone — so a pending `board.find` is a skip. `BranchRecord`
+  grew `parent_scope` for exactly this liveness check.
+
+### Divergences (stated, not hidden)
+
+* **No `branch_start`/`branch_end` frames**: TS emits both around the branch run; this port
+  records the branch through the ledger + the thread row alone.
+* **No seed backfill**: the branch's queued turn does not carry a seed backfill event.
+* **`thread_seq` gap**: the branch-row mint consumes an ordinal like every thread row, so
+  branch rows leave gaps in the `thread-N` sequence (they are never `thread-N` named).
+* **The partial relaxation**: TS `lastSubstantiveText` (`harness.ts:17446-17467`) takes the
+  LAST assistant message with non-blank content REGARDLESS of its tool calls; this port's
+  ledger `partial` extraction required tool-free text until W7b relaxed it to match (the
+  timeout preview quotes "half an answer" beside a tool call).
+* **The backstop's corner**: where TS's eager body would have aborted the branch mid-run, the
+  Rust race lets the branch finish on its own; the backstop records the RELEASE as the control
+  fact (`cancelled`). The parent-fail-abandon + branch-failed-run corner therefore records
+  `cancelled` where TS records `failed`.
+
+### Tests
+
+`tests/thread_fork.rs` (NEW, 11 pins — SERIALISED through one mutex + `predicted_branch()`
+because the mint is process-wide): the clone + detached envelope (both ids the same
+`branch-N`); the branch row (running/agent/owner); the timeout (the FAILED sentence with the
+preview; absent bound is unbounded); the 240-unit pair-safe preview clip; the over-cap refusal
+(whole envelope refused, record keeps the full text); the concurrency gate + the ledger prune;
+the `toolCancel` branch arm (receipt + cancelled delivery + the record frozen `cancelled`);
+the batch policy (`async:false` joins, default never); the branch-write refusal + the opt-in;
+the depth gate; the registry door (baseline throw, schema gate first).
+Updated pins: `src/tools/manage.rs` (2 — the flipped inventory row), `tests/delegate.rs`
+(3 — the missing-capability pin + the `AgentIdentity` literals), `tests/agent_ledger.rs` (3
+literals), `tests/discovery.rs` (SEED 17 + 2 eviction pins), `tests/tools.rs` (4),
+`tests/tool_cancel_sleep.rs` (3 receipt pins now carry `threadId`).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (949 passed, 2 ignored, 0 failed — the 938-suite plus the 11 new pins).
+
+## W8/T17 (2026-12-21): the thread RECORD VOCABULARY + `threadList` + `threadRead`
+
+**Task**: T17 / W8a. The record-vocabulary extension (the W8b-facing contract), the two thread READ
+doors flipped live (`MISSING_CAPABILITY` 13 → 11), and the regex engine behind `threadRead`.
+`threadSend`/`threadDelete` + the soft-delete WRITERS are W8b — the vocabulary fields below are
+what their gates read.
+
+### The record vocabulary (`src/persistence.rs` `HarnessThreadRecord`)
+
+Additive serde throughout (absent ⇒ `None`; a pre-vocabulary document restores unchanged and its
+wire form is byte-stable — pinned in `tests/thread_records.rs`):
+
+| field | spelling | writer | reader |
+|---|---|---|---|
+| `stop_reason` | `stopReason`, one member of `store::threads::STOP_REASONS` (the closed ten, `HarnessRunStopReason`) | `AgentLedger::note_stop` from the turn loop's terminalization; CLEARED by `note_run_start` | the roster rows, `ThreadSummary.stop_reason`, W8b's `threadSend` resumption gate (`is_resumable_stop_reason`) |
+| `inactive` / `inactive_at` | `inactive` (only `true` is written), `inactiveAt` (epoch ms) | FIELDS ONLY until W8b's soft-delete writer | the roster gate (excluded from `threads`/`actOn`) and the read gate (`resolve_read_target`'s lineage sentence) — both read TODAY |
+| `epoch` | `epoch`, a per-thread monotonic counter STRING | `note_run_start` (bumps per run) | stripped from every model-plane row; `ThreadSummary.epoch` carries it on the REST row |
+| `branch_id` | `branchId` | `create_branch_thread` stamps it (unifying W7b's `branch_threads` marker with the record's key) | the model plane's branch rows carry it |
+
+Status vocabulary: `'idle' | 'running' | 'stopped'` + `'paused'` (the plugin park — `pause_thread`
+already wrote it; the record's doc now says four).
+
+**The exit mapping** (turn loop → `note_stop`): cancelled ⇒ classified from the record's status
+(`stopped` → `user-stopped`, `paused` → `plugin-parked`, otherwise `caller-released` — TS's
+`classifyRunStopReason` status legs); iteration cap ⇒ `turn-cap` (stamped AT THE SITE, like TS's
+`run.stopReason = 'turn-cap'`); provider deaths ⇒ `provider-network` (a `TransportError::Request`
+fetch-level death), `retries-exhausted` (after a `retry` frame), `api-error` (first-attempt
+refusal) — `provider_exit_stop_reason` in `src/turn.rs`. **Stated gaps**: `timeout` has vocabulary
+and seam support but no turn-loop producer yet (the delegate/fork timers are armed host-side in
+`store/turns.rs`, outside this wave's files — the token carries no cause when it cancels);
+`parent-closed` and `budget-exhausted` likewise (no producer); the id-guard/schedule failures map
+to `api-error` exactly as TS's classifier fallback does. `epoch` diverges from TS's PROCESS token
+on purpose: this crate has no process-epoch constant, and a per-run counter is what lets the
+record distinguish consecutive runs of one thread.
+
+### The doors
+
+* `threadList` (`src/tools/thread_list.rs`): the roster through `AgentRuns::thread_roster` →
+  `store::threads::model_thread_roster` — `currentThreadId`, `actOn` (family minus inactive,
+  sorted; absent for a threadless caller), `threads` (non-inactive records sorted by `sequence`,
+  RUNNING branch rows appended in ledger order), `epoch` stripped everywhere, `ownerThreadId`
+  stripped on `origin:'agent'` rows only. Rows are the record's spread (the transcript rides, like
+  `threadRecordCopy`). `threadFamilyOf`'s step 5 (the transient reply target) has no carrier in
+  `ActiveRun` — stated in the function's doc.
+* `threadRead` (`src/tools/thread_read.rs`): the door resolves the address (id or label, trimmed;
+  caller-thread default; ambiguity refused) and the identity through `resolve_read_target` (roster,
+  then the branch ledger, under the inactive-lineage gate); the READER is the port of
+  `engine/tools/runtime/threadRead.ts` — fixed filter order (includeSystem → role → regex →
+  offset/limit → contentOffset/contentLimit; `message` bypasses all), `matchedFields` per field in
+  vocabulary order, the escaped-byte budget with overhead measured first and the page always
+  DELIVERED, `toolArgs` reference/full, reasoning flags, descriptor-only attachments.
+* REGISTRATION: both rows left `MISSING_CAPABILITY`; `registration_of` answers Live and the core
+  declaration rule (`is_core_configured_with`) declares them — TS's lazy `activation: 'threads'`
+  has no carrier here and every session holds conversations by the time a model asks (the brief's
+  stated posture). The rows stay `listed: false` (`catalogue::UNLISTED` — verified, not edited).
+* THE SEAM: `ctx.agent_runs` (the RUN path wires it unconditionally in `store/turns.rs`'s
+  `build_input`). `Store::tool_ctx` wires it for `agentManage`/`agentResult` only, and that file is
+  outside this wave's ownership — a MANUAL `threadList`/`threadRead` over the store's REST door
+  therefore answers the entry's own "requires the live harness reference" throw. **Follow-up for
+  W8b**: add the two names to `store/tools.rs`'s `agent_runs` name gate.
+
+### The regex engine (`src/tools/thread_regex.rs`, `regress` 0.12.0)
+
+The dependency rationale lives in `Cargo.toml`. The engine sits behind `ThreadRegexEngine`/
+`ThreadRegexMatcher` (the swap point for the research's fallback). `parse_pattern` is TS's
+`parseThreadPattern` (delimited `/pattern/flags` wins; the tail must be all of `dgimsuvy`; a
+slash-bearing source stays literal). Deadline: the released 0.12.0 has NO budget API, so the
+per-field match runs on a scoped thread answered by `recv_timeout` — default `2_000` ms (stated
+divergence from TS's 30 s; the reader takes its budget as a parameter, the test seam), cumulative
+across the field list, and an abandoned thread keeps burning exactly like the TS `node:vm`
+deadline. `g`/`y`/unknown flags are ignored by `regress` where the reference's `new RegExp` rejects
+them — harmless for the first-match-per-field contract, pinned. `MAX_PATTERN_CHARS` (4096) is a
+Rust-only bound.
+
+### Updated pins
+
+`tests/discovery.rs` (2 — the seed declarations count + the live-registry listing), `tests/tools.rs`
+(5 — the catalogued-only loop, the enabled-but-unexecutable pair, the management inventory's
+registered pair + the details pair, the unknown-tool sentences ×3 and `veccore_withheld`),
+`src/tools/mod.rs` (2 — the enabled-only declaration pin and the `none` arm's withheld list),
+`src/turn.rs` (NEW test module — the provider-leg mapping). New: `tests/thread_records.rs` (12) +
+`src/tools/thread_regex.rs`'s module tests (4).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (966 passed, 2 ignored, 0 failed — the 949-suite plus the 17 new pins: 12 in
+`tests/thread_records.rs`, 4 in `src/tools/thread_regex.rs`, 1 in `src/turn.rs`).
+
+## W8b/T18 (2026-12-21): the thread WRITE doors + the soft-delete runtime + the 46th catalogue row
+
+**Task**: T18 / W8b. `threadSend` and `threadDelete` flip live (`MISSING_CAPABILITY` 11 → 10 — the
+brief counted "11 → 10 → 9 with threadDelete"; the second step assumed `threadDelete` sat ON the
+list, and it never did — it was unported entirely, so the honest post-wave figure is the one
+straight removal plus zero additions), the soft-delete writer lands, and `threadDelete` becomes the
+46th `Entry` — the first legitimate `catalogue.rs` addition of the migration. `UNLISTED` grows 4 → 5
+and the LISTED count stays **41** (the new row is withheld like the four beside it), so the
+41-listing pins survive untouched — the services gateway (`cargo test --manifest-path
+../services/Cargo.toml --test harness_gateway`, run from this package: 9 passed) confirms it over
+the wire.
+
+### `threadSend` (`src/tools/thread_send.rs` + `store::threads::thread_send`)
+
+The ordered chain, one lock step (`postThreadMessage`, `harness.ts:8836-9209`): address
+canonicalization (label → id) → **branch-address refusal** (the ledger's sentence, ' still ' only
+while the record runs) → the **sender-branch write gate** (`thread_fork::branch_write_refusal` on
+`ctx.agent.branch` — the W7b claim carrier) → canonical not-found → **inactive FIRST** (orthogonal
+to status; queueing behind a run that can never start is what the ordering prevents) → the stopped
+gate (`is_resumable_stop_reason`; the refusal mutates nothing) → the resumable LIFT (status → idle,
+`stopReason` kept — the run's own start drops it) → the **lineage gate** (`thread_family`; a
+threadless caller is unscoped; an out-of-family DEFAULT carries the `defaultFamilyClauseOf` tail) →
+the attributed content → the state-aware delivery.
+
+* **Delivery**: `paused` (or `running` with the steer channel open) → `queued` —
+  `steer_into_thread` carries the attributed content to the live run (a parked run STAYS parked; the
+  wake releases the park's gates, never the park). A closed channel (a park that outlived its run)
+  degrades to the durable `steer_mailbox` + `steer_active` bump — the accepted-but-undelivered
+  carrier the next run drains at its first boundary, mirroring TS's `target.queue.push`. A `running`
+  record whose channel is gone falls through to the dormant start (the pair is written and cleared
+  together; TS's own safe reading). Dormant → the fire-and-forget start:
+  `enqueue_thread_message_turn` (`store/turns.rs`) builds the queued turn on the TARGET's own lane
+  (single-flight holds — the lane's `pumping` flag is the one the pump takes), persists before the
+  frames publish (a refusal unwinds the three additions), publishes `turn.upsert` +
+  `session.updated`, and starts (or joins) the pump. The call NEVER awaits it: the receipt answers
+  before the target's first model request exists. `stopped`+resumable → `resumed` (the captured
+  flag — the status has already moved); `idle` → `started`.
+* **Attributed content** (byte-exact): `from agent "<sender>" (thread <t>, branch <b>):\n<message>`
+  — the threadless/branch-only variants drop their paren; the branch id prints only for a branch
+  sender. The dormant B4 refusals (own thread / own idle default) sit between the lineage gate and
+  the start.
+* **The `note`** (`liveSiblingNoteFor`): agent-default targets only; candidates are the OTHER
+  running conversations of the target's agent the sender's family reaches (the scan skips EPHEMERAL
+  branch rows — TS scans `threadStates`, which never holds a branch); a candidate owned by the
+  sender wins, else the newest by `sequence`; ABSENT BY CONSTRUCTION when the addressed default IS
+  the live run making the call.
+* **Stated gaps**: TS's thread `generation` bump has no carrier here (this crate's invalidation is
+  the lane's `stop_requested`; a terminal target claims nothing, so the purge needs no bump);
+  `thread_family`'s step 5 (the transient reply target) still has no `ActiveRun` carrier — the
+  family reverts on its own terms, as W8a documented; a branch run's attributed content stamps the
+  OWNER thread + branch (TS's `runThreadId` for a branch is the owner's), while this crate's branch
+  ROWS are real conversations — the receipt/cascade predicates read the ledger's `threadId`, so the
+  two carriers never disagree.
+
+### `threadDelete` + the soft delete (`src/tools/thread_delete.rs` + `store::threads::thread_delete`)
+
+Ordered chain: **branch-write guard FIRST** → threadless caller = the HOST view (unscoped
+`deleteThread`) → canonicalization → the branch-address check BEFORE the thread table (scoped: the
+owner-chain test launders nothing; host: the branch sentence) → the **descendant gate**
+(`ownerChainReaches` — own thread, ancestor, sibling and another agent's conversation all read the
+one `threadNotOwnedError` sentence) → the shared refusals: agent defaults, running targets (record
+status OR live lane), running descendants (the whole delete refuses, nothing half-deletes) →
+**idempotent re-delete** restating the FIRST receipt in full (the two hidden-state sets are
+restated by the same walk; `removedBranchIds` means NEWLY by this call, so it restates EMPTY; no
+re-mark, no refreshed `inactiveAt`).
+
+`purgeThread` per released row: `inactive` + `inactive_at` stamps (status untouched), the lane
+backlog + legacy queue cleared (dropped turn rows settle `cancelled`), the steer mailbox dropped
+with its counter, the invocation rows HIDDEN (`recordIsInactiveOwned` — `threadId` owned + inactive;
+`records_for_agent` retires them from `agentManage`'s listings and `agentResult`'s default selector
+while `totalResults` still counts them and an explicit `invocationId` keeps answering; a row whose
+owning conversation is GONE from the map stays visible), and the branch cascade (ledger `threadId`
+== the released row, the addressed id, and the reference's invocation-id fallbacks; the ledger
+entry goes AND the ephemeral roster row detaches — the one genuinely removed set). The descendant
+walk SKIPS `branch_threads` rows: the reference's walk never sees branches (separate ledger), and
+this crate's roster carries them — the cascade owns them instead.
+
+**Retirement**: `cap_retired_thread_records` (the port of `capRetiredThreadRecords`,
+`harness.ts:1022-1042`) runs in `write_core_into` — past `MAX_THREAD_RECORDS` (256) the writer
+retires the OLDEST `inactive` rows (by `sequence`, never the wall clock) until the excess is spent;
+an all-active list rides untouched; the LIVE map keeps every row (the reference's cap is a
+producer-side filter at both call sites). The three cap gates (`create_thread` route,
+`open_host_thread`, `resolve_thread`) count LIVE rows only — a release frees its slot. The roster
+route + `list_threads` hide inactive rows (the handle plane shares `threadRoster`); the cap
+sentences quote the live figure.
+
+### The door surfaces
+
+* The bare-string unwrap: `threadDelete` is the second single-property row (`sleep`'s precedent) —
+  dispatch wraps a bare id into `{thread}` before the gates; the body reads BOTH shapes (the
+  reference's dual read) and trims; blank is the entry's own throw. `threadSend` keeps the declared
+  gate (two `minLength: 1` strings) + the entry-side reads (`threadSendFor`'s two throws).
+* **The REST-door posture MATCHED** (W8a's follow-up): TS's manual-execution posture RUNS the
+  thread tools through the live harness reference (`AUTHORITY_RUNTIME_METHODS` routes
+  `threadSend`/`threadList`/`threadDelete` to the canonical harness; `threadRead` reads through it),
+  so `Store::tool_ctx` now wires `agent_runs` for all SIX session-bound names
+  (`agentManage`, `agentResult`, `threadList`, `threadRead`, `threadSend`, `threadDelete`) — pinned
+  in `tests/thread_write_doors.rs::the_rest_manual_door_wires_the_ledger_seam_for_every_session_bound_name`.
+* `ports::AgentRuns` grew `thread_send`/`thread_delete` (default = the entry's own throw, the
+  scripted-double posture). `ports.rs` was NOT on the wave's ownership list — the trait is the
+  only carrier the doors have, so the addition is stated here rather than hidden.
+
+### The catalogue
+
+`threadDelete` is the 46th `Entry` — description/tags/schema byte-faithful to the manifest
+(`tool-manifest.ts:2866-2904`; the description compared string-for-string by a scratch probe, 3,579
+chars), `Group::Core`, `session_bound: true`, `listed: false` → `UNLISTED`'s fifth member.
+`ENTRIES: [Entry; 46]`, listed 41, `catalogue_summaries()` 46.
+
+### Updated pins
+
+`tests/tools.rs` (6 — the listed-count comment, the withheld loop, the catalogued-only loop + the
+new door pins, the management inventory's absent pair, the unknown-tool sentences ×2,
+`veccore_withheld`), `tests/discovery.rs` (1 — the declarations count), `src/tools/mod.rs` (3 — the
+catalogue-shape test, the withheld list, the `none` arm), `src/tools/manage.rs` (1 — the details
+absent example). New: `tests/thread_write_doors.rs` (28).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (994 passed, 2 ignored, 0 failed — the 966-suite plus the 28 new pins);
+`cargo test --manifest-path ../services/Cargo.toml --test harness_gateway` green (9 passed — the
+41-listing gateway pin survives).
+
+## W9a/T19 (2026-12-21): the record engine + the four record doors + `core.records`
+
+**Task**: T19 / W9a. The TS record engine (`engine/core/records.ts`, 5,402 lines) ports to Rust as
+`src/store/records.rs` — the WHOLE per-session store: the four built-in collections (`tasks`,
+`chapters`, `profiles`, `locations`) plus `define`d ones, the ONE id counter across collections,
+the per-collection change windows (200 retained / 50 per result), CAS with `mergeDisjoint`, the
+byte budgets and the 32,768-byte delivery clamp. `records`, `profiles`, `chapters` and `locations`
+flip live (`MISSING_CAPABILITY` 10 → 6), the three stale wrapper catalogue rows re-sync
+byte-for-byte off the current tree, and the durable half lands as the ONE `core.records` key.
+`tasks`-door reunification + the `api/records.rs` route are W9b — NOT this wave.
+
+### The engine (`src/store/records.rs`)
+
+Public surface: `RecordsStore::{fresh, execute(&mut self, tool, parameters, identity, at) ->
+Result<CallOutcome{result, mutated}, RecordRejection{code, message, details}>, snapshot, restore,
+reset}`; `Store::records_call(session_id, tool, parameters, by, thread_id)`. The plan is validated
+FIVE steps before anything mutates (shape → registration → removed-since → existence → guards:
+coverage, guarded-write, CAS) plus capacity, so a rejected batch touches nothing; apply order is
+patches → removals → additions (Decision P). Ids are decimal strings off ONE counter (F3); revs and
+counts are `u64`; text caps count UTF-16 code units; the wire key orders mirror the TS insertion
+orders (a JS delete-then-reassign appends, so single/multi-id reads move `entries`/`entry` to the
+end via `shift_remove` + `insert`).
+
+* **Guarded writes** (records.ts:2874-2896): an agent-identity call must carry its `expects` token
+  for every patch/removal; an identity-less call writes blind. The refusal carries the projection
+  tail (`current: {…}`) and the record's wire form in `details`.
+* **CAS** (Decision P): `expects` is the ONLY conflict control; a stale token refuses the WHOLE
+  call and the refusal carries the CURRENT record (so the retry is one step); `mergeDisjoint`
+  applies a stale patch when every change since the read touched only fields the patch leaves out
+  (`merge_concurrent_fields` — coverage must be exact, a hole refuses), is refused beside a call
+  that sends no patch (R11), and names its `clash` fields when both sides set one.
+* **Delivery clamp** (F7-4, records.ts:716-971): `clamp_to_delivery_cap` is the one seam every
+  `execute` answer passes — cheapest loss first (feed rows, echo bodies collapsing toward
+  `{id, rev}`, trailing page rows with cursors RECOMPUTED, trailing fields of the last row), every
+  withheld key NAMED in `fieldsWithheld`, `budgetTruncated` + `deliveryBudgetBytes` saying which
+  bound bit. Measured in `payload::model_payload_bytes` against `MODEL_TOOL_RESULT_BUDGET_BYTES`.
+* **The wrappers** are STATELESS over the engine (Decision E): `to_collection_input` translates the
+  batch style (tasks: the plural key IS the `entries` array — an ABSENT plural key stays ABSENT, so
+  `{ids: […]}` is a read) and the action style (`{action, id?, …fields}`) into engine input;
+  `to_wrapper_result` reshapes per action (`list` → `{<plural>, counts, page}`, `get` → the
+  summary/body split with the `getOnly` body BESIDE the singular key, `remove` → singular
+  `removed` or `removedIds`, the single-id `entry` carried through with `entries` DELETED).
+* **Persistence**: the ONE `core.records` key — `write_core_into` states it unconditionally (TS
+  parity, harness.ts:19630), `restore_session` seeds a FRESH engine when the key is ABSENT
+  (STATED DIVERGENCE: TS restores strictly; documents written before W9a carry no key), reset
+  rewinds everything including the counter. `CountFacet` hand-writes its wire form (`true` /
+  `{key, complement?}`) because a derived `untagged` enum would round-trip the unit variant as
+  null.
+
+### The doors and the seam
+
+`src/tools/{records,profiles,chapters,locations}.rs` are thin: each reads the identity off the ctx
+(`ctx.agent.name`, `ctx.thread_id`; the store's empty spellings become ABSENT — Decision L) and
+rides `ctx.agent_runs` (`AgentRuns::records`). A session-less call answers the entry's own throw
+verbatim. **DEVIATION (stated): the wave's allowed list omitted `src/ports.rs` and
+`src/store/tools.rs`**, but the established pattern (W8b added `thread_send`/`thread_delete` to
+`AgentRuns`) needs a trait seam — the tool runtime must not import the store. So `AgentRuns` grew
+a defaulted `records(tool, parameters, by, thread_id)` (default = the entry's own throw) implemented
+on `SessionAgentRuns` over `Store::records_call`, and `store/tools.rs`'s `agent_runs` wiring
+predicate gained the four names. `Store::records_call` is the whole route: ONE lock step, the undo
+point (`snapshot_state`) FIRST, execute, save only when `mutated`, rollback on a failed save.
+
+The store-wide observation feed (view/changesSince/onStoreChange) is deliberately NOT ported —
+W9b's route owns it. Readers are null-STRICT (a JSON `null` term throws like TS's
+`undefined`-vs-null distinction); `describe: null`/`drop: null` fall through (minor divergence,
+stated in the module).
+
+### The catalogue
+
+`profiles`/`chapters`/`locations` re-synced byte-for-byte off the current TypeScript tree (the
+extract ran through `Temp/typecrate-records/`: description 3,204/3,011/2,733 chars,
+parameters_json 2,893/3,128/2,559). `records` was already at parity (T8/T15); the legacy `tasks`
+row stays deliberately untouched. The lagging set is nine rows; `MISSING_CAPABILITY` is six; the
+executable set is 38 rows / 40 dispatch arms.
+
+### Updated pins
+
+`tests/tools.rs` (7 — the executable-core list + the verbatim hint pin moved to `knowledge`, the
+catalogued-only loop + the new no-harness/schema-gate door pins, the declarations'
+enabled-but-unexecutable example → `knowledge`, the management inventory's absent pair, the
+`toolManage` first-page budget cut at three rows + the `records` details-whole pin, the two
+`records` registration pins Absent → Live), `tests/discovery.rs` (SEED 17 → 21 + the cap-trim
+filter + the evicted-tail pin + the `records` toolbox row), `tests/http_sessions.rs` (1 — the
+catalogued-only example → `knowledge`), `src/tools/manage.rs` (2 — the absent examples),
+`src/tools/mod.rs` (1 — the enabled-but-unexecutable example), `src/tools/catalogue.rs` (the header
+notes). New: `tests/records.rs` (30 — engine bounds, apply order, atomicity, CAS/mergeDisjoint,
+the change window, the id counter, attribution, keyset/offset, where, the caps, define/drop/
+describe, the wrappers, the clamp, the `core.records` round-trip/reset/re-seed and the door seam).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (1,024 passed, 2 ignored, 0 failed — the 994-suite plus the 30 new pins).
+
+## W9b/T20 (2026-12-21): the `tasks`-door reunification + the `api/records.rs` read surface
+
+**Task**: T20 / W9b. Two halves, one decision each. (1) The `tasks` TOOL flips from the legacy
+action-board pass-through (`ctx.task_host`, `StoreTaskHost`) to the record engine's door — TS's
+`tasks.tool.ts:225` routes through `executeRecords` over the built-in `tasks` collection — while
+`actionRequest` and the REST `/task`-family routes ride the action board untouched. (2) The
+mounted-but-500 `GET .../records` route goes live over the engine's observation plane.
+
+### The door (`src/tools/tasks.rs`)
+
+The fifth wrapper door, thin on purpose: `NAME` + the entry's own throw (`tasks.tool.ts:223-224`:
+"tasks requires the live harness reference.") and the `AgentRuns::records` seam with the Decision L
+identity stamps — the exact shape of the four W9a doors (`src/tools/{records,profiles,chapters,
+locations}.rs`). `store/tools.rs`'s `agent_runs` wiring predicate gains `tasks`, so the manual/REST
+route runs it through the live engine like the four (W9a's rule, extended). The dispatch arm swaps
+in `src/tools/mod.rs`; `ctx.task_host` stays wired but unread by the row. The catalogue row's
+SCHEMA re-syncs byte-for-byte off the current manifest (the description was already canonical from
+T15; the row now carries `ids`/`expects`/`afterId`/`where`/`mergeDisjoint` — string-compared by
+`tests/tools.rs::the_tasks_row_schema_is_byte_faithful_to_the_current_manifest`), and the lagging
+set drops to eight rows. Executable counts are UNCHANGED — 38 rows / 40 arms — `tasks` moved from
+"host pass-through" to "tool body"; `actionRequest` is the one pass-through left.
+
+### The observation plane (`src/store/records.rs`)
+
+The engine grows the R2a/R3a state TS carries: `store_rev`, `collections_rev` and the store-wide
+`store_feed` (the per-collection events mirrored with `seq` + the collection name, FIFO 200,
+ALWAYS maintained — the REST read is a poll source for a host with no live subscriber).
+`push_change` answers the stamped entry and the three apply-loop sites mirror it (disjoint-field
+borrows — the same trick the loop reads `self.next_id` with); `define`/`drop`/`restore` step
+`collections_rev`, `reset` rewinds everything including the feed. Read methods: `view()` and
+`changes_since(since)` — the three-case reset rule and the `seq`-keyed floor exactly as
+records.ts:5222-5259 — plus `watermarks()` and `note_creation()`, this port's two additions: the
+create path shares the boot decoder (`restore_session`), and TS's create never restores, so the
+fresh-snapshot restore's step is returned to 0 for a new session's wire value.
+`onStoreChange` is NOT a listener Set here: the hub IS the notifier — `Store::records_call`'s
+commit and the reset path publish `records.updated` with the two watermarks and never a record
+(the TS server's own wiring shape, `api.ts:1595-1620`), and the stream machinery already routes
+the kind (`src/stream/protocol.rs`). A record write moves the `records` counter and nothing else —
+the session counter is not bumped by it, exactly as the TS handler states.
+
+### The route (`src/api/records.rs`)
+
+`GET {root}/sessions/{session_id}/records` answers the two shapes `recordsSnapshotOf`/
+`recordsDeltaOf` spell (`session_id/revision/store_rev/collections_rev/collections/changes`; then
+the same minus collections plus `reset`), projected key for key: field descriptors
+(key/type/required/values — an absent `required` flag is `false`, an empty enum set absent), entry
+rows (id/rev/updated_by/updated_thread_id/updated_at + the declared fields inline, `getOnly`
+absent), and the change envelopes (`seq` store-wide, `rev` the collection's own).
+`Store::records_view`/`records_delta` are the lock-and-project backing; the route is READ-ONLY by
+construction (a poll moves no revision, writes no journal event). The 500 placeholder is gone; the
+gates (404 identity, the two 400 cursor sentences, the 405 verb) run in TS's order, unchanged.
+
+### Updated pins
+
+`tests/records.rs` (+1 — the tasks door's batch-wrapper shape, the ctx identity stamps, the
+guarded-write sentence through the door, the `since` envelopes with their resume floor, and the
+`core.records` round-trip of the tasks rows), `tests/tools.rs` (2 updated — the tasks pass-through
+test re-spun to the no-harness throw + the proven-dead host wiring, and the descriptor test's
+comments; +1 new — the row byte-faithful to the manifest, string-compared), `tests/wave_one.rs`
+(2 updated — the module header's placeholder list and the route gate test's 500 arm → the live
+zero-watermark answers, +1 new — the read surface's whole body, the delta contract, the bumped
+counter header and the `records.updated` frames). `actionRequest` + the REST action/task routes:
+pinned unchanged (their tests moved nothing).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (1,027 passed, 2 ignored, 0 failed — the 1,024-suite plus the 3 new pins).
+
+## W10/T21 (2026-12-21): the `knowledge` engine + the file store + the door
+
+**Task**: T21 / W10. The TS knowledge pair ports to Rust as `src/store/knowledge.rs` — the
+PURELY IN-MEMORY engine (`engine/core/knowledge.ts`, 2,607 lines: uuid v4 ids, the two-revision
+discipline, article-grain CAS with the 8 KiB-budgeted stale payload, the fixed modify apply order,
+no-op-commits-nothing, refs validated on write and never cascaded with the whole-store dangling
+survey, the title-then-text search ranking with the rank-50 ceiling, the six machine codes and
+every bound) PLUS the durable half (`server/knowledge-file-store.ts` at the size this crate needs:
+`<databaseRoot>/harness/knowledge/index.json` + ONE `<id>.json` per article, atomic
+staging+fsync+rename commits, load at boot, write on change) — and `src/tools/knowledge.rs` as
+the DOOR. `knowledge` flips live (`MISSING_CAPABILITY` 6 → 5). Canvas is W11; the staged pair
+stays.
+
+### The mount — deployment state, never session state
+
+The base is ONE instance per `Store`, built at `open` beside the OTHER deployment collaborators
+(the `scheduler`/`browser_hosts` precedent) and mounted OUTSIDE `StoreInner`: `StoreInner::remove`
+(a session delete) and a session reset structurally cannot reach it (`knowledge.ts:549-555`;
+`harness.ts:5054-5063`), and a store restart rehydrates it from `<root>/harness/knowledge/`
+(the index's `storeRev` rides the accelerator, so a restart never reads "behind" its files).
+The base has its OWN mutex — a knowledge call never takes the store lock — and `Store::
+knowledge_call` is its whole route: execute, then commit what the call committed (the synchronous
+subscriber at TS's zero window, `HARNESS_KNOWLEDGE_INTERVAL_MS = 0`). A failed commit is a
+DIAGNOSTIC (the base's list, surfaced through `StoreInner::diagnostics` at boot), the pending set
+stays dirty for the next pass, and the engine result is never lost — the TS write policy, verbatim.
+
+### The seam
+
+`AgentRuns::knowledge(parameters)` — a defaulted trait method (the W7b/W9a stated-deviation
+precedent: the tool runtime must not import the store), implemented on `SessionAgentRuns` as a
+pass-through to `Store::knowledge_call` (the session id is irrelevant: the base is deployment
+state). The turn path wires it unconditionally (`store/turns.rs` `build_input`); `store/tools.rs`'s
+`agent_runs` predicate gains `knowledge`, so the REST manual door reaches the same base. The
+default is the entry's own no-seam sentence — a scripted double carries no base. `src/store/
+session.rs` carries the one-line override (the W9a precedent's shape; the file was outside the
+allowed list but the trait impl lives there).
+
+### The door and the `toolText` mapping
+
+`src/tools/knowledge.rs` is thin: the `operation` unwrap (a nested object wins; the flat keys are
+read otherwise), the default-to-`list` for an absent verb, the `expects` maxItems-1 ceiling (the
+schema's TIGHTER bound, enforced at the door as a REJECTED schema sentence because this row has no
+full validator arm), and the per-verb projection (24,576-byte cap, halving cut with the cut note,
+the 512-byte note reserve and the one-row floor — `knowledge.tool.ts:599-953`). TS returns
+`toolText(content, projection)`; `ToolExecOutcome` has ONE text channel and `src/turn.rs` /
+`src/tools/result.rs` are frozen for this wave, so the pair maps onto the OUTCOME as:
+`outcome.content` = the PROJECTION (the model pays the bounded prose — the load-bearing side),
+and the FULL engine result rides the door's second channel (`DoorAnswer::machine`), which the
+dispatch arm drops onto the single-channel outcome and every test reads off the door. The
+deployment-scoped engine holds the truth either way. STATED.
+
+### Engine notes and stated deviations
+
+* Ids are `uuid` v4 (the crate dependency), pinned by shape; the CLOCK is injectable
+  (`KnowledgeEngine::with_clock`) — the TS `options.now` seam. The OWNER CARRY is NOT ported:
+  `ToolExecCtx` carries no harness identity, so every article this build writes is UNOWNED; the
+  strict reader still accepts the optional `harness` key for wire parity.
+* Character counts are UTF-16 code units (TS's `String.length`; the `records.rs` rule).
+* The file layer's INTERVAL GATE, trailing timer, digest+witness incremental skip, repair pass
+  (`due`/adoption/diagnostics events) and `flush`/`dispose` barrier are NOT ported — the default
+  window is ZERO, so the Rust base commits every mutation synchronously inside the call that made
+  it: the same "durable before the next call" property without a timer a server crate does not
+  own. Commit order is TS's torn-set order (article files, erasures, `index.json` LAST); staging
+  names are `<file>.knowledge.<pid>.<seq>.tmp` (the house pattern; the writer retries the
+  Windows sharing-violation backoff).
+* `readStoredDate`'s `Date.parse` finiteness is re-derived arithmetically (no date dependency);
+  the ISO-8601 grammar is the TS pattern verbatim.
+* The `expects` duplicate-fold and the two-token refusal are the ENGINE's (knowledge.ts:930-942);
+  the door adds only the schema ceiling.
+
+### Updated pins
+
+`tests/tools.rs` (5 — the executable-core list gains `knowledge`, the verbatim hint pin moved to
+`canvas`, the catalogued-only list, the enabled-but-unexecutable example → `canvas`, the two
+absent-registration pairs → `canvas`), `tests/discovery.rs` (SEED 21 → 22 + the cap-trim filter
++ the evicted-tail pin `"syntax"` → `"sleep"` + the absent loop), `tests/http_sessions.rs` (1 —
+the catalogued-only example → `canvas`), `src/tools/mod.rs` (2 — the MISSING_CAPABILITY table
+6 → 5 + the enabled-but-unexecutable example), `src/tools/manage.rs` (2 — the absent examples →
+`canvas`). New: `tests/knowledge.rs` (34 — the constants and code space, uuid v4 ids, the
+two-revision discipline, the fixed apply order, no-op-commits-nothing, CAS with the budgeted
+stale payload and the outline degradation, expects folds, ref validation + the no-cascade survey,
+search ranking + the rank ceiling, every error-code leg, the read projections, the door's unwrap/
+default/expects-ceiling/no-seam/projection-cut, the file store's layout + restart + session
+lifetime + accelerator round-trip, and the manual-door ctx wiring).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (1,061 passed, 2 ignored, 0 failed — the 1,027-suite plus the 34 new pins).
+
+## W11/T22 (2026-12-21): the canvas family — scene model, projection, registry, seam, three doors
+
+**Task**: T22 / W11. The TS canvas family ports to Rust as `src/tools/canvas/**` — `scene.rs`
+(the six op shapes as a TYPED enum: the variant fields ARE `OP_RULES`, so every consumer below
+the single validating construction is total; the bounds as one constant each; the JS-spelled
+`scene_json`/`scene_bytes` the byte cap measures), `svg.rs` (the total projection — one
+self-contained document, fixed attribute order, `escape_xml` with `&` FIRST, the color/path/
+background grammars — and `op_geometry`, the SAME box `bounds`/`clipped` report), `registry.rs`
+(the per-session instance registry: monotonic never-reused `canvas-N` ids, the synchronous cap,
+the per-entry `tokio::sync::Mutex` queue that serializes draw/clear/render and structurally gives
+TS's "stored chain swallows rejections" semantics, the batch rules with every verbatim sentence,
+the scene caps, the region rules, and the render path), `render.rs` (the `CanvasRenderer` seam
+and `EngineCanvasRenderer` — the projection BEFORE the engine opens, the html capture source,
+the canvas fit labels), `hosts.rs` (the per-session `CanvasHostMap`, the W4b precedent), and
+`doors.rs` (the three thin doors). `surface.rs` gained the canvas registration (`SurfaceRouter::
+with_canvas`, the capability table, the unconfigured sentence); `config.rs` gained `CanvasOptions`
++ the strict `load_canvas_config` (always builds the dependency posture from the remaining
+`HARNESS_CANVAS_BROWSER_*` and canvas limits; there is no family switch); `Options.canvas` gates the three rows and builds the
+`CanvasHostMap`. `canvas`, `userDraw` and
+`userView` flip live (`MISSING_CAPABILITY` 5 → 2 — `toolRegistry`, `toolCreate` remain).
+
+### The two stable interfaces
+
+**The scene** is pure data: array order IS z-order, `revision` +1 per committed mutation, and a
+stored op carries ONLY the fields the caller gave (defaults apply in the projection and the
+geometry, never stored — so a scene round-trips through `scene_json` unchanged). The projection
+is total: no browser, no clock, no randomness, no mutation of the input — which is what makes the
+whole family pinnable offline. **The registry** is per-session: monotonic ids never reused, the
+cap (default 8, floored 1) checked synchronously up to the insert, the queue serializing every
+mutation and render of one canvas, `kill` draining the entry's queue before the id goes away,
+`killAll` killing in parallel (one wedged render holds no other canvas's kill), and `dispose`
+idempotent and total (a canvas is data — dropping the scenes IS the teardown).
+
+### The TS asymmetry, stated and pinned
+
+`harness.dispose()` clears the scenes and `reset()` does NOT (`harness.ts:7771`): the store's
+DELETE hook (`store/session.rs` `dispose_canvas_session`) disposes; the reset path deliberately
+does not — a canvas is data, so a session reset KEEPS its canvases and they die with the session.
+The browser family in THIS build disposes on both (W4b's own choice); the canvas family follows
+TS. Pinned at both levels: `CanvasHostMap::dispose_session` (the map) and
+`the_store_reset_keeps_scenes_and_the_delete_disposes_them` (the store).
+
+### The doors and the media rules
+
+`userDraw` returns TEXT ONLY (§2/D3 — the receipt of a document mutation; the context trimmer's
+duplicate rule can only withhold calls whose ARGUMENTS are identical, so an image here would
+survive every turn) and `userView` is the only door with the media tail (the `shot-N` prefix
+stays, the canvas id is the file stem — `canvas-1.png`, `canvas-1-2.png`). `userView`'s
+availability composes the canvas posture with the engine launch posture
+(`canvas_engine_configured`: a launch target on the canvas posture OR the deployment's browser
+posture) — a canvas-only deployment registers the two drawing rows and leaves `userView`
+Unconfigured with the engine hint. The render races the call's cancellation at the door (the
+engine seam carries no token — STATED); the registry checks it at task start.
+
+### Stated deviations
+
+* `format_number` prints sub-1e-6 figures positionally where JS would use an exponent (the
+  bounds this family admits make it exotic); `-0` folds and integers print whole, as TS does.
+* The registry's `targetBytes` finiteness check is structural (u64 is always finite).
+* No signal on the renderer seam: the door races the whole render and the registry checks the
+  token at task start; a mid-render cancellation settles at the timeout bound (the browser
+  family's watchdog posture for a session-less call).
+* `userDraw`'s missing-`ops` sentence says "null" where TS says "undefined" — unreachable via
+  dispatch (the schema gate owns the shape), so the sentence is the door's own.
+* TS's `version` check is carried by the type plus the projection; a Rust caller cannot build a
+  wrong version.
+* The router's browser leg has no registry check (the browser registry lives in the per-session
+  host map, W4b); `userView`'s "engine launchable" reading is this port's synchronous composition
+  of endpoint/executable/browser-posture.
+* `doors.rs`'s `number_value` MAX_SAFE_INTEGER bound (the `9_007_199_254_740_992.0` constant) —
+  a misplaced decimal in the first draft (`9.007…`) printed every whole bound ≥ 9.007 as a float;
+  caught by the receipt pin and fixed in the wave.
+
+### Updated pins
+
+`src/tools/manage.rs` (2 — the absent example canvas → toolRegistry ×2), `tests/knowledge.rs`
+(1 — the missing-capability list row), `tests/tools.rs` (the stated-only list drops the canvas
+trio; the inventory absent pairs → toolCreate/toolRegistry; the posture-row exclusion gains the
+canvas trio; the flip test's canvas rows Unconfigured + env surface + `CANVAS_UNCONFIGURED_HINT`;
+the verbatim hint pin → toolRegistry/toolCreate). New: `tests/canvas.rs` (49 — the scene/grammar
+pins, the projection and geometry fixtures, the registry lifecycle/queue/caps, the three doors'
+every refusal sentence verbatim, the renderer seam over a scripted stub AND over `StubEngine`
+(the resolved `OpenRequest`), the router's canvas registration and the per-verb canvas
+refusals, the config loader's strict legs, the availability composition, the dispatch posture,
+and the store's reset/delete asymmetry).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (1,110 passed, 2 ignored, 0 failed — the 1,061-suite plus the 49 new pins).
+
+## T23/W12a (2026-12-21): the request projection is wired, and the TurnControls inclusion writes live
+
+The wave after the tool catalogue's full parity: the context-inclusion flags stop being contract
+decoration and become real. P0 added `included` / `reasoningIncluded` / `messageId` to the four
+message variants and left them UNWIRED on purpose; this wave closes that delta on both halves.
+
+### The projection (`src/turn.rs` `request_messages`)
+
+* **The skip-filter**: an entry whose stored `included` is exactly `false` is OMITTED from the
+  request projection and nothing else (`harness.ts:12191-12194` — a withheld entry skips ONLY
+  itself; its neighbours answer for themselves). The persisted transcript keeps every entry: the
+  flag is request-shaping, never destructive (`types/index.ts:7896-7898`).
+* **The reasoning strip**: `reasoningIncluded: false` on an assistant entry does NOT skip it —
+  the entry travels in the same position with its content and tool calls untouched, and only the
+  `reasoning` key resolves out of the REQUEST COPY (`withoutWithheldReasoning`,
+  `core/agent.ts:518-526`). Absence of `reasoning` is the wire signal the transport's echo rule
+  reads; the transport itself needed no policy change (its comment now anchors at `request_copy_of`).
+* **THE UNIT CASCADE — there is none on the write side (R8).** The flag on ONE entry decides
+  whether THAT entry travels: no promotion to a call id, no copying to sibling results, no
+  swallowing of the contiguous tool run (`harness.ts:12164-12169`, `types/index.ts:7899-7905`).
+  Pairing stays coherent on the PROJECTION side by two arms: a switched-off result's slot carries
+  the request-only `withheld` placeholder (`harness.ts:12235-12248`, the note word for word — the
+  model is told the call finished, never re-run it), and a withheld assistant block's results keep
+  riding as ownerless entries (`harness.ts:12115-12123`). A policy that wants the pair gone writes
+  BOTH entries.
+* **The request copy** (`request_copy_of` = `withoutWithheldReasoning(withIncluded(message))`,
+  `harness.ts:12147-12148`): `messageId` is stripped from every copy (an address in canonical
+  state, never a model-facing field), flag keys ride only at `false` — and since a `false` entry
+  is skipped upstream, an emitted request object carries NO flag key at all. `outcome` deliberately
+  RIDES (`core/agent.ts:456-460`): the transport field-selects the tool wire shape, so the provider
+  payload is byte-identical with or without it. With no flag anywhere the wire is byte-identical to
+  the pre-flag projection.
+* **`messageId` minting** (`core/message-id.ts`): every turn-path canonical creation point mints
+  against the transcript as it stands BEFORE the append — the prompt, each steer, the assistant
+  commit, and the tool-result insert (`assignMessageId`, `harness.ts:12050-12074` for the result).
+  The id is `msg-<n>`, one above the highest numeric id present, opaque host ids carried and never
+  counted. The STORE's restore path (`store/turns.rs` `build_input`) backfills a legacy
+  id-less transcript at the claim (`createMessageIdAllocator`'s walk, `core/snapshot.ts:300-332`):
+  copy-never-rermint for present ids, next-free for missing ones, and the run's returned
+  transcript — which REPLACES the conversation at settle — makes them durable.
+
+### The plugin writes (`src/store/plugin_runtime.rs`)
+
+The three named refusals ("context inclusion writes are not ported …") are GONE. `set_included`,
+`set_reasoning_included` and `edit` resolve the target against the live transcript through TS's
+`resolveMessage` (`harness.ts:16364-16424` — index bounds, stale/empty messageId, word for word),
+write ONE entry through the PATCH route's own copy core (`api/turns.rs
+messages_with_unit_inclusion` / `messages_with_reasoning_inclusion`, now `pub(crate)` — a unit list
+of ONE index, because R8 never fans out), and commit through the run-side door
+(`replace_thread_transcript` — no live-work guard, the caller IS the run at its own boundary; the
+PATCH route's `put_transcript` would 409 a running conversation by design). The canonical-write
+flag moves with the write, so `current_messages` and the pump's post-round precedence read the
+store: the flag lands on THIS request (`types/index.ts:7907-7911`). `edit` keeps the all-or-nothing
+order (empty patch + assistant-only `reasoning` refusals before anything is written).
+
+### Stated divergences
+
+* `src/plugin/context.rs`'s doc comments still describe a UNIT-cascade write ("a target names a
+  UNIT", "EFFECTIVE unit inclusion") — the IMPLEMENTATION (both `entries()`'s read and the new
+  writes) is R8 per-entry, matching the cited TS (`types/index.ts:7764-7774`, `:7895-7905`). The
+  file is outside this wave's ownership; the comments are stale, the code is not.
+* A threadless/branch round has no store transcript, so an inclusion write answers the write
+  door's `Unknown thread "<id>".` sentence instead of TS's "apply to the ephemeral copy, persist
+  nothing" (`harness.ts:16466-16472`). The controls carry no ephemeral copy.
+* The bare-executor posture (no store) does NOT backfill its seed transcript: the restore backfill
+  is the store's `build_input`, and a hand-in transcript is the caller's object. New entries still
+  mint against it.
+* A plugin `replaceHistory` of an id-less document is not backfilled (the round's replacement
+  bypasses `build_input`); TS backfills at snapshot read, before the round.
+
+### Updated pins
+
+`tests/turn.rs` (2 — the outcome transcript now carries the minted ids: `msg-1`/`msg-2` on the
+plain-answer pin, `msg-1` on the recorded-history pin's prompt). New: `tests/request_projection.rs`
+(9 — the skip-filter, the reasoning strip, the withheld placeholder's exact document, the
+ownerless-result arm, the default byte-identity, the sequential mint over a tool round, the mint
+and backfill rules) and `tests/context_inclusion_writes.rs` (6 — the restore backfill across a
+restart, the plugin write landing on the store AND changing the next request, the reasoning twin,
+`edit`, every resolver/role refusal verbatim, and the PATCH route's document-write core feeding
+the projection). `src/turn.rs` `mod tests` (2 — the request copy
+keeps the outcome and drops the id/flags; the reasoning strip). The W5b-i placeholder pins stay
+green (pairing coherent under the new projection).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (1,126 passed, 2 ignored, 0 failed — the 1,110-suite plus the 16 new pins).
+
+## T26/W13 (2026-12-21): persistence v2 - the shard split, the ordered commit, the rollback record
+
+The last structural gap closed: the crate wrote v1 (`harness/state.json`, one document) while the
+reference has written v2 since its shard split. The port mirrors `packages/underload/harness/src/server/persistence.ts`
+(the shape authority - see the fixture note below) and `src/server/journal.ts`.
+
+### What moved (`src/persistence.rs`)
+
+* **The layout**: `harness/index.json` (version, savedAt, registry, the three operator blocks,
+  `sessions: [{ id, ordinal }]`), one `harness/sessions/<id>/session.json` per session (every
+  `core.threads[]` row stripped of `messages`), one `harness/sessions/<id>/threads/<tid>.json` per
+  transcript (`{ version, sessionId, id, messages }`), and `events.jsonl` co-located in the same
+  session directory (`HARNESS_SESSION_DIRECTORY = HARNESS_JOURNAL_DIRECTORY`, reference `:246`).
+  The IN-MEMORY model did not move: `HarnessDatabase` is still one graph, and
+  `read_harness_database` / `write_harness_database` are the shard boundary - the same seam the
+  store and the runtime already used.
+* **The ordered commit**: per-shard atomic writes (the house staging + fsync + same-directory
+  rename, staging named `<canonical-name>.<owner>.<seq>.tmp`), in the fixed order thread shards →
+  session record → `index.json` LAST, then the erase of what the previous footprint named and the
+  new document does not (`erase_vanished_shards`: a vanished session loses its `session.json` and
+  its whole `threads/` tree RECURSIVELY while the directory and its `events.jsonl` survive; a
+  retired transcript loses its file; best-effort, the header being durable). The index is the
+  commit point: a mid-sequence failure leaves the committed prefix consistent with NO index bump.
+  The writer's footprint (which sessions/threads THIS process last committed or loaded) lives in a
+  process table keyed by the lexically-normalized root - the crate's one-writer-per-root stance is
+  exactly the instance memory the reference keeps on `HarnessPersistence`.
+* **THE V1 STANCE (the design decision)**: v1 is deliberately NOT read or migrated. On a root
+  carrying `state.json` the v2 store starts EMPTY beside it, the v1 bytes are left in place, and
+  `legacy_database_note` states the fact once. `HARNESS_DATABASE_VERSION` is `2`; the v1 files in
+  this crate's dev roots are development data - the migration to typecrate is pre-production.
+* **Path grammar**: `thread_id_is_grammar_ok` (`thread-[1-9][0-9]*`) and
+  `session_id_is_grammar_ok` (`[A-Za-z0-9][A-Za-z0-9._-]*`), hand-mirrored letter-for-letter from
+  the reference's two patterns (`:259`, `:274`), with `thread_shard_name` / `session_shard_name`
+  throwing the reference's sentences. The read door refuses an index entry naming a traversal id
+  FATALLY (naming `index.json`); the write door backstops every id it commits; a thread id that
+  cannot be a file name keeps its row's `messages` INLINE on both sides of the split.
+* **Restore tolerance**: a session record file the header names but the tree does not hold is
+  fatal (naming the shard); a record that parses but fails the MERGED shape check is fatal naming
+  `index.json`; only a THREAD shard is tolerated - a missing file takes the marker string
+  `HARNESS_MISSING_THREAD_TRANSCRIPT` ("the thread transcript file is missing") and an unparseable
+  one hands back its RAW TEXT, the C4 rule applied to a file. The footprint primes only on a
+  successful read, so nothing erases bytes the reader never accepted.
+* **`agents.json`**: the writer already emitted the bare array; the reader now REFUSES the
+  `{ version, records }` envelope an earlier build of this crate wrote - the reference's sentence,
+  the same stance `state.json` takes. `HARNESS_AGENT_FILE_VERSION` is gone with it.
+
+### The rollback journal record (`src/journal.rs`, closes `docs/parity.md`'s named open work)
+
+`JournalRollbackRecord` / `JournalRollbackEntry` + `journal_rollback_line` +
+`HarnessJournal::append_rollback`, and `rewrite` widened to `JournalRewriteRecord` (Event |
+Rollback) so a compaction re-emits evidence lines with their OWN kind. The byte key order is ONE
+order for both writers (`type`, `v`, `turnId`, `at`, `boundary`, `reason?`, `events` -
+`appendRollback` spreads after its stamps; `rewriteLine`'s rollback branch restamps them first,
+reference `:256-265` + `:555`), unlike the event lines whose rewrite arm moves `type`/`v` LAST.
+The reader keeps rollbacks SEPARATE from events (evidence, never a step; no per-turn sequence
+participation; `empty` accounts for them), reports `rollback before header` as a shape problem,
+and carries every refusal sentence verbatim (`rollback turnId is missing` … `rollback event
+payload is missing`).
+
+### Stated divergences
+
+* **No digest skip gate**: the reference skips a shard whose bytes did not change (sha256 + a
+  size/mtime witness, `commitShardIfChanged`, `:3469-3486`); this port rewrites every shard on
+  every commit. Identical bytes, identical failure prefix, and v1's self-heal (an out-of-band edit
+  is reverted by the next save) is kept for free. The witness bookkeeping is a later wave's.
+* **No recorded-TS v2 fixture**: the vendored fixtures carry NO v2 tree - `lane-compaction`'s
+  `durable/state.json` is a v1 document (`"version": 1`, captured 2026-11-11, before the split) -
+  so `persistence.ts` is the shape authority and the v1 fixture doubles as the COEXISTENCE proof
+  (it feeds the v2 reader through the fixture seam in `tests/context_lane.rs` /
+  `tests/context_compaction.rs`).
+
+### Pins
+
+`tests/persistence_v2.rs` (9 tests: the layout + boot reassembly; the ordered-commit failure
+prefix with no index bump; the erase recursion with the journal marker surviving; both grammars'
+sentences and the read/write doors; the v1 coexistence stance byte-for-byte; the rollback line's
+exact bytes in both writers + the reader's separation; every malformed-rollback sentence + the
+shape rule; the bare-array overlay + the envelope refusal; the torn-transcript tolerance). Re-based
+to v2: `tests/data_plane.rs` (round trip, read gate, atomic write, overlay), `tests/store.rs` +
+`tests/store_restore.rs` (root-based reads, the tree-as-text credential check, the restamp
+helpers), `tests/context_lane.rs` + `tests/context_compaction.rs` (the fixture seam writes the
+shard tree), `tests/plugins.rs` + `tests/http_host.rs` (the Root helpers read/write the tree; the
+T24 injection moves to `index.json`; the version pin reads 2).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`
+green (1,207 passed, 2 ignored, 0 failed — the 1,198-suite plus the 9 new pins).
+
+## T28/W14a (2026-12-21): the migration's cleanup backlog
+
+The accumulated small-items wave: sixteen entries triaged, each IMPLEMENTED (with its pin) or
+ASSESSED-REPORTED (with the precise gap). No door semantics moved beyond the two named items; the
+catalogue ROWS, `scheduler.rs` and `transport.rs` were not touched.
+
+### The dispositions
+
+1. **`ChromiumHost` removed** (W4b residual): the pool-only host in `src/tools/screenshot.rs`
+   (unwired since W4b wired `SessionBrowserHost`/`BrowserHostMap`) is gone with its
+   `ChromiumEngine`/`BrowserEngine` imports; the file's header and the W4b knowledge section are
+   truthed. No test referenced it.
+2. **`BrowserOptions.max_instances`** (W2/W4b): `HARNESS_BROWSER_MAX_INSTANCES` (default 4 =
+   TS `DEFAULT_BROWSER_MAX_INSTANCES`, bound 1..=32 — the family's strict-loader shape; TS floors
+   a non-positive value to 1, this loader names the bound). `BrowserHostMap::new` wires it to the
+   per-session registry cap; `BrowserRegistry::max_instances()` is the pin's read. Pins:
+   `tests/browser_engine.rs::the_instance_cap_knob_is_wired_to_the_registry_and_bounded` + the
+   default/every-variable passes.
+3. **Catalogue header truthed**: the "(23 names then; 9 since W8b/T18)" parenthetical now states
+   the walk-down to TODAY's TWO (`toolRegistry` + `toolCreate`, the staged pair) with the wave
+   chain as a pointer to `MISSING_CAPABILITY`'s own doc; the table stays `[Entry; 46]`.
+4. **README arm-count arithmetic**: the Runtime row's "38 catalogue tools … (40 arms)" was the
+   stale W9b-era figure (and internally off by one even then: 38 + actionRequest = 39 ≠ 40).
+   Re-derived from `dispatch`'s match arms: 44 arms = 41 bodies + `actionRequest` + the two
+   control baselines, so the row now reads 43 tools (41 bodies + 2 control intercepts) / 44 arms.
+   The "Executable here" row's 44 = 41 + 1 + 2 was already correct and was left alone.
+5. **`reconcileInvalidThreads` drop-on-repair** (W1/media): the restore tolerance now keeps a
+   persisted `invalidThreads` entry only while its conversation is still unreadable — re-captured
+   this load, or still the placeholder (`sessions.ts:4760-4805` `mergeInvalidTranscripts`). A
+   hand-repaired transcript or a gone conversation drops the stale raw value; the overwrite-by-id
+   alone kept both forever. Pin: `tests/store_restore.rs::a_repair_or_an_orphan_drops_the_persisted_invalid_entry_at_the_next_boot`.
+6. **actionRequest hold wired** (W5b-i residual): `ActionHost::owns_unsettled_question` (default
+   `false`) — `StoreActionHost` implements it over the ledger (live questions whose recorded turn
+   is the run's) — and `turn.rs`'s loop head re-parks on it (`harness.ts:17389-17424`, the head
+   seat at `:17939-17965`), with the cancellation re-check inside the guard. The predicate guard
+   keeps an await-free round await-free. Pins: `tests/store.rs::the_hold_read_names_the_turn_that_owns_an_unsettled_question`,
+   `tests/turn.rs::the_loop_head_holds_a_run_that_owns_an_unsettled_question` +
+   `::an_await_free_head_stays_await_free_when_no_question_is_open`.
+   UPDATED PIN + TWO SPAWN-DIVERGENCE BRIDGES: the hold made TS's own same-round release shape
+   (`harness.action-request-hold.test.ts:529`) the ONLY reachable one — a cancel scripted into a
+   later round can never arrive (the run parks at the head first), so
+   `tests/tool_cancel_sleep.rs::a_cancelled_action_requests_questions_are_released` now launches
+   the question and its `toolCancel` in ONE message (was: two rounds). Two bridges close the
+   `tokio::spawn` gap the TS eager start (`scheduler.ts:238-269`) makes structural: (a) one yield
+   per scheduled call in `launch_round` — TS's launch loop awaits `launchToolCall` per call, and
+   the spawn lands in the worker's local queue ahead of the re-queued launch task, so the body's
+   first poll (and any state it registers) happens before the round moves on — without it a
+   same-round cancel could hit the scheduler's aborted-launch path and swallow the call before it
+   started; (b) a bounded straggler window at the release leg (`answer_tool_cancel`): release
+   again across `SETTLE_WINDOW_PASSES` yields so a question that registers after the door can
+   never slip past it and park the run (the first release stays exact — zero yields when a
+   question is already live).
+7. **Owed-deliveries register ported** (W5b-i, issue 0019): `OWED_DELIVERIES` (runtime-only, the
+   same AC5 process-death window) keyed by the run's agent key; the FOUR doors record (the
+   cancelled-run drain, the dead-run send failure, the declined insert, the abandon sweep), the
+   child probe is `AgentRuns::owed_child` (pair scan, running rows included), payment at the turn
+   head (after the turn-bound check, before the request) resolves through `AgentRuns::owed_account`
+   (value first, pair fallback; running/cancelled-without-text owe nothing) and rebuilds the
+   envelope via `delegate::owed_account_envelope` at the default page width. The labelled-entry
+   sentence is TS's (`harness.ts:13150-13166`). STATED LIMITATION: a threadless run keys by its
+   turn id, so its debts are recorded and never paid by another run (TS's actorKey is stable per
+   conversation); TS's placeholder-upgrade branch has no live counterpart (this crate rolls failed
+   runs back — no interrupted-result synthesis). Pins: `src/turn.rs`'s register mechanics test +
+   `tests/delegate.rs::the_owed_accounts_payment_reads_resolve_the_child_row_by_value_and_pair`.
+8. **`plugin/context.rs` docs truthed** (W12a residual): the EntryTarget/ContextEntry/
+   TurnControls docs described the unit cascade the R8 implementation deliberately doesn't do;
+   they now state the per-entry write/read (matching `types/index.ts:7895-7905` and
+   `store/plugin_runtime.rs`'s R8 comment). The W12a "stale comments" divergence note is closed.
+9. **`knowledge` machine channel surfaced** (W10): `knowledge::manual` answers the manual
+   execution with the FULL engine result (`toolText`'s `content` half, `api.ts`
+   `successfulToolResult`/`boundToolValue`), bounded like every manual value (the F-CUTTER leg
+   guards a hand-built machine the engine seam cannot produce — the engine's own 24 KiB response
+   budget paginates below the shared cap). The session tool-execution route reads it for the
+   `knowledge` name; the dispatch arm keeps serving the model path (projection). Pin:
+   `tests/knowledge.rs::the_manual_channel_answers_the_full_engine_result_not_the_projection`.
+10. **Server help text truthed** (W13): `--database-root` now describes the v2 layout
+    (`index.json` header, per-session `session.json` + `threads/` + `events.jsonl`, `agents.json`).
+11. **Per-round compaction trigger — ASSESSED, NOT IMPLEMENTED**: the `turn.before` round lives
+    at the RUN boundary structurally — the pump (`store/turns.rs` `pump_loop`) owns the decision
+    channel (`TurnDecision` stop/pause/replace) and the `StoreTurnControls` transcript-replace
+    contract, while the executor (`turn.rs` `loop_body`) owns the model loop and carries only the
+    `has`-guarded bus for announces. Per-round firing needs `TurnInput` to carry a round seam
+    (controls + decision + replace semantics) — a turn.rs restructure, not a pump-side iteration
+    change. The README deviation-16 row already states the divergence.
+12. **Digest-skip gate — ASSESSED, NOT IMPLEMENTED**: TS's skip carries a witness-channel design
+    this crate's free-function commit shape has no home for: per-writer stamp state
+    (`path -> {digest, size, mtimeMs}`), a sha256 dependency the graph does not carry, and
+    load-priming from the read path. The divergence is already stated precisely at
+    `src/persistence.rs:54-58`; the follow-up is a writer-scoped stamp cache + the hash dep +
+    priming in `read_harness_database`, gating `write_file_atomic` per shard.
+13. **`turn.after` ladder reset pinned** (W12b): `tests/context_compaction_machine.rs::the_tool_free_answer_resets_the_overflow_ladder`
+    — arm rung 1, armed pass, tool-free answer, next refusal arms rung 1 AGAIN (the reset leg
+    itself, not the gate's clear).
+14. **Threadless+branch-only attribution pinned** (W8b):
+    `tests/thread_write_doors.rs::a_threadless_branch_sender_attributes_by_branch_alone` —
+    `from agent "instruct" (branch branch-1):` with no thread parenthesis.
+15. **`resolve_thread` creation leg fixed** (W13b residual): the leg minted `thread-<n>` and
+    passed `agent:<name>` as the LABEL — wrong for its one live caller (the delegation host's
+    agent-default resolution, `harness.ts:18822-18841`: the child RE-ENTERS the
+    `agent:<name>` conversation). It now materializes through `ensure_agent_thread` (the seed's
+    own materializer: id verbatim, allocator label), keeping the resolver's 429 cap refusal.
+    UPDATED PIN: `tests/delegate.rs::a_threadless_caller_reenters_the_targets_default_conversation`
+    (was `thread-` prefix + `agent:general` label; now `agent:general` + `GL1`).
+16. **Flaky wall-clock pin fixed** (W13): `sleep_refuses_what_the_schema_refuses...` no longer
+    asserts `duration_ms == 0` (the registry stamps the wall-clock span — load-dependent); it
+    pins the failure's SHAPE (same sentence in `content` and `error`, no media).
+
+### Verification (run after the last edit, from `packages/typecrate/harness`)
+
+`cargo fmt -- --check` clean; `cargo clippy --all-targets -- -D warnings` clean; `cargo test`:
+46 suites, 1230 passed, 0 failed, 2 ignored — the two pre-existing `#[ignore]`s (the
+requires-Chromium probe in `browser_engine.rs`, the T18-F1 durability test's spawned child probe
+in `http_sessions.rs`), not regressions.

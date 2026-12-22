@@ -19,7 +19,7 @@
 //! keeps the minted identity for the test that pins it.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
@@ -31,11 +31,11 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
 use typecrate_harness::contract::{
-    HarnessEvent, HarnessMessage, HarnessUsage, ProviderConfig, ToolDecl, ToolDetail, ToolSummary,
-    TurnOutcome,
+    AttachmentKind, HarnessAttachment, HarnessEvent, HarnessMessage, HarnessUsage, ProviderConfig,
+    ToolDecl, ToolDetail, ToolSummary, TurnOutcome,
 };
 use typecrate_harness::ports::{
-    LedgerTool, ToolExecCtx, ToolExecOutcome, ToolLedger, ToolPolicy, ToolRuntime,
+    ActionHost, LedgerTool, ToolExecCtx, ToolExecOutcome, ToolLedger, ToolPolicy, ToolRuntime,
     ToolSessionSnapshot, TurnExecutor, TurnInput,
 };
 use typecrate_harness::turn::{self, DEFAULT_MAX_ITERATIONS, MAX_RETRIES, PRIMARY_AGENT};
@@ -487,6 +487,7 @@ fn completed(content: &str, duration_ms: u64) -> ToolExecOutcome {
         content: content.to_owned(),
         panels: None,
         media: None,
+        attachments: Vec::new(),
         error: None,
         duration_ms,
     }
@@ -499,6 +500,7 @@ fn failed(content: &str) -> ToolExecOutcome {
         content: content.to_owned(),
         panels: None,
         media: None,
+        attachments: Vec::new(),
         error: Some(content.to_owned()),
         duration_ms: 7,
     }
@@ -523,6 +525,9 @@ struct Case {
     /// The LIVE session registry a real store supplies (`TurnInput::tool_ledger`). `None` is a
     /// bare executor test whose declarations are the static `tools` list above.
     tool_ledger: Option<Arc<dyn ToolLedger>>,
+    /// The run's owner-interaction host (R1 hold tests): `None` keeps every pre-existing
+    /// test's await-free head exactly as it was.
+    action_host: Option<Arc<dyn ActionHost>>,
 }
 
 impl Default for Case {
@@ -536,6 +541,7 @@ impl Default for Case {
             steer_on_request: None,
             max_iterations: 4,
             tool_ledger: None,
+            action_host: None,
         }
     }
 }
@@ -556,7 +562,11 @@ fn input(
         turn_id: "turn-1".to_owned(),
         index: 0,
         prompt: case.prompt.clone(),
+        append_prompt: true,
         thread_id: "thread-1".to_owned(),
+        agent: Default::default(),
+        agent_runs: None,
+        agent_ledger: None,
         system_instruction: case.system.clone(),
         transcript: case.transcript.clone(),
         tools: case.tools.clone(),
@@ -579,14 +589,21 @@ fn input(
                 .push(event);
         }),
         tool_runtime: runtime,
-        action_host: None,
+        action_host: case.action_host.clone(),
         task_host: None,
+        browser_host: None,
         // A bare executor test has no session registry, so `toolList`/`toolManage` answer from the
         // static catalogue alone and the declarations fall back to `case.tools`. The live-registry
         // tests below set this field explicitly.
         tool_ledger: case.tool_ledger.clone(),
         tool_discovery: None,
         max_iterations: case.max_iterations,
+        // W5b-i: the bare-executor posture builds its OWN board (a real store shares one
+        // per store); no session bus, so every hook site stays silent.
+        scheduler: typecrate_harness::scheduler::RunBoard::new(),
+        plugin_bus: None,
+        delegation: None,
+        run_seed: None,
     }
 }
 
@@ -758,13 +775,16 @@ async fn a_text_answer_streams_then_done_with_no_commit_boundary() {
             }),
             error: None,
             cancelled: false,
+            // W12a PIN UPDATE: every canonical creation point mints a `messageId` now
+            // (`core/message-id.ts` `assignMessageId`) - the prompt is msg-1, the answer msg-2.
+            // The flags stay unflagged: only `false` is stored, and nothing writes one here.
             messages: vec![
                 HarnessMessage::User {
                     content: "What is 2 + 2?".to_owned(),
                     attachments: vec![],
 
                     included: None,
-                    message_id: None,
+                    message_id: Some("msg-1".to_owned()),
                 },
                 HarnessMessage::Assistant {
                     content: "Four.".to_owned(),
@@ -773,7 +793,7 @@ async fn a_text_answer_streams_then_done_with_no_commit_boundary() {
 
                     included: None,
                     reasoning_included: None,
-                    message_id: None,
+                    message_id: Some("msg-2".to_owned()),
                 },
             ],
             stop_reason: Some("stop".to_owned()),
@@ -833,6 +853,18 @@ async fn a_tool_round_anchors_its_commit_and_the_next_request_carries_the_answer
                 "call": {"id": "call-1", "name": "timeNow", "arguments": "{\"timezone\":\"UTC\"}"},
                 "thread": {"id": "<invocation>"},
             }),
+            // W5b-i PIN UPDATE: the boundary now precedes the `tool_result` — the round's
+            // `tool_call` frames close it (`harness.ts:18274-18280`) and the result is
+            // delivered at the NEXT head drain (`deliverTask` through the mailbox,
+            // `harness.ts:18023`), the scheduler's observable order. The old pin encoded
+            // the sequential implementation (execute-then-commit), not the contract.
+            json!({
+                "type": "attempt_commit",
+                "agent": "primary",
+                "attempt": 1,
+                "maxAttempts": MAX_RETRIES + 1,
+                "thread": {"id": "<invocation>"},
+            }),
             json!({
                 "type": "tool_result",
                 "agent": "primary",
@@ -842,13 +874,6 @@ async fn a_tool_round_anchors_its_commit_and_the_next_request_carries_the_answer
                 "callId": "call-1",
                 "outcome": "completed",
                 "durationMs": 4,
-                "thread": {"id": "<invocation>"},
-            }),
-            json!({
-                "type": "attempt_commit",
-                "agent": "primary",
-                "attempt": 1,
-                "maxAttempts": MAX_RETRIES + 1,
                 "thread": {"id": "<invocation>"},
             }),
             json!({
@@ -934,6 +959,97 @@ async fn a_tool_round_anchors_its_commit_and_the_next_request_carries_the_answer
             )
             .collect::<Vec<_>>(),
         vec!["user", "assistant", "tool", "assistant"]
+    );
+}
+
+/// THE P0 DELIVERY REGRESSION (`docs/tasks/2026-11-28-screenshot-tool.md` §2): a tool outcome that
+/// carries attachments commits them on the transcript's tool message, and the NEXT provider request
+/// carries the bytes as a labelled `image_url` part. This fails on the pre-fix tree, where `turn.rs`
+/// committed `attachments: Vec::new()` and the model saw no media at all.
+///
+/// The attachment is the `screenshot` tool's exact shape (§4): empty committed content, one PNG-kind
+/// attachment whose `data` is canonical base64 of the eight PNG magic bytes (the wire-stage
+/// validator checks the magic signature against the MIME, so the fixture is a real PNG header).
+#[tokio::test]
+async fn an_attachment_bearing_tool_result_reaches_the_transcript_and_the_next_request() {
+    let attachment = HarnessAttachment {
+        id: "shot-1".to_owned(),
+        kind: AttachmentKind::Image,
+        marker: "[Image 1]".to_owned(),
+        name: "shot.png".to_owned(),
+        mime: "image/png".to_owned(),
+        size: 8,
+        data: "iVBORw0KGgo=".to_owned(),
+    };
+
+    let finished = run(
+        Case {
+            tools: vec![ToolDecl {
+                name: "shot".to_owned(),
+                description: "Render a page.".to_owned(),
+                parameters: Some(json!({"type": "object", "properties": {}})),
+            }],
+            ..Case::default()
+        },
+        vec![
+            tool_turn("call-1", "shot", "{}", usage(8, 1)),
+            answered("done", usage(9, 2)),
+        ],
+        ScriptedRuntime::scripted(
+            "shot",
+            ToolExecOutcome {
+                ok: true,
+                // The image is the entire result: the committed content is EMPTY (§4).
+                content: String::new(),
+                panels: None,
+                media: None,
+                attachments: vec![attachment.clone()],
+                error: None,
+                duration_ms: 4,
+            },
+        ),
+    )
+    .await;
+
+    // The transcript carries the BYTES on the tool message - the exact attachment, and the empty
+    // content the spec pins.
+    let committed = finished
+        .outcome
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            HarnessMessage::Tool {
+                content,
+                attachments,
+                ..
+            } => Some((content, attachments)),
+            _ => None,
+        })
+        .expect("the tool round committed a tool message");
+
+    assert_eq!(committed.0, "");
+    assert_eq!(committed.1, &vec![attachment.clone()]);
+
+    // The next provider request flushed the media: a synthetic user message after the tool block
+    // whose parts carry the `image_url` with the attachment's data URL.
+    let messages = finished.requests[1]["messages"]
+        .as_array()
+        .expect("the request carries messages");
+    let synthetic = messages.last().expect("a synthetic user message");
+
+    assert_eq!(synthetic["role"], json!("user"));
+
+    let parts = synthetic["content"]
+        .as_array()
+        .expect("the media flush is multimodal parts");
+    let image = parts
+        .iter()
+        .find(|part| part["type"] == json!("image_url"))
+        .expect("the image_url part");
+
+    assert_eq!(
+        image["image_url"]["url"],
+        json!("data:image/png;base64,iVBORw0KGgo=")
     );
 }
 
@@ -1150,18 +1266,22 @@ async fn an_exhausted_tool_loop_answers_with_the_documented_sentence() {
     )
     .await;
 
+    // W5b-i PIN UPDATE: each round's boundary now precedes its `tool_result` (the
+    // scheduler delivers at the next head drain — the same re-order the single-round pin
+    // above records), and the LAST round's `tool_result` still precedes the exhaustion
+    // error because the head drains deliveries BEFORE the budget check.
     assert_eq!(
         types(&finished.events),
         vec![
             "start",
             "usage",
             "tool_call",
-            "tool_result",
             "attempt_commit",
+            "tool_result",
             "usage",
             "tool_call",
-            "tool_result",
             "attempt_commit",
+            "tool_result",
             "error",
         ],
         "two rounds, then the loop gives up. `usage` rides the request, so it always precedes the \
@@ -1259,6 +1379,100 @@ async fn a_cancelled_run_reports_no_error_and_keeps_the_original_transcript() {
         "cancellation is a control outcome: the conversation stays exactly as it was"
     );
     assert!(runtime.calls().is_empty(), "no tool ran for an aborted run");
+}
+
+/// The R1 hold double: the loop head's predicate is the only thing under test — no store, no
+/// ledger, the flag IS the bookkeeping.
+struct HoldHost {
+    open: AtomicBool,
+}
+
+impl ActionHost for HoldHost {
+    fn request(&self, _request: Value) -> BoxFuture<'static, Result<Value, String>> {
+        Box::pin(async { Ok(json!({"answeredBy": "owner"})) })
+    }
+
+    fn owns_unsettled_question(&self, _turn_id: &str) -> bool {
+        self.open.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn the_loop_head_holds_a_run_that_owns_an_unsettled_question() {
+    // R1 (harness.ts:17389-17424, the head seat at :17939-17965): a run owning an unsettled
+    // question asks its model NOTHING until the question settles, and the hold sits at the
+    // loop head so a soft wake between the two parks cannot re-prompt with a pending
+    // placeholder. The double holds the question open from BEFORE the first request: the run
+    // must park without ever reaching the provider, and the cancellation re-check must end
+    // the wait without spending one (the R10 boundary inside the guard).
+    let host = Arc::new(HoldHost {
+        open: AtomicBool::new(true),
+    }) as Arc<dyn ActionHost>;
+    let case = Case {
+        action_host: Some(host),
+        ..Case::default()
+    };
+
+    let (base, provider_state) = provider(vec![answered("never asked", usage(10, 2))]).await;
+    let signal = CancellationToken::new();
+    let events: Arc<Mutex<Vec<HarnessEvent>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let run = tokio::spawn(turn::AgentExecutor::new().run(input(
+        &case,
+        &base,
+        ScriptedRuntime::answering("unused"),
+        signal.clone(),
+        Arc::clone(&events),
+        None,
+    )));
+
+    // The head parks BEFORE the first request: give it a generous window, then read the
+    // provider's own ledger.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        provider_state
+            .seen
+            .lock()
+            .expect("the request lock is uncontended")
+            .is_empty(),
+        "the hold parks the run before its first provider request"
+    );
+
+    // The cancellation re-check ends the wait: a cancelled run spends no request (R10).
+    signal.cancel();
+
+    let outcome = run.await.expect("the run's task");
+    assert!(outcome.cancelled);
+    assert!(
+        provider_state
+            .seen
+            .lock()
+            .expect("the request lock is uncontended")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn an_await_free_head_stays_await_free_when_no_question_is_open() {
+    // The predicate guard's other leg (harness.ts:17948-17954): an UNANSWERED-QUESTION-FREE
+    // round must stay await-free — with the host present but the question closed, the run
+    // takes its ordinary first turn with no scheduling change.
+    let host = Arc::new(HoldHost {
+        open: AtomicBool::new(false),
+    }) as Arc<dyn ActionHost>;
+
+    let finished = run(
+        Case {
+            action_host: Some(host),
+            ..Case::default()
+        },
+        vec![answered("Four.", usage(10, 2))],
+        ScriptedRuntime::answering("unused"),
+    )
+    .await;
+
+    assert!(!finished.outcome.cancelled);
+    assert_eq!(finished.requests.len(), 1);
 }
 
 #[tokio::test]
@@ -1550,6 +1764,8 @@ async fn a_recorded_transcript_continues_the_conversation() {
     // Two recorded entries, the new prompt, and the answer.
     assert_eq!(returned.len(), 4);
     assert_eq!(&finished.outcome.messages[..2], &history[..]);
+    // W12a PIN UPDATE: the prompt minted against the id-less seed it entered, so it is msg-1
+    // (the seed itself is a bare-executor fixture the store's restore backfill would mint).
     assert_eq!(
         finished.outcome.messages[2],
         HarnessMessage::User {
@@ -1557,7 +1773,7 @@ async fn a_recorded_transcript_continues_the_conversation() {
             attachments: vec![],
 
             included: None,
-            message_id: None,
+            message_id: Some("msg-1".to_owned()),
         }
     );
 }

@@ -37,6 +37,19 @@
 //! two writers differ only in where `type`/`v` sit - a client that diffs a TS-written journal
 //! against a Rust-written one must see nothing.
 //!
+//! THE THIRD LINE KIND - `rollback` (`journal.ts:130-171`, F4)
+//! ----------------------------------------------------------
+//! One ROLLBACK line is the durable witness of an ABANDONED attempt: the events a resume spliced
+//! out of a turn, including that attempt's terminal `error` frame. It is EVIDENCE, never a step -
+//! the restore merge ignores it, so a rolled-back attempt is preserved without ever being
+//! re-projected, and it never joins the per-turn index sequence. Unlike the event lines, its key
+//! order is the SAME in both writers (`type`/`v` FIRST: `appendRollback` spreads the record after
+//! its stamps, and `rewriteLine`'s rollback branch restamps them first):
+//!
+//! ```text
+//! {"type":"rollback","v":1,"turnId":"<id>","at":<ms>,"boundary":<n>,"reason":"<why>","events":[...]}
+//! ```
+//!
 //! THE POSITION IS THE TURN'S, NOT THE FILE'S (`journal.ts:99-106`, `sessions.ts:7930-7961`)
 //! -----------------------------------------------------------------------------------------
 //! `turnId` + `index` are the turn's append-only position - the SAME address a display step id
@@ -192,10 +205,10 @@ fn event_payload(event: &HarnessEvent) -> Value {
     serde_json::to_value(event).unwrap_or(Value::Null)
 }
 
-/// One recorded event, in the shape the reader hands the caller (`journal.ts:96-103`).
+/// One recorded event, in the shape the reader hands the caller (`journal.ts:121-128`).
 ///
 /// `event` stays an untyped [`Value`]: TS's reader validates only that `event` is an object with a
-/// string `type` (`:207-210`), so an event this build cannot deserialize is still a readable record
+/// string `type` (`:326`), so an event this build cannot deserialize is still a readable record
 /// (a forward-compatible log), and refusing it here would be a divergence.
 /// [`JournalEventRecord::event_typed`] is the seam that asks for the typed form.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -232,7 +245,144 @@ impl JournalEventRecord {
     }
 }
 
-/// One parsed header line (`journal.ts:86-92`).
+/// One ROLLBACK entry: the index an event held in the abandoned attempt's event list, its own
+/// timestamp, and the event verbatim (`journal.ts:151-156` `JournalRollbackEntry`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalRollbackEntry {
+    /// The index this event held in the abandoned attempt's event list.
+    pub index: u64,
+    /// The entry's own timestamp (`droppedTimes?.[index] ?? at`, `sessions.ts:7251`).
+    pub at: u64,
+    /// The event payload, verbatim - the same untyped reading as an event line's.
+    pub event: Value,
+}
+
+/// One ROLLBACK line - the durable witness of an abandoned attempt (`journal.ts:158-171`
+/// `JournalRollbackRecord`).
+///
+/// WHY IT EXISTS. `requeueTurnInPlace` rolls a failed/stopped attempt out of its turn record by
+/// splicing every event after the last `attempt_commit` and then compacting the log. Compacting
+/// those indices used to mean the abandoned attempt left NO trace at all: its streamed bytes and
+/// (the part that made the live dump undebuggable) its terminal `error` frame were both gone.
+/// This record is written BEFORE the truncation, so the evidence survives the very operation that
+/// resumed the turn.
+///
+/// WHY IT IS ITS OWN RECORD TYPE AND NOT EXTRA EVENT LINES. The journal addresses a display step
+/// by `(turnId, index)`, and the resumed attempt re-uses the same turn id and re-numbers from 0,
+/// so the abandoned attempt's lines can live under one key: they would either collide with the new
+/// attempt's indices or trip the reader's per-turn gap check. A separate record type keeps the
+/// per-turn sequence contiguous, and the restore merge simply never folds it - this is DURABILITY,
+/// not re-folding: the rolled-back events are still not projected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalRollbackRecord {
+    /// The turn whose attempt was abandoned.
+    pub turn_id: String,
+    /// When the abandonment was recorded.
+    pub at: u64,
+    /// Where the abandoned tail began: the index of the last kept `attempt_commit`, or -1 when
+    /// the attempt committed nothing and its whole event list was dropped.
+    pub boundary: i64,
+    /// Why the attempt was abandoned, in the server's own words. Optional because an older
+    /// writer may not have one.
+    pub reason: Option<String>,
+    /// The dropped tail, in order, INCLUDING its terminal `error` frame.
+    pub events: Vec<JournalRollbackEntry>,
+}
+
+impl JournalRollbackRecord {
+    /// The value form of the record's own fields (no `type`/`v` stamps) - the shape
+    /// `appendRollback`'s caller supplies and `rewrite` re-emits.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        let mut record = json!({
+            "turnId": self.turn_id,
+            "at": self.at,
+            "boundary": self.boundary,
+        });
+
+        if let Some(reason) = &self.reason {
+            record["reason"] = json!(reason);
+        }
+
+        record["events"] = Value::Array(
+            self.events
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "index": entry.index,
+                        "at": entry.at,
+                        "event": entry.event,
+                    })
+                })
+                .collect(),
+        );
+
+        record
+    }
+}
+
+/// The one ROLLBACK line, in the ONE key order both writers produce
+/// (`journalLine({ type: 'rollback', v, ...record })` at `journal.ts:555`, and the explicit
+/// `rewriteLine` branch at `:256-265` - both spell `type`, `v`, `turnId`, `at`, `boundary`,
+/// `reason?`, `events` in that order, because the record the store builds carries its fields in
+/// exactly that order: `sessions.ts:7258-7264`). Unlike the EVENT lines, append and rewrite do
+/// NOT differ in key order for a rollback: the rewrite branch restamps `type`/`v` FIRST.
+#[must_use]
+pub fn journal_rollback_line(record: &JournalRollbackRecord) -> Value {
+    let mut line = json!({
+        "type": "rollback",
+        "v": HARNESS_JOURNAL_VERSION,
+        "turnId": record.turn_id,
+        "at": record.at,
+        "boundary": record.boundary,
+    });
+
+    if let Some(reason) = &record.reason {
+        line["reason"] = json!(reason);
+    }
+
+    line["events"] = Value::Array(
+        record
+            .events
+            .iter()
+            .map(|entry| {
+                json!({
+                    "index": entry.index,
+                    "at": entry.at,
+                    "event": entry.event,
+                })
+            })
+            .collect(),
+    );
+
+    line
+}
+
+/// What `rewrite` may publish: every record kind except the header, which it stamps itself
+/// (`journal.ts:175-193`). A compaction re-emits the session's ROLLBACK lines alongside the live
+/// event records, each with its OWN kind - the old code forced `'event'` on every line, which
+/// would have rewritten a rollback line into a bogus step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JournalRewriteRecord {
+    /// One event record (re-emitted with `type`/`v` LAST - [`journal_compacted_line`]).
+    Event(JournalEventRecord),
+    /// One rollback record (re-emitted with `type`/`v` FIRST - [`journal_rollback_line`]).
+    Rollback(JournalRollbackRecord),
+}
+
+impl From<JournalEventRecord> for JournalRewriteRecord {
+    fn from(record: JournalEventRecord) -> Self {
+        Self::Event(record)
+    }
+}
+
+impl From<JournalRollbackRecord> for JournalRewriteRecord {
+    fn from(record: JournalRollbackRecord) -> Self {
+        Self::Rollback(record)
+    }
+}
+
+/// One parsed header line (`journal.ts:111-116`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JournalHeaderRecord {
     /// The session the journal belongs to; the reader never cross-checks it against the directory
@@ -272,16 +422,22 @@ pub struct JournalProblem {
     pub tail: bool,
 }
 
-/// The whole read (`journal.ts:123-137` `JournalReadResult`).
+/// The whole read (`journal.ts:206-225` `JournalReadResult`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JournalReadResult {
     /// Event records in file order; gaps and problems are preserved for the caller to merge.
     pub events: Vec<JournalEventRecord>,
+    /// F4: rollback lines in file order (`journal.ts:209-213`). They are DELIBERATELY separate
+    /// from `events`: the restore merge folds `events` onto turn records by index, and an
+    /// abandoned attempt's tail must not be re-projected.
+    pub rollbacks: Vec<JournalRollbackRecord>,
     /// The header line, when the file has one (`header?`).
     pub header: Option<JournalHeaderRecord>,
     /// Every structural problem, in line order.
     pub problems: Vec<JournalProblem>,
-    /// True when the file exists but holds nothing but the header (`empty`).
+    /// True when the file exists but holds nothing but the header (`empty`). "Nothing but the
+    /// header" accounts for a rollback line too (`journal.ts:711-713`): a journal holding only
+    /// the evidence of an abandoned attempt is NOT an empty log.
     pub empty: bool,
     /// True when there is no journal at all - a database written before the journal existed, whose
     /// events the caller folds out of `turns[].events` instead (`missing`).
@@ -472,6 +628,51 @@ impl HarnessJournal {
         }
     }
 
+    /// Appends one ROLLBACK line (`journal.ts:546-556` `appendRollback`): same best-effort
+    /// contract as [`HarnessJournal::append`] - a full disk must never change a run's outcome,
+    /// and `error`/`failures` are how the store reports the loss - but written ONCE per
+    /// abandonment, BEFORE the events it preserves are spliced out of the turn record.
+    ///
+    /// # Errors
+    ///
+    /// [`ApiError::internal`] naming the file when the write or the fence fails.
+    pub fn append_rollback(
+        &mut self,
+        record: &JournalRollbackRecord,
+        durable: bool,
+    ) -> Result<(), ApiError> {
+        self.ensure_open()?;
+
+        let line = journal_line(&journal_rollback_line(record));
+
+        match self.write_bytes(line.as_bytes()) {
+            Ok(()) => {
+                self.size += u64::try_from(line.len()).unwrap_or(line.len() as u64);
+
+                let fenced = if durable { self.fsync() } else { Ok(()) };
+
+                match fenced {
+                    Ok(()) => {
+                        self.last_error = None;
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.note_failure(&error);
+                        self.close_handle();
+
+                        Err(journal_error(&self.file, &error))
+                    }
+                }
+            }
+            Err(error) => {
+                self.note_failure(&error);
+                self.close_handle();
+
+                Err(journal_error(&self.file, &error))
+            }
+        }
+    }
+
     /// fsyncs the tail (`journal.ts:315-326` `flush`). Called at turn-terminal and at every
     /// checkpoint, i.e. exactly where the existing code already treats durability as load-bearing.
     ///
@@ -511,16 +712,18 @@ impl HarnessJournal {
     /// Replaces the whole log with `records` through an atomic tmp + rename (`journal.ts:439-487`
     /// `rewrite`, the checkpoint's fsync-then-rename rule).
     ///
-    /// GAP-PRESERVING: each record keeps its own `turnId`/`index`/`at` verbatim - a compaction must
-    /// not invent new facts about events it did not change, and a hole in the sequence is the caller's
-    /// corruption report to keep (`tests/data_plane.rs` pins the re-read problem
-    /// `turn turn-a expected event index 1, found 2`). The HEADER is fresh (`createdAt` is
-    /// `Date.now()` again), which is what TS's `rewrite` does.
+    /// The payload carries BOTH record kinds (`journal.ts:719-730`): a compaction re-emits the
+    /// session's ROLLBACK lines alongside the live event records, each with its OWN kind. Each
+    /// record keeps its own `turnId`/`index`/`at` verbatim - a compaction must not invent new
+    /// facts about events it did not change, and a hole in the sequence is the caller's corruption
+    /// report to keep (`tests/data_plane.rs` pins the re-read problem `turn turn-a expected event
+    /// index 1, found 2`). The HEADER is fresh (`createdAt` is `Date.now()` again), which is what
+    /// TS's `rewrite` does.
     ///
     /// # Errors
     ///
     /// [`ApiError::internal`] naming the file when the staging write, the fence, or the rename fails.
-    pub fn rewrite(&mut self, records: &[JournalEventRecord]) -> Result<(), ApiError> {
+    pub fn rewrite(&mut self, records: &[JournalRewriteRecord]) -> Result<(), ApiError> {
         self.ensure_open()?;
 
         // The worker must not hold the file the rename replaces (`:443`).
@@ -776,23 +979,27 @@ impl HarnessJournal {
     }
 }
 
-/// The whole rewritten payload: one fresh header line plus every record in the compaction's key
-/// order (`journal.ts:448-455`).
+/// The whole rewritten payload: one fresh header line plus every record in its writer's key order
+/// (`journal.ts:448-465` `rewriteLine`'s explicit per-kind branch).
 #[must_use]
-fn rewrite_payload(session_id: &str, records: &[JournalEventRecord]) -> String {
+fn rewrite_payload(session_id: &str, records: &[JournalRewriteRecord]) -> String {
     let mut payload = journal_line(&journal_header(session_id, events::now_millis()));
 
     for record in records {
-        payload.push_str(&journal_line(&journal_compacted_line(record)));
+        payload.push_str(&journal_line(&match record {
+            JournalRewriteRecord::Event(record) => journal_compacted_line(record),
+            JournalRewriteRecord::Rollback(record) => journal_rollback_line(record),
+        }));
     }
 
     payload
 }
 
-/// One parsed journal line (`journal.ts:162-225` `parseLine`'s discriminated result).
+/// One parsed journal line (`journal.ts:281-409` `parseLine`'s discriminated result).
 enum ParsedLine {
     Header(JournalHeaderRecord),
     Event(JournalEventRecord),
+    Rollback(JournalRollbackRecord),
 }
 
 /// Reads and validates one journal file, implementing `journal.ts:328-434` line for line.
@@ -806,9 +1013,10 @@ fn scan_file(file: &Path) -> JournalReadResult {
     let text = match fs::read_to_string(file) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // `{ events: [], problems: [], empty: true, missing: true, truncatedTail: false }`.
+            // `{ events: [], rollbacks: [], problems: [], empty: true, missing: true, truncatedTail: false }`.
             return JournalReadResult {
                 events: Vec::new(),
+                rollbacks: Vec::new(),
                 header: None,
                 problems: Vec::new(),
                 empty: true,
@@ -821,6 +1029,7 @@ fn scan_file(file: &Path) -> JournalReadResult {
 
             return JournalReadResult {
                 events: Vec::new(),
+                rollbacks: Vec::new(),
                 header: None,
                 problems: vec![JournalProblem {
                     line: 0,
@@ -836,6 +1045,7 @@ fn scan_file(file: &Path) -> JournalReadResult {
     };
 
     let mut events: Vec<JournalEventRecord> = Vec::new();
+    let mut rollbacks: Vec<JournalRollbackRecord> = Vec::new();
     let mut problems: Vec<JournalProblem> = Vec::new();
     let mut header: Option<JournalHeaderRecord> = None;
 
@@ -907,6 +1117,23 @@ fn scan_file(file: &Path) -> JournalReadResult {
 
                 header = Some(record);
             }
+            ParsedLine::Rollback(record) => {
+                // F4: a rollback line is EVIDENCE, not a step. It never joins the per-turn index
+                // sequence (its indices belong to an attempt that no longer exists) and it is never
+                // folded onto a turn record, so it cannot create a gap report and cannot resurrect
+                // a rolled-back step on the next start (`journal.ts:671-682`). A log whose first
+                // line is a rollback still says so (`:676-678`), and the record is kept either way.
+                if header.is_none() {
+                    problems.push(JournalProblem {
+                        line: number,
+                        kind: JournalProblemKind::Shape,
+                        reason: "rollback before header".to_string(),
+                        tail: false,
+                    });
+                }
+
+                rollbacks.push(record);
+            }
             ParsedLine::Event(record) => {
                 // The event still stands - the reader's job is to report, not to repair - but a log
                 // whose first line is an event is a stray file, and that has to be said (`:404-406`).
@@ -944,12 +1171,14 @@ fn scan_file(file: &Path) -> JournalReadResult {
         }
     }
 
-    // Field order of the initializer matters to the borrow checker: `empty` reads `events`, so it is
-    // computed before `events` moves into the result (`empty: events.length === 0`, `:430`).
-    let empty = events.is_empty();
+    // Field order of the initializer matters to the borrow checker: `empty` reads `events` and
+    // `rollbacks`, so it is computed before both move into the result (`empty: events.length === 0
+    // && rollbacks.length === 0`, `journal.ts:711-713`).
+    let empty = events.is_empty() && rollbacks.is_empty();
 
     JournalReadResult {
         events,
+        rollbacks,
         header,
         problems,
         empty,
@@ -1044,7 +1273,90 @@ fn parse_line(line: &str) -> Result<ParsedLine, String> {
                 event,
             }))
         }
-        // `unknown journal record type ${JSON.stringify(type)}` (`:223`).
+        Some("rollback") => {
+            // `journal.ts:343-406`, validation in the reference's order. `at` reads with the same
+            // port rule an event line's does (`as_u64`: integral and non-negative); `boundary` is
+            // the one SIGNED field in the format (-1 is the honest "committed nothing"), and an
+            // entry's `index` is non-negative like an event's.
+            let turn_id = match object.get("turnId") {
+                Some(Value::String(id)) if !id.is_empty() => id.clone(),
+                _ => return Err("rollback turnId is missing".to_string()),
+            };
+
+            let at = match object.get("at").and_then(Value::as_u64) {
+                Some(at) => at,
+                None => return Err("rollback at is missing".to_string()),
+            };
+
+            let boundary = match object.get("boundary").and_then(Value::as_i64) {
+                Some(boundary) if boundary >= -1 => boundary,
+                _ => return Err("rollback boundary is missing or not an integer >= -1".to_string()),
+            };
+
+            let reason = match object.get("reason") {
+                Some(value) if !value.is_null() => match value.as_str() {
+                    Some(reason) => Some(reason.to_string()),
+                    None => return Err("rollback reason is not a string".to_string()),
+                },
+                _ => None,
+            };
+
+            let Some(entries) = object.get("events").and_then(Value::as_array) else {
+                return Err("rollback events is missing or not an array".to_string());
+            };
+
+            let mut events: Vec<JournalRollbackEntry> = Vec::with_capacity(entries.len());
+
+            for entry in entries {
+                let Some(entry) = entry.as_object() else {
+                    return Err("rollback event entry is not a JSON object".to_string());
+                };
+
+                let index = match entry.get("index").and_then(Value::as_u64) {
+                    Some(index) => index,
+                    None => {
+                        return Err(
+                            "rollback event index is missing or not a non-negative integer"
+                                .to_string(),
+                        );
+                    }
+                };
+
+                let at = match entry.get("at").and_then(Value::as_u64) {
+                    Some(at) => at,
+                    None => return Err("rollback event at is missing".to_string()),
+                };
+
+                // Same rule as an event line: a null event would fold as a phantom step, and a
+                // rollback entry with no readable type is not an event we can show an operator.
+                let event_is_valid = entry
+                    .get("event")
+                    .and_then(Value::as_object)
+                    .is_some_and(|payload| payload.get("type").is_some_and(Value::is_string));
+
+                if !event_is_valid {
+                    return Err("rollback event payload is missing".to_string());
+                }
+
+                events.push(JournalRollbackEntry {
+                    index,
+                    at,
+                    event: entry
+                        .get("event")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
+                });
+            }
+
+            Ok(ParsedLine::Rollback(JournalRollbackRecord {
+                turn_id,
+                at,
+                boundary,
+                reason,
+                events,
+            }))
+        }
+        // `unknown journal record type ${JSON.stringify(type)}` (`:408`).
         _ => Err(format!(
             "unknown journal record type {}",
             shown(object.get("type"))

@@ -201,9 +201,71 @@ impl SessionState {
         record
     }
 
+    /// Mints the BRANCH thread row a `threadFork` broaches (W7b, TS's `branchThreadOf` +
+    /// `createBranchRecord`'s row): the id is the `branch-N` string (the process mint, NOT a
+    /// `thread-N` ordinal), the origin is `agent`, the status is `running` (the row a running
+    /// branch shows in the roster — W8's `threadList` reads it as a `branch-N` row you may
+    /// read but never post into), the owner linkage is the requester's conversation, and the
+    /// messages are the MATERIALIZED clone (`core/branch.ts` `materializeBranchHistory`).
+    ///
+    /// EPHEMERAL: the id joins [`SessionState::branch_threads`], which is what the durable
+    /// writer filters (`write_core_into`) and what `detach_thread` drops with the row. The
+    /// transcript revision starts at `None` like every fresh row.
+    pub fn create_branch_thread(
+        &mut self,
+        branch_id: &str,
+        agent: &str,
+        owner_thread_id: Option<&str>,
+        label: Option<&str>,
+        messages: Vec<crate::contract::HarnessMessage>,
+    ) -> HarnessThreadRecord {
+        self.thread_seq += 1;
+
+        let sequence = self.thread_seq;
+        let label = label
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.labels.next(agent));
+
+        // A caller-supplied label still reserves its ordinal (`create_thread`'s rule).
+        self.labels.reserve(&label);
+        self.thread_labels
+            .insert(branch_id.to_owned(), label.clone());
+
+        let record = HarnessThreadRecord {
+            id: branch_id.to_owned(),
+            agent: agent.to_owned(),
+            origin: origin_status(ThreadOrigin::Agent).to_owned(),
+            // W8 vocabulary unification: the row's `branchId` key declares what its `branch-N`
+            // id shape only suggests (TS `threadRecordOfBranch`), so the two carriers of the
+            // branch fact - this field and [`SessionState::branch_threads`] - can never disagree.
+            branch_id: Some(branch_id.to_owned()),
+            status: lifecycle_status(ThreadLifecycle::Running).to_owned(),
+            sequence,
+            owner_thread_id: owner_thread_id.map(str::to_owned),
+            label: Some(label),
+            messages,
+            transcript_revision: None,
+            ..Default::default()
+        };
+
+        self.threads.insert(record.id.clone(), record.clone());
+        self.thread_order.push(record.id.clone());
+        self.lanes
+            .entry(record.id.clone())
+            .or_insert_with(|| store::ThreadLane {
+                thread_id: record.id.clone(),
+                active_turn: None,
+                queue: Vec::new(),
+                pumping: false,
+                stop_requested: false,
+            });
+        self.branch_threads.insert(record.id.clone());
+
+        record
+    }
+
     /// The conversation a task lands in (`sessions.ts:5890 ensureThreadFor`): the one the client named, or
     /// this session's default conversation for `agent`, created on first use.
-    ///
     /// `Err(unknown_thread)` only for a name the client INVENTED; the default conversation is named
     /// `agent:<name>`, which is why a session that never created one still accepts work.
     pub fn resolve_thread(
@@ -227,16 +289,97 @@ impl SessionState {
             return Ok(default_id);
         }
 
-        if self.threads.len() >= MAX_THREADS {
+        // Live rows only (`engine/harness.ts:8047-8050`): a soft-deleted row holds no slot.
+        let live = self
+            .threads
+            .values()
+            .filter(|thread| thread.inactive != Some(true))
+            .count();
+
+        if live >= MAX_THREADS {
             // The submit-side refusal: this is the conversation a TASK is trying to land in, so the
             // code is the submit route's 429 with the wrapped remedy, not the roster route's 500.
-            // Unreachable today (`resolve_thread` has no callers); see [`thread_cap_submit_error`].
-            return Err(thread_cap_submit_error(self.threads.len()));
+            return Err(thread_cap_submit_error(live));
         }
 
-        let record = self.create_thread(agent, ThreadOrigin::Agent, None, Some(&default_id));
+        // THE CREATION LEG (T28/W14a): the default conversation materializes with its OWN id
+        // verbatim — [`SessionState::ensure_agent_thread`], the same materializer the session
+        // seed rides. The leg used to go through `create_thread`, which mints a `thread-<n>` id
+        // and reads `Some(&default_id)` as the LABEL: a delegated child of an agent-default
+        // caller (the one live caller — `run_child`'s resolution leg, `turns.rs`) then landed on
+        // an ordinal row LABELED `agent:<name>` instead of re-entering the `agent:<name>`
+        // conversation TS states (`harness.ts:18822-18841`). The cap refusal above stays this
+        // resolver's own (the 429 sentence); `ensure_agent_thread`'s debug assert agrees with it.
+        Ok(self.ensure_agent_thread(agent))
+    }
 
-        Ok(record.id)
+    /// The DEFAULT conversation `agent:<name>`, MATERIALIZED ON FIRST USE with that id verbatim.
+    ///
+    /// TS's harness keeps one per configured agent on a freshly built harness (`harness.ts`'s
+    /// `threads()` note - the row `api.ts:3402-3406`'s seed targets "exists on every session this
+    /// route can create"); this crate materializes it the first time a route needs it, which today
+    /// is the session-create seed (`api/sessions.rs`). The row is the agent-origin default: id
+    /// `agent:<name>`, the label allocator's name for the agent, an empty transcript, and a
+    /// `None` transcript revision ("never written", the same spelling a fresh row carries).
+    ///
+    /// NOT the same shape as [`SessionState::resolve_thread`]'s creation leg since T28/W14a:
+    /// that leg now MATERIALIZES through here too (its `thread-<n>`-minting creation leg was
+    /// the latent inconsistency the delegation host exposed — a child of an agent-default
+    /// caller landed on an ordinal row labeled `agent:<name>` instead of the
+    /// `agent:<name>` conversation), so both legs spell the default with its id verbatim and
+    /// the label allocator's name for the agent.
+    pub fn ensure_agent_thread(&mut self, agent: &str) -> String {
+        let default_id = format!("agent:{agent}");
+
+        if self.threads.contains_key(&default_id) {
+            return default_id;
+        }
+
+        // The same live-row ceiling `resolve_thread` states: a hand-built default still counts.
+        let live = self
+            .threads
+            .values()
+            .filter(|thread| thread.inactive != Some(true))
+            .count();
+
+        debug_assert!(
+            live < MAX_THREADS,
+            "the seed runs on a session below the ceiling"
+        );
+
+        let label = self.labels.next(agent);
+
+        // A caller-supplied label still has to reserve its ordinal (`create_thread`'s rule).
+        self.labels.reserve(&label);
+        self.thread_labels.insert(default_id.clone(), label.clone());
+
+        let record = HarnessThreadRecord {
+            id: default_id.clone(),
+            agent: agent.to_owned(),
+            origin: origin_status(ThreadOrigin::Agent).to_owned(),
+            status: lifecycle_status(ThreadLifecycle::Idle).to_owned(),
+            // The id is NOT an ordinal, so the sequence counter is peeked, never taken.
+            sequence: self.thread_seq,
+            owner_thread_id: None,
+            label: Some(label),
+            messages: Vec::new(),
+            transcript_revision: None,
+            ..Default::default()
+        };
+
+        self.threads.insert(record.id.clone(), record);
+        self.thread_order.push(default_id.clone());
+        self.lanes
+            .entry(default_id.clone())
+            .or_insert_with(|| store::ThreadLane {
+                thread_id: default_id.clone(),
+                active_turn: None,
+                queue: Vec::new(),
+                pumping: false,
+                stop_requested: false,
+            });
+
+        default_id
     }
 
     /// The conversation's transcript, verbatim (`api-reads.ts:490 messages`).
@@ -263,6 +406,9 @@ impl SessionState {
         self.thread_order.retain(|existing| existing != thread_id);
         self.thread_labels.remove(thread_id);
         self.invalid_threads.remove(thread_id);
+        // The ephemeral branch marker goes with the row (W7b): a purged branch leaves no
+        // marker behind for the durable writer's filter to chase.
+        self.branch_threads.remove(thread_id);
 
         if let Some(lane) = self.lanes.remove(thread_id) {
             dropped = lane.queue;
@@ -662,12 +808,21 @@ impl SessionStore {
             )));
         }
 
-        if state.threads.len() >= MAX_THREADS {
+        // The bound counts LIVE rows only (`engine/harness.ts:8047-8050` filters `inactive !==
+        // true`): W8b's soft delete MARKS instead of removing, and a marked row holds no slot —
+        // freeing it is the whole point of the release.
+        let live = state
+            .threads
+            .values()
+            .filter(|thread| thread.inactive != Some(true))
+            .count();
+
+        if live >= MAX_THREADS {
             // 500, not 409 and not 429: the reference wraps NOTHING around the kernel's refusal on
             // this route, so the throw reaches the listener's uncaught handler
             // (`handler.ts:319-320`), which is where 500 + `{error:{message}}` comes from. The
             // sentence is the runtime's own, quoted with the count this gate compared against.
-            return Err(thread_cap_roster_error(state.threads.len()));
+            return Err(thread_cap_roster_error(live));
         }
 
         let at = crate::events::now_millis();
@@ -698,9 +853,16 @@ impl SessionStore {
         state.touch_idle(at, self.config.idle_ms);
 
         let row = read::thread_row_of(state, &thread_id);
+        // `total` is the ROSTER's size, and a soft-deleted row is off the roster (the reference's
+        // `threadRoster` filters `inactive !== true`), so the figure counts live rows.
+        let total = state
+            .threads
+            .values()
+            .filter(|thread| thread.inactive != Some(true))
+            .count();
         let payload = json!({
             "thread": row,
-            "total": u64::try_from(state.threads.len()).unwrap_or(u64::MAX),
+            "total": u64::try_from(total).unwrap_or(u64::MAX),
         });
 
         let mut outcome = store::CommitOutcome::default();
@@ -730,9 +892,18 @@ impl SessionStore {
             .session(id)
             .ok_or_else(|| store::session_not_found(id))?;
 
+        // A soft-deleted row is OFF the roster (`threadRoster`, `harness.ts:8628-8631`, filters
+        // `inactive !== true`; the handle plane and this route share it): the row survives for a
+        // host read by id, and the page never names it.
         let rows: Vec<contract::ThreadSummary> = state
             .thread_ids()
             .into_iter()
+            .filter(|thread_id| {
+                state
+                    .threads
+                    .get(thread_id)
+                    .is_some_and(|thread| thread.inactive != Some(true))
+            })
             .filter_map(|thread_id| read::thread_row_of(state, &thread_id))
             .collect();
         let total = rows.len();
@@ -1108,4 +1279,1434 @@ impl crate::ports::StreamExists for SessionStore {
             .session(session_id)
             .is_some_and(|state| state.turn(turn_id).is_some())
     }
+}
+
+// ---------------------------------------------------------------------------
+// W8 — the thread RECORD VOCABULARY (`HarnessRunStopReason` + the roster/read doors)
+// ---------------------------------------------------------------------------
+//
+// TypeScript origin: `types/index.ts` `HarnessRunStopReason` (`:5062-5119`, the CLOSED ten-member
+// set), `harness.ts` `RESUMMABLE_RUN_STOP_REASONS` (`:964-977`) + `isResumableStopReason`
+// (`:981-982`), `threadFamilyOf` (`:9399+`) + `familyOfCaller` (`:9567+`), `threadRoster`
+// (`:8606-8633`), `modelThreadRosterOf` (`:8650-8677`), `branchRosterRows` + `threadRecordOfBranch`
+// (`:9649+`), and the address resolver `threadAddressOf` (`:8493+`).
+//
+// THE W8b CONTRACT (what the next wave's gates read):
+//   * `HarnessThreadRecord.stop_reason` is written by the turn loop's terminalization
+//     (`src/turn.rs` -> `AgentLedger::note_stop`), one member of [`STOP_REASONS`] per exit, and
+//     CLEARED at every run start (`AgentLedger::note_run_start`);
+//   * `HarnessThreadRecord.inactive` / `inactive_at` are FIELDS ONLY until W8b's soft-delete
+//     writer lands - the roster gate below and the read gate already read them, so W8b writes and
+//     the doors react with no further change here;
+//   * `threadSend` (W8b) resumes a `stopped` row ONLY on `Some(reason)` where
+//     [`is_resumable_stop_reason`] is true; `threadDelete` (W8b) walks descendants and marks
+//     inactive;
+//   * [`thread_family`] is the ONE lineage rule both write doors and the read gate share (TS's
+//     `threadFamilyOf`, applied in one place).
+
+/// The CLOSED run-stop vocabulary (`HarnessRunStopReason`, `types/index.ts:5062-5119`), in the
+/// reference's declaration order. Every member names a cause this harness can actually reach;
+/// a consumer branches on it without a fallback arm.
+pub const STOP_REASONS: [&str; 10] = [
+    "caller-released",
+    "user-stopped",
+    "timeout",
+    "turn-cap",
+    "budget-exhausted",
+    "api-error",
+    "retries-exhausted",
+    "provider-network",
+    "parent-closed",
+    "plugin-parked",
+];
+
+/// The RESUMABLE subset (`RESUMMABLE_RUN_STOP_REASONS`, `harness.ts:964-977`): a `stopped` row
+/// whose `stopReason` is one of these may be continued by a peer's `threadSend` (W8b's gate).
+/// Deliberately excluded: `user-stopped` (the host's intent), `plugin-parked` (the park belongs
+/// to the plugin that took it) and an ABSENT reason (unknown is not evidence of safety).
+pub const RESUMABLE_STOP_REASONS: [&str; 8] = [
+    "caller-released",
+    "timeout",
+    "turn-cap",
+    "budget-exhausted",
+    "api-error",
+    "retries-exhausted",
+    "provider-network",
+    "parent-closed",
+];
+
+/// `isResumableStopReason` (`harness.ts:981-982`): whether a `stopped` conversation may be
+/// continued by a peer's message. `None` is excluded (the closed set, stated once).
+#[must_use]
+pub fn is_resumable_stop_reason(reason: Option<&str>) -> bool {
+    reason.is_some_and(|reason| RESUMABLE_STOP_REASONS.contains(&reason))
+}
+
+/// `threadAddressOf` (`harness.ts:8493-8512`): resolve one ADDRESS to the id the roster is keyed
+/// by. An id is one map hit; otherwise the text is a LABEL, matched exactly over the live records
+/// (no case folding, no prefix); a label held by TWO conversations is refused rather than guessed
+/// (the reference's sentence, byte-for-byte), and anything else passes through unchanged so the
+/// caller's own not-found sentence names what was typed.
+///
+/// # Errors
+///
+/// The label-ambiguity refusal, verbatim.
+pub fn thread_address_of(state: &SessionState, address: &str) -> Result<String, String> {
+    let wanted = address.trim();
+
+    if state.threads.contains_key(wanted) {
+        return Ok(wanted.to_owned());
+    }
+
+    // A label scan over the live rows' labels (the reference's `threadAddressCandidates` map):
+    // `thread_labels` is id -> label, so the inverse walk collects every id holding the name.
+    let held: Vec<String> = state
+        .thread_labels
+        .iter()
+        .filter(|(_, label)| label.as_str() == wanted)
+        .map(|(id, _)| id.clone())
+        .collect();
+
+    match held.len() {
+        0 => Ok(address.to_owned()),
+        1 => Ok(held.into_iter().next().expect("one hit")),
+        _ => {
+            let mut ids = held;
+            ids.sort();
+
+            Err(format!(
+                "Thread label \"{}\" is held by {} conversations in this harness ({}); address one by its id instead.",
+                wanted,
+                ids.len(),
+                ids.join(", ")
+            ))
+        }
+    }
+}
+
+/// `threadFamilyOf` + `familyOfCaller` (`harness.ts:9339-9470`, `:9567-9572`): THE lineage rule,
+/// in the reference's five steps - the caller's own id; the ancestor chain (`ownersOf`, up the
+/// `ownerThreadId` links); the descendant subtree (downward BFS, cycle-guarded by the set itself);
+/// the DEFAULTS of the agents the family spans (plus a default first ADOPTED by a family thread -
+/// the run-start site's first-wins owner link); and the transient reply target of the run attached
+/// to the caller's conversation.
+///
+/// STEP 5's REPLY TARGET HAS NO CARRIER HERE: TS reads `state.run?.replyThreadId`, and this crate's
+/// [`ActiveRun`](crate::store::ActiveRun) records no reply thread (the reply route is W8b's
+/// `threadSend` territory). The family therefore reverts on its own terms - a stated gap, not a
+/// choice.
+///
+/// `None` when the caller resolves to NOTHING (`familyOfCaller`'s answer for an unknown id) - the
+/// roster omits `actOn` for that caller exactly like a threadless host, and the read gate reads
+/// "not in your lineage". An EMPTY caller (the store's "no conversation" spelling) is also `None`:
+/// the same host-view posture.
+#[must_use]
+pub fn thread_family(state: &SessionState, caller: &str) -> Option<Vec<String>> {
+    let caller_id = if caller.is_empty() {
+        return None;
+    } else {
+        state
+            .threads
+            .contains_key(caller)
+            .then(|| caller.to_owned())?
+    };
+
+    let mut family: Vec<String> = vec![caller_id.clone()];
+    let mut seen: Vec<String> = family.clone();
+
+    // (2) The ancestor chain, up the owner links (`ownersOf`, `:9339-9353`): a missing owner
+    // BREAKS the walk (the chain stops where the table does), exactly like the reference.
+    let mut current = state
+        .threads
+        .get(&caller_id)
+        .and_then(|thread| thread.owner_thread_id.clone());
+
+    while let Some(owner) = current {
+        if seen.contains(&owner) {
+            break;
+        }
+
+        let Some(record) = state.threads.get(&owner) else {
+            break;
+        };
+
+        seen.push(owner.clone());
+        family.push(owner.clone());
+        current = record.owner_thread_id.clone();
+    }
+
+    // (3) The descendants, walked DOWNWARD from the caller: one pass per level over the table,
+    // the `family` set is the cycle guard.
+    let mut frontier: Vec<String> = vec![caller_id];
+
+    while let Some(parent) = frontier.pop() {
+        for (id, record) in &state.threads {
+            if record.owner_thread_id.as_deref() != Some(parent.as_str()) {
+                continue;
+            }
+
+            if seen.contains(id) {
+                continue;
+            }
+
+            seen.push(id.clone());
+            family.push(id.clone());
+            frontier.push(id.clone());
+        }
+    }
+
+    // (4) The defaults of the agents this family spans, plus a default first ADOPTED by a family
+    // thread (the run-start site's first-wins owner link, read from the RECORD).
+    let mut agents: Vec<String> = Vec::new();
+
+    for id in &family {
+        if let Some(record) = state.threads.get(id)
+            && !agents.contains(&record.agent)
+        {
+            agents.push(record.agent.clone());
+        }
+    }
+
+    for (id, record) in &state.threads {
+        if record.origin == "agent" {
+            if agents.contains(&record.agent) {
+                if !seen.contains(id) {
+                    seen.push(id.clone());
+                    family.push(id.clone());
+                }
+
+                continue;
+            }
+
+            if let Some(owner) = &record.owner_thread_id
+                && seen.contains(owner)
+                && !seen.contains(id)
+            {
+                seen.push(id.clone());
+                family.push(id.clone());
+            }
+        }
+    }
+
+    Some(family)
+}
+
+/// One row of the roster: the detached record's wire form (`threadRecordCopy` is a spread copy,
+/// `harness.ts:8485`), so every record key rides - `messages` included, `stopReason` and
+/// `branchId` where written.
+fn roster_row_of(record: &HarnessThreadRecord) -> Value {
+    serde_json::to_value(record).unwrap_or(Value::Null)
+}
+
+/// The MODEL plane's branch rows (`branchRosterRows`, `harness.ts:9649-9653` ->
+/// `threadRecordOfBranch`, `:9600+`): every ledger record whose status is `running`, in ledger
+/// order, as the synthesized row the reference publishes - `origin: 'host'` (a branch is not an
+/// agent default), the branch's own id as BOTH `id` and `branchId` and `invocationId`, `status`
+/// `running`, the ledger position plus one as `sequence`, and the requester's conversation as
+/// `ownerThreadId` when it has one.
+///
+/// THE `activeBranches` HALF OF THE REFERENCE'S FILTER has no separate carrier here: a ledger
+/// record reaches `running` only through `push_branch_record` (born running) and leaves it only
+/// through the idempotent `finish_branch_record` terminal transition, so `status == "running"` IS
+/// the live-branch test in this build. Documented, not hidden.
+fn branch_roster_rows(state: &SessionState) -> Vec<Value> {
+    state
+        .branch_records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record.status == crate::tools::thread_fork::BRANCH_STATUS_RUNNING)
+        .map(|(index, record)| {
+            let mut row = serde_json::Map::new();
+            row.insert("id".into(), json!(record.branch_id));
+            row.insert("agent".into(), json!(record.agent));
+            row.insert("origin".into(), json!("host"));
+            row.insert("branchId".into(), json!(record.branch_id));
+            row.insert("status".into(), json!("running"));
+            // The ledger position plus one - the SAME derived value `threadRecordOfBranch` has
+            // always published (`harness.ts:9605`).
+            row.insert("sequence".into(), json!(index as u64 + 1));
+
+            if let Some(thread_id) = &record.thread_id {
+                row.insert("ownerThreadId".into(), json!(thread_id));
+            }
+
+            row.insert("invocationId".into(), json!(record.branch_id));
+
+            Value::Object(row)
+        })
+        .collect()
+}
+
+/// `threadRoster` (`harness.ts:8606-8633`) projected through `modelThreadRosterOf`
+/// (`:8650-8677`) - the `threadList` tool's whole answer:
+///
+///   * `currentThreadId` — the caller's own thread, present exactly when the caller HAS one;
+///   * `actOn` — the caller's family MINUS inactive rows, SORTED (the reference's default
+///     lexicographic `.sort()`), absent for a caller with no thread of its own;
+///   * `threads` — every non-inactive record sorted by `sequence` (creation order), with the
+///     RUNNING branch rows APPENDED after them in ledger order;
+///   * the model-plane strips: `epoch` off every row, and `ownerThreadId` off an `origin: 'agent'`
+///     row only (F1-2: the default's adoption link is a ledger fact the model has no door for).
+#[must_use]
+pub fn model_thread_roster(state: &SessionState, caller: &str) -> Value {
+    let family = thread_family(state, caller);
+
+    let mut document = serde_json::Map::new();
+
+    // `currentThreadId` rides whenever the caller HAS one (`threadRoster` spreads the parameter
+    // as given - an unknown caller still sees its own echo, with `actOn` absent).
+    if !caller.is_empty() {
+        document.insert("currentThreadId".into(), json!(caller));
+    }
+
+    if let Some(family) = family {
+        // IT19 R2: a soft-deleted row is dropped from BOTH sets - `actOn` advertises doors a
+        // caller may walk, and W8b's write doors refuse an inactive target.
+        let mut actable: Vec<String> = family
+            .into_iter()
+            .filter(|id| {
+                state
+                    .threads
+                    .get(id)
+                    .is_some_and(|record| record.inactive != Some(true))
+            })
+            .collect();
+
+        // The reference's `.sort()` is the default UTF-16 lexicographic order; Rust's `String`
+        // Ord is byte-lexicographic, which agrees on every address this store mints (ASCII ids
+        // and `agent:<name>` defaults) - stated, not hidden.
+        actable.sort();
+        document.insert("actOn".into(), json!(actable));
+    }
+
+    let mut rows: Vec<(u64, Value)> = state
+        .thread_ids()
+        .into_iter()
+        .filter_map(|id| state.threads.get(&id))
+        .filter(|record| record.inactive != Some(true))
+        .map(|record| (record.sequence, roster_row_of(record)))
+        .collect();
+
+    // Creation order, oldest first (the reference's `sequence` sort; ties never happen - the
+    // counter is monotonic per session).
+    rows.sort_by_key(|(sequence, _)| *sequence);
+
+    let mut rows: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
+    rows.extend(branch_roster_rows(state));
+
+    for row in &mut rows {
+        let Some(object) = row.as_object_mut() else {
+            continue;
+        };
+
+        // THE MODEL PLANE KEEPS THE STRIPS (W19/F1-2): the model has no epoch parameter and no
+        // door for a default's adoption link, so neither token rides its page. The record and the
+        // host seam keep both.
+        object.remove("epoch");
+
+        if object.get("origin").and_then(Value::as_str) == Some("agent") {
+            object.remove("ownerThreadId");
+        }
+    }
+
+    document.insert("threads".into(), Value::Array(rows));
+
+    Value::Object(document)
+}
+
+/// What `threadRead`'s identity block reports (`threadRead.ts` `ThreadReadResult.thread`,
+/// `:271-280`) plus the transcript the reader pages: one conversation, resolved from the live
+/// roster, a retained `inactive` row, or the branch ledger.
+pub struct ReadTarget {
+    /// The identity block's fields, exactly the seven keys the result reports.
+    pub identity: Value,
+    /// The detached transcript (a branch's is the ledger's frozen clone; TS's `cloneMessages`).
+    pub messages: Vec<crate::contract::HarnessMessage>,
+}
+
+/// The identity block of one record (`threadRead.ts:1247-1255`): the seven keys, the optional two
+/// present only when the record carries them.
+fn read_identity_of(
+    id: &str,
+    agent: &str,
+    origin: &str,
+    status: &str,
+    sequence: u64,
+    owner_thread_id: Option<&str>,
+    label: Option<&str>,
+) -> Value {
+    let mut block = serde_json::Map::new();
+    block.insert("id".into(), json!(id));
+    block.insert("agent".into(), json!(agent));
+    block.insert("origin".into(), json!(origin));
+    block.insert("status".into(), json!(status));
+    block.insert("sequence".into(), json!(sequence));
+
+    if let Some(owner) = owner_thread_id {
+        block.insert("ownerThreadId".into(), json!(owner));
+    }
+
+    if let Some(label) = label {
+        block.insert("label".into(), json!(label));
+    }
+
+    Value::Object(block)
+}
+
+/// The read seam's resolution (`threadMessages` + `threadReadRecord`, `harness.ts:10559-10620`):
+/// one address to one readable transcript, under the SAME admission test for both halves.
+///
+/// The order is the reference's: the live/retained roster first (an id resolves there before the
+/// ledger is consulted), then the BRANCH FALLBACK (a finished fork's `branch-N` transcript, whose
+/// only pointer lives in the branch ledger), then the canonical not-found sentence - one sentence
+/// for "never created" and "deleted" alike (issue 0034).
+///
+/// THE INACTIVE GATE (`refuseUnreadableThread`, `:10530-10556`): a soft-deleted row is readable
+/// only inside the lineage that released it - the caller with no thread at all (the host view) and
+/// any caller whose family contains the row pass; anyone else takes the reference's sentence.
+/// Inert until W8b writes `inactive`, implemented now so the writers need no door change.
+///
+/// # Errors
+///
+/// The address resolver's label-ambiguity refusal, the inactive sentence, or the canonical
+/// not-found sentence.
+pub fn resolve_read_target(
+    state: &SessionState,
+    address: &str,
+    caller: &str,
+) -> Result<ReadTarget, String> {
+    let id = thread_address_of(state, address)?;
+
+    if let Some(record) = state.threads.get(&id) {
+        if record.inactive == Some(true) {
+            let readable = caller.is_empty()
+                || thread_family(state, caller).is_some_and(|family| family.contains(&id));
+
+            if !readable {
+                return Err(format!(
+                    "Thread \"{}\" is inactive (deleted); its transcript is retained, but it is no longer \
+                     part of this session's roster, and it is not in your lineage, so threadRead cannot \
+                     answer it from a conversation (see threadList). The conversation that released it — \
+                     and any conversation in that lineage — still can, and a host can always read it by id.",
+                    record.id
+                ));
+            }
+        }
+
+        return Ok(ReadTarget {
+            identity: read_identity_of(
+                &record.id,
+                &record.agent,
+                &record.origin,
+                &record.status,
+                record.sequence,
+                record.owner_thread_id.as_deref(),
+                record.label.as_deref(),
+            ),
+            messages: record.messages.clone(),
+        });
+    }
+
+    // B1: the branch fallback, before the not-found error (`harness.ts:10583-10585`).
+    if let Some(branch) = state.branch_record_of(&id) {
+        let sequence = state
+            .branch_records
+            .iter()
+            .position(|record| record.branch_id == id)
+            .map_or(0, |index| index as u64 + 1);
+
+        return Ok(ReadTarget {
+            // `threadRecordOfBranch`'s shape: origin 'host', the ledger position + 1, the
+            // requester's conversation as the owner link, and NO label (the synthesized record
+            // never carries one).
+            identity: read_identity_of(
+                &branch.branch_id,
+                &branch.agent,
+                "host",
+                if branch.status == crate::tools::thread_fork::BRANCH_STATUS_RUNNING {
+                    "running"
+                } else {
+                    "idle"
+                },
+                sequence,
+                branch.thread_id.as_deref(),
+                None,
+            ),
+            messages: branch.messages.clone(),
+        });
+    }
+
+    Err(format!(
+        "Thread \"{}\" is not available in this harness; it was never created, or it was deleted.",
+        address
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// W8b — THE WRITE DOORS' RUNTIME: `threadSend` delivery + the soft delete
+// ---------------------------------------------------------------------------
+//
+// TypeScript origin, audited per gate: `postThreadMessage` (`harness.ts:8836-9209` — the ordered
+// refusal chain, the attributed content `:8976-8992`, the state-aware delivery `:9082-9208`,
+// `liveSiblingNoteFor` `:9025-9069`), `threadSendFor` (`:8688-8744` — the entry-side argument
+// reads and the sender identity), `threadDeleteFor` + `deleteThread` + `purgeThread`
+// (`:10212-10266`, `:9943-10057`, `:9878-9934`), `recordIsInactiveOwned` (`:5916-5918`),
+// `capRetiredThreadRecords` (`:1022-1042`), and the branch-write guard (`:9528-9560`).
+//
+// THE RECEIPTS ARE THE TS SHAPES VERBATIM: `{threadId, delivered, sender, senderThreadId?, note?}`
+// (`types/index.ts:5359`) and `{deleted, removedThreadIds, removedInvocationIds, removedBranchIds}`
+// (`:1476-1481`). `Err` is the refusal sentence a FAILED tool result reports (TS's `HarnessError`).
+
+/// `capRetiredThreadRecords` (`harness.ts:1022-1042`): the RETIREMENT half of the roster bound,
+/// applied where a row list is PRODUCED (the durable writer, `store/mod.rs`'s `write_core_into` —
+/// the reference's server writer `capThreadRecords`, `sessions.ts:4787`).
+///
+/// Past [`MAX_THREADS`] the OLDEST `inactive` rows retire (by `sequence` — the order the input is
+/// already in, and never by the `inactive_at` wall clock, so a restored session retires the same
+/// rows), until the excess is spent. An ACTIVE row is never retired, and when nothing is inactive
+/// the input rides untouched — an over-cap all-active document survives to fail loudly at the
+/// reader instead of silently losing transcripts. The LIVE map keeps every row: the reference's
+/// cap is a producer-side filter at both call sites, not a map mutation.
+#[must_use]
+pub fn cap_retired_thread_records(rows: Vec<&HarnessThreadRecord>) -> Vec<&HarnessThreadRecord> {
+    if rows.len() <= MAX_THREADS {
+        return rows;
+    }
+
+    let mut excess = rows.len() - MAX_THREADS;
+    let mut doomed: Vec<String> = Vec::new();
+
+    for row in &rows {
+        if row.inactive != Some(true) {
+            continue;
+        }
+
+        doomed.push(row.id.clone());
+        excess -= 1;
+
+        if excess == 0 {
+            break;
+        }
+    }
+
+    if doomed.is_empty() {
+        return rows;
+    }
+
+    rows.into_iter()
+        .filter(|row| !doomed.contains(&row.id))
+        .collect()
+}
+
+/// `inactiveThreadError` (`harness.ts:993-997`): the one sentence every AGENT-FACING write door
+/// gives a soft-deleted conversation. `attempt` is the door's wire name.
+fn inactive_thread_error(thread_id: &str, attempt: &str) -> String {
+    format!(
+        "Thread \"{thread_id}\" is inactive: it was deleted, so {attempt} cannot run in it. Its record and \
+         transcript are retained and stay readable by id; start a new thread, or have a host restore it."
+    )
+}
+
+/// The canonical not-found sentence (`threadStateOf`, shared with [`resolve_read_target`]'s tail):
+/// one sentence for "never created" and "host-deleted" alike (issue 0034).
+fn thread_not_available(thread_id: &str) -> String {
+    format!(
+        "Thread \"{thread_id}\" is not available in this harness; it was never created, or it was deleted."
+    )
+}
+
+/// `branchDeleteRefusal` (`harness.ts:9475-9483`): the delete door's answer for a branch address —
+/// it states the actual rule (a branch is not a conversation, nothing to release, and here is when
+/// it does leave) instead of the false "never created" sentence.
+fn branch_delete_refusal(branch: &crate::store::session::BranchRecord) -> String {
+    format!(
+        "Thread \"{}\" is a fork record, not a conversation: it holds no thread slot, so there is nothing \
+         to release{}The branch ledger keeps only its newest {} records.",
+        branch.branch_id,
+        match &branch.thread_id {
+            Some(owner) => format!(
+                " — it goes when the conversation that forked it (\"{owner}\") is deleted. "
+            ),
+            None => ". ".to_owned(),
+        },
+        crate::tools::thread_fork::MAX_BRANCH_RECORDS
+    )
+}
+
+/// `threadNotOwnedError` (`harness.ts:10205-10210`): the refusal the scoped delete door gives a
+/// caller that named an address it does not own. One helper so a live thread and a branch can
+/// never drift into two different sentences.
+fn thread_not_owned(thread_id: &str, caller_id: &str) -> String {
+    format!(
+        "Thread \"{thread_id}\" is not one of the conversations \"{caller_id}\" created; threadDelete \
+         releases your own descendants (see threadList) — never your current thread, an ancestor, a \
+         sibling, or another agent's conversation."
+    )
+}
+
+/// `ownerChainReaches` (`harness.ts:10187-10201`): whether the persistent owner chain walked UP
+/// from `from_owner` reaches `caller_id`. The first link IS `from_owner` (seeding it with the
+/// caller would reject the direct-parent case); the visited set is only a cycle guard.
+fn owner_chain_reaches(state: &SessionState, caller_id: &str, from_owner: Option<&str>) -> bool {
+    let mut seen: Vec<String> = Vec::new();
+    let mut current = from_owner.map(str::to_owned);
+
+    while let Some(id) = current {
+        if seen.contains(&id) {
+            break;
+        }
+
+        seen.push(id.clone());
+
+        if id == caller_id {
+            return true;
+        }
+
+        current = state
+            .threads
+            .get(&id)
+            .and_then(|record| record.owner_thread_id.clone());
+    }
+
+    false
+}
+
+/// `defaultFamilyClauseOf` (`harness.ts:9713-9726`): the one out-of-family address the caller can
+/// FIX, appended to a lineage refusal for a DEFAULT conversation target only (a non-default target
+/// keeps the base sentence byte for byte). The cause is hedged (never-in-the-lineage OR left when
+/// the last conversation running that agent was deleted); the remedy is unconditional.
+fn default_family_clause(state: &SessionState, thread_id: &str) -> Option<String> {
+    let target = state.threads.get(thread_id)?;
+
+    if target.origin != "agent" {
+        return None;
+    }
+
+    let agent = &target.agent;
+
+    Some(format!(
+        " The cause is specific: \"{thread_id}\" is agent \"{agent}\"'s default conversation, so either it \
+         was never in your lineage or it left when the last of your conversations running \"{agent}\" was \
+         deleted. Delegate to \"{agent}\" again — the conversation it mints re-admits this address, and \
+         threadRead/threadSend reach it from then on."
+    ))
+}
+
+/// `recordIsInactiveOwned` (`harness.ts:5916-5918`): whether one ledger row belongs to a
+/// soft-deleted conversation. The row SURVIVES the release (readable by id, still persisted); the
+/// predicate is what takes it out of the per-agent DISCOVERY surfaces (`records_for_agent`) while
+/// an explicit `agentResult(id)` keeps answering it — TS's `agentResultRefusalFor` scan
+/// deliberately carries NO such filter, and neither does this crate's.
+pub(crate) fn record_is_inactive_owned(
+    state: &SessionState,
+    record: &crate::store::session::AgentInvocationRecord,
+) -> bool {
+    record.thread_id.as_deref().is_some_and(|thread_id| {
+        state
+            .threads
+            .get(thread_id)
+            .is_some_and(|thread| thread.inactive == Some(true))
+    })
+}
+
+/// The attributed content of one delivered message (`harness.ts:8976-8992`), byte-exact: the
+/// sender identity the runtime derived, the sender's thread (and BRANCH when the sender is a
+/// `threadFork` branch run), then the body under a newline. A threadless sender prints no
+/// parenthesis; a branch without a thread prints only the branch.
+fn attributed_content(
+    sender: &str,
+    sender_thread: &str,
+    sender_branch: Option<&str>,
+    message: &str,
+) -> String {
+    let attribution = if sender_thread.is_empty() {
+        match sender_branch {
+            Some(branch_id) => format!(" (branch {branch_id})"),
+            None => String::new(),
+        }
+    } else {
+        match sender_branch {
+            Some(branch_id) => format!(" (thread {sender_thread}, branch {branch_id})"),
+            None => format!(" (thread {sender_thread})"),
+        }
+    };
+
+    format!("from agent \"{sender}\"{attribution}:\n{message}")
+}
+
+/// `liveSiblingNoteFor` (`harness.ts:9025-9069`): the optional receipt `note`, computed for a
+/// DEFAULT-conversation target only — the one address whose meaning is ambiguous. Candidates are
+/// the OTHER running conversations of the target's agent that the SENDER's family reaches (a
+/// threadless caller is unscoped and keeps every candidate); a candidate owned by the sender
+/// wins, else the newest by `sequence`. ABSENT BY CONSTRUCTION when the addressed default IS the
+/// live run making the call (`entry.record.id !== target.record.id` excludes it — the note is a
+/// redirect, and there is nowhere to redirect).
+///
+/// DIVERGENCE, STATED: the candidate scan skips EPHEMERAL branch rows (`branch_threads`) — the
+/// reference scans `threadStates`, which never holds a branch, while this crate's roster rows do.
+fn live_sibling_note(
+    state: &SessionState,
+    target_id: &str,
+    sender: &str,
+    sender_thread: &str,
+) -> Option<String> {
+    let target = state.threads.get(target_id)?;
+
+    if target.origin != "agent" {
+        return None;
+    }
+
+    let family = thread_family(state, sender_thread);
+
+    let candidates: Vec<&HarnessThreadRecord> = state
+        .thread_ids()
+        .into_iter()
+        .filter_map(|id| state.threads.get(&id))
+        .filter(|record| {
+            record.id != target.id
+                && record.agent == target.agent
+                && record.status == "running"
+                && !state.branch_threads.contains(&record.id)
+                && family
+                    .as_ref()
+                    .is_none_or(|family| family.contains(&record.id))
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let owned_by_sender = if sender_thread.is_empty() {
+        None
+    } else {
+        candidates
+            .iter()
+            .find(|record| record.owner_thread_id.as_deref() == Some(sender_thread))
+            .copied()
+    };
+
+    // The newest by `sequence` (`right.sequence > left.sequence ? right : left` — the reduce keeps
+    // the FIRST on a tie; `max_by` keeps the LAST, so the fold is explicit).
+    let live = owned_by_sender.unwrap_or_else(|| {
+        candidates.iter().skip(1).fold(
+            *candidates.first().expect("non-empty"),
+            |best, candidate| {
+                if candidate.sequence > best.sequence {
+                    *candidate
+                } else {
+                    best
+                }
+            },
+        )
+    });
+
+    let _ = sender;
+
+    Some(format!(
+        "\"{target_id}\" is {}'s default conversation, and this message went there. The live {} \
+         conversation is thread \"{}\"; address that id to reach the turn in flight.",
+        target.agent, target.agent, live.id
+    ))
+}
+
+impl SessionStore {
+    /// W8b's `threadSend` delivery (`threadSendFor` + `postThreadMessage`). One lock step for the
+    /// whole ordered chain: the branch-address refusal, the sender-branch write gate, the
+    /// canonical not-found, the inactive refusal FIRST, the stopped refusal + the resumable lift,
+    /// the lineage gate, the attributed content, and the state-aware delivery — then the receipt.
+    ///
+    /// THE DELIVERY MACHINERY:
+    ///   * `running` (with the run's steer channel open) or `paused` → the steer path:
+    ///     [`SessionStore::steer_into_thread`] carries the attributed content to the live run
+    ///     (a PARKED run stays parked and consumes it as a steer — the wake releases the park's
+    ///     gates, never the park itself). A closed channel (a park that outlived its run) lands
+    ///     in the durable steer mailbox — the accepted-but-undelivered carrier the next run
+    ///     drains at its first boundary, exactly like TS's `target.queue.push`.
+    ///   * dormant (`idle`, or a `stopped` row the lift moved to `idle`) → the fire-and-forget
+    ///     start: [`SessionStore::enqueue_thread_message_turn`] queues a turn on the TARGET's own
+    ///     lane (single-flight holds) and the pump claims it; this call returns before the
+    ///     target's first model request exists. The receipt's value is the CAPTURED `resumable`
+    ///     flag — the status has already moved, so a re-read would answer `started` for the very
+    ///     case `resumed` exists to name.
+    ///   * THE GENERATION BUMP has no carrier here (TS's `state.generation` invalidates queued
+    ///     `sendThreadInput`s; this crate's invalidation is the lane's `stop_requested` flag,
+    ///     which the delete does not need to set because a terminal target claims nothing). The
+    ///     queue clear below is the reference's.
+    ///
+    /// # Errors
+    ///
+    /// Any refusal in the ordered chain (the reference's sentences, verbatim), the address
+    /// resolver's label-ambiguity refusal, or the start path's persistence refusal.
+    pub fn thread_send(
+        &self,
+        session_id: &str,
+        caller: &str,
+        sender_agent: &str,
+        branch_claim: Option<&crate::ports::BranchClaim>,
+        target: &str,
+        message: &str,
+    ) -> Result<Value, String> {
+        // THE SENDER IDENTITY is runtime-derived: an unresolved name is the host actor, which
+        // this crate spells as the session's entry agent (`hostActor()`'s registered-brain case).
+        let sender = {
+            let inner = self.lock();
+            let state = inner
+                .session(session_id)
+                .ok_or_else(|| store::session_not_found(session_id).to_string())?;
+
+            if sender_agent.is_empty() {
+                state.primary_agent()
+            } else {
+                sender_agent.to_owned()
+            }
+        };
+
+        // THE SENDER'S BRANCH WRITE GATE (`harness.ts:8877-8882`): a branch run may not write
+        // into its owner's family unless the fork opted in. Read BEFORE the target resolves —
+        // a branch that may not send at all has no reason to learn which targets are stopped.
+        if let Some(refusal) =
+            crate::tools::thread_fork::branch_write_refusal(branch_claim, "threadSend")
+        {
+            return Err(refusal);
+        }
+
+        // THE ORDERED CHAIN, one guard region. The decision carries everything the delivery
+        // phases need, so no state borrow outlives the lock.
+        enum Delivery {
+            Steer { content: String },
+            Start { content: String, resumed: bool },
+        }
+
+        let (delivery, receipt_note, target_id) = {
+            let mut inner = self.lock();
+            let state = inner
+                .session_mut(session_id)
+                .ok_or_else(|| store::session_not_found(session_id).to_string())?;
+
+            // CANONICALIZE FIRST (`harness.ts:8847`): every fact below is stated in IDS.
+            let target_id = thread_address_of(state, target)?;
+
+            // 1. A BRANCH ADDRESS IS NOT A POSTBOX (`harness.ts:8863-8875`).
+            if let Some(branch) = state.branch_record_of(&target_id) {
+                let still = if branch.status == crate::tools::thread_fork::BRANCH_STATUS_RUNNING {
+                    " still "
+                } else {
+                    " "
+                };
+                let owner = branch
+                    .thread_id
+                    .as_deref()
+                    .unwrap_or("its owner conversation");
+
+                return Err(format!(
+                    "Thread \"{target_id}\" is a threadFork branch, not a conversation: it has no queue \
+                     and no turn to wake, so threadSend cannot post into it. It is{still}working, and its \
+                     transcript is readable with threadRead by that id; the answer (including the partial \
+                     of a branch that was cancelled, failed or timed out) is readable with agentResult \
+                     using it as invocationId. To speak with the conversation that owns it, address \
+                     \"{owner}\" (see threadList)."
+                ));
+            }
+
+            // 2. The target must EXIST (`threadStateOf`).
+            let Some(record) = state.threads.get(&target_id) else {
+                return Err(thread_not_available(&target_id));
+            };
+
+            // 3. INACTIVE FIRST (`harness.ts:8890-8892`): `inactive` and `status` are orthogonal,
+            // and queueing text behind a run that can never start again is the ordering's point.
+            if record.inactive == Some(true) {
+                return Err(inactive_thread_error(&target_id, "threadSend"));
+            }
+
+            // 4. THE STOPPED GATE (`harness.ts:8913-8940`): a cut-short stop is resumable, an
+            // intended stop is not, and the refusal mutates nothing.
+            let resumable_stop = record.status == "stopped"
+                && is_resumable_stop_reason(record.stop_reason.as_deref());
+
+            if record.status == "stopped" && !resumable_stop {
+                return Err(format!(
+                    "Thread \"{target_id}\" is stopped; it cannot receive messages until a host resumes \
+                     or deletes it."
+                ));
+            }
+
+            // 5. THE LINEAGE GATE (`harness.ts:8959-8974`): a threadless caller is unscoped (the
+            // host view); an unresolved caller id is treated as unscoped too (`familyOfCaller`).
+            if !caller.is_empty()
+                && caller != target_id
+                && thread_family(state, caller).is_some_and(|family| !family.contains(&target_id))
+            {
+                return Err(format!(
+                    "Thread \"{target_id}\" is not one thread \"{caller}\" can address: threadSend reaches \
+                     your own thread, an ancestor, one of your descendants, or a default conversation \
+                     (agent:<name>) your roster lists (see threadList). The id exists — it is simply \
+                     outside your lineage.{}",
+                    default_family_clause(state, &target_id).unwrap_or_default()
+                ));
+            }
+
+            let sender_branch = branch_claim.map(|claim| claim.branch_id.as_str());
+            let content = attributed_content(&sender, caller, sender_branch, message);
+
+            // 6. THE STATE-AWARE DECISION. A parked target queues and STAYS parked (the holder of
+            // the park owns the only resume); a running target with its steer channel open takes
+            // the steer. A `running` record whose channel is gone falls through to the dormant
+            // start — the pair is written and cleared together, so the combination is not
+            // reachable, and starting a run is the safe reading (TS's own note, `:9141-9145`).
+            let run_attached = state.steer_tx.contains_key(&target_id);
+            let status = record.status.clone();
+
+            let note = live_sibling_note(state, &target_id, &sender, caller);
+
+            let delivery = if status == "paused" || (status == "running" && run_attached) {
+                Delivery::Steer { content }
+            } else {
+                // B4's dormant refusals (`harness.ts:9126-9136`): the caller may not START its own
+                // conversation — its own thread (it is standing in that turn) or this agent's idle
+                // default (a second turn of the agent that is asking).
+                let own_thread = !caller.is_empty() && caller == target_id;
+                let own_default = record.origin == "agent" && record.agent == sender;
+
+                if own_thread || own_default {
+                    return Err(if own_thread {
+                        format!(
+                            "Thread \"{target_id}\" is the conversation this message comes from; it is \
+                             already running this turn, so threadSend would only queue behind it. Answer \
+                             in this turn, or send to a thread you do not stand in."
+                        )
+                    } else {
+                        format!(
+                            "\"{target_id}\" is agent \"{sender}\"'s own conversation and is idle: a \
+                             message into it would start a second turn of the agent that is asking. Use \
+                             this turn, or address a thread you created (see threadList)."
+                        )
+                    });
+                }
+
+                // IT19 R5: the resumable stop IS lifted HERE, before the start — `runAgent`
+                // refuses a model-driven run in a `stopped` conversation, and this call arrives
+                // as a thread-bound run. The `stopReason` is NOT cleared here: the run's own
+                // start (`note_run_start`) drops it, and if no run starts the marker beside an
+                // `idle` status is the documented shape of "cut short".
+                if resumable_stop {
+                    let Some(lifted) = state.thread_mut(&target_id) else {
+                        return Err(thread_not_available(&target_id));
+                    };
+
+                    lifted.status = "idle".to_owned();
+                }
+
+                Delivery::Start {
+                    content,
+                    resumed: resumable_stop,
+                }
+            };
+
+            (delivery, note, target_id)
+        };
+
+        // THE DELIVERY, past the gate region.
+        match &delivery {
+            Delivery::Steer { content } => {
+                let mut inner = self.lock();
+                let Some(state) = inner.session_mut(session_id) else {
+                    return Err(store::session_not_found(session_id).to_string());
+                };
+
+                // The live-run steer; a closed channel or the no-owner conflict degrades to the
+                // durable mailbox (the accepted-but-undelivered carrier), never to a refusal —
+                // TS's `target.queue.push` never fails either.
+                let steered = self
+                    .steer_into_thread(
+                        state,
+                        &target_id,
+                        content,
+                        None,
+                        crate::events::now_millis(),
+                    )
+                    .map_err(|error| error.to_string());
+
+                match steered {
+                    Ok(Some(_)) => {
+                        // Steering is delivered to a LIVE run and is lost on restart by definition,
+                        // so the audit record is a BEST-EFFORT write (`sessions.ts:6490-6494`).
+                        let _ = self.save(&inner);
+                    }
+                    _ => {
+                        let attributed = Self::owning_turn_of(state, &target_id)
+                            .and_then(|owning| state.turns.get(&owning))
+                            .and_then(|turn| turn.record.thread_id.clone())
+                            .filter(|owner| owner != &target_id);
+
+                        let record = store::steer_record(
+                            ids::new_id(),
+                            crate::events::now_millis(),
+                            content.clone(),
+                            attributed,
+                            None,
+                        );
+
+                        state
+                            .steer_mailbox
+                            .entry(target_id.clone())
+                            .or_default()
+                            .push(record);
+                        state.steer_active = state.steer_active.saturating_add(1);
+                    }
+                }
+            }
+            Delivery::Start { content, .. } => {
+                // FIRE-AND-FORGET: the turn is queued on the target's own lane and the pump is
+                // started (or joined) under this call's guard; nothing here awaits it. A later
+                // failure is deliberately not surfaced to the sender (TS `:9160-9164`): the run
+                // reports its own failure through the settle path. A save refusal unwinds the
+                // queued turn inside the helper, so the sender reads the refusal and nothing was
+                // queued.
+                let mut inner = self.lock();
+                self.enqueue_thread_message_turn(&mut inner, session_id, &target_id, content)?;
+            }
+        }
+
+        // THE RECEIPT (`harness.ts:9009-9018`): every field is the target plus the SENDER's own
+        // identity; only `delivered` varies by state — the operation the gate region performed.
+        let delivered = match &delivery {
+            Delivery::Steer { .. } => "queued",
+            Delivery::Start { resumed, .. } => {
+                if *resumed {
+                    "resumed"
+                } else {
+                    "started"
+                }
+            }
+        };
+
+        let mut receipt = serde_json::Map::new();
+        receipt.insert("threadId".into(), json!(target_id));
+        receipt.insert("delivered".into(), json!(delivered));
+        receipt.insert("sender".into(), json!(sender));
+
+        if !caller.is_empty() {
+            receipt.insert("senderThreadId".into(), json!(caller));
+        }
+
+        if let Some(note) = receipt_note {
+            receipt.insert("note".into(), json!(note));
+        }
+
+        Ok(Value::Object(receipt))
+    }
+
+    /// W8b's `threadDelete` release (`threadDeleteFor` + `deleteThread` + `purgeThread`). The
+    /// ordered chain: the branch-write guard FIRST (a branch that may not delete at all is not
+    /// told which targets are running), the host view for a threadless caller, the address
+    /// canonicalization, the branch-address check BEFORE the thread table (a fork's id resolves
+    /// for `threadRead`, so the honest refusal is the branch sentence, laundered through the
+    /// owner-chain test for a scoped caller), the descendant gate, and then the shared
+    /// `deleteThread` refusals — agent defaults, running targets, and the idempotent re-delete
+    /// that RESTATES the first receipt.
+    ///
+    /// THE SOFT DELETE (`purgeThread`, `harness.ts:9878-9934`): the record and its transcript
+    /// SURVIVE; `inactive` + `inactive_at` are stamped, the steer queue and mailbox clear, the
+    /// ledger rows of the released conversations are HIDDEN (`record_is_inactive_owned` takes
+    /// them out of `records_for_agent`, never out of the ring), the branch records of the
+    /// released family are cascaded out (the one genuinely removed set), and the roster stops
+    /// naming every released row.
+    ///
+    /// # Errors
+    ///
+    /// Any refusal in the ordered chain, the address resolver's label-ambiguity refusal, or the
+    /// commit's persistence refusal (the prior state is restored under the same guard).
+    pub fn thread_delete(
+        &self,
+        session_id: &str,
+        caller: &str,
+        target: &str,
+        branch_claim: Option<&crate::ports::BranchClaim>,
+    ) -> Result<Value, String> {
+        // THE BRANCH-WRITE GUARD (`harness.ts:10222-10227`): first, because a branch that may not
+        // delete at all should not be told which of its targets are running.
+        if let Some(refusal) =
+            crate::tools::thread_fork::branch_write_refusal(branch_claim, "threadDelete")
+        {
+            return Err(refusal);
+        }
+
+        let mut inner = self.lock();
+        let state = inner
+            .session_mut(session_id)
+            .ok_or_else(|| store::session_not_found(session_id).to_string())?;
+
+        // THE HOST VIEW (`harness.ts:10229`): a threadless caller may release any terminal
+        // conversation — the unscoped `deleteThread` below, no lineage gate.
+        if caller.is_empty() {
+            return delete_thread(state, target);
+        }
+
+        // Canonicalize once, up front (`harness.ts:10234`): the branch ledger, the owner-chain
+        // walk and every sentence below work in ids.
+        let target_id = thread_address_of(state, target)?;
+
+        // The branch check BEFORE the thread table (`harness.ts:10243-10253`): the door still
+        // refuses, but with the truthful branch sentence — and the descendant gate is NOT
+        // laundered away by the branch ledger (a caller that does not own the fork's requester
+        // still gets the lineage refusal).
+        if let Some(branch) = state.branch_record_of(&target_id) {
+            if !owner_chain_reaches(state, caller, branch.thread_id.as_deref()) {
+                return Err(thread_not_owned(&target_id, caller));
+            }
+
+            return Err(branch_delete_refusal(branch));
+        }
+
+        let record = state
+            .threads
+            .get(&target_id)
+            .ok_or_else(|| thread_not_available(&target_id))?;
+        let caller_record = state
+            .threads
+            .get(caller)
+            .ok_or_else(|| thread_not_available(caller))?;
+
+        // THE DESCENDANT GATE (`harness.ts:10258-10263`): the target's persistent owner chain
+        // must reach the caller — its own thread, an ancestor, a sibling and another agent's
+        // conversation are all refused with the reason.
+        if !owner_chain_reaches(state, caller, record.owner_thread_id.as_deref()) {
+            return Err(thread_not_owned(&target_id, caller_record.id.as_str()));
+        }
+
+        delete_thread(state, &target_id)
+    }
+}
+
+/// The shared `deleteThread` (`harness.ts:9943-10057`): both doors release exactly the same set.
+/// The caller's scoping already happened (or the caller is the host); everything below is the
+/// unscoped release.
+fn delete_thread(state: &mut SessionState, thread_id: &str) -> Result<Value, String> {
+    // A BRANCH address is a refusal, not a delete (the host path's first gate).
+    if let Some(branch) = state.branch_record_of(thread_id) {
+        return Err(branch_delete_refusal(branch));
+    }
+
+    let id = thread_address_of(state, thread_id)?;
+
+    let Some(record) = state.threads.get(&id) else {
+        return Err(thread_not_available(&id));
+    };
+
+    // Agent defaults are permanent (`harness.ts:9968-9972`).
+    if record.origin == "agent" {
+        return Err(format!(
+            "Thread \"{id}\" is the agent's own conversation and cannot be deleted; use reset() to \
+             clear the session."
+        ));
+    }
+
+    // A RUNNING target is refused (`harness.ts:9974-9976`) — the record's status OR a live lane.
+    let run_attached = state
+        .lanes
+        .get(&id)
+        .is_some_and(|lane| lane.active_turn.is_some())
+        || state.active.iter().any(|run| run.thread_id == id);
+
+    if record.status == "running" || run_attached {
+        return Err(format!(
+            "Thread \"{id}\" is running; stop it before deleting it."
+        ));
+    }
+
+    // THE IDEMPOTENT RE-DELETE (`harness.ts:9978-10062`): nothing mutates — no re-mark, no
+    // refreshed `inactive_at`, and the two sets that describe RETAINED-but-hidden state are
+    // restated in FULL (a hidden conversation is still hidden, which is the fact a retry
+    // reports); `removedBranchIds` is the one set that means "newly by this call", so an empty
+    // array there is a true statement.
+    if record.inactive == Some(true) {
+        let mut released_ids: Vec<String> = vec![id.clone()];
+        let mut family: Vec<String> = vec![id.clone()];
+        let mut pending: Vec<String> = vec![id.clone()];
+
+        while let Some(current) = pending.pop() {
+            for candidate in state.thread_ids() {
+                if candidate == current {
+                    continue;
+                }
+
+                let owned = state.threads.get(&candidate).is_some_and(|thread| {
+                    thread.owner_thread_id.as_deref() == Some(current.as_str())
+                });
+
+                if !owned || released_ids.contains(&candidate) {
+                    continue;
+                }
+
+                released_ids.push(candidate.clone());
+                family.push(candidate.clone());
+                pending.push(candidate);
+            }
+        }
+
+        let mut still_hidden: Vec<String> = Vec::new();
+
+        for invocation in &state.agent_results {
+            match invocation.thread_id.as_deref() {
+                None => {
+                    // The owner's most recent run can predate the `threadId` field; it is matched
+                    // by the record's own back-pointer, exactly like the first release did.
+                    let back_pointer = state
+                        .threads
+                        .get(&id)
+                        .and_then(|thread| thread.invocation_id.clone());
+
+                    if back_pointer.is_some_and(|pointer| pointer == invocation.invocation_id) {
+                        still_hidden.push(invocation.invocation_id.clone());
+                    }
+                }
+                Some(owner) => {
+                    if !released_ids.contains(&owner.to_owned()) {
+                        continue;
+                    }
+
+                    // Only a row whose OWNING conversation is released is hidden — the shared
+                    // predicate `agentManage` uses. A child created after the release is active,
+                    // so its rows are still listed and must not be claimed by this receipt.
+                    if !record_is_inactive_owned(state, invocation) {
+                        continue;
+                    }
+
+                    still_hidden.push(invocation.invocation_id.clone());
+                }
+            }
+        }
+
+        // The thread set is the family that is ACTUALLY hidden, in the first receipt's order
+        // (`thread_ids()` is creation order, the same order the first walk scanned).
+        let removed_thread_ids: Vec<String> = family
+            .into_iter()
+            .filter(|candidate| {
+                state
+                    .threads
+                    .get(candidate)
+                    .is_some_and(|thread| thread.inactive == Some(true))
+            })
+            .collect();
+
+        return Ok(delete_receipt(
+            &id,
+            removed_thread_ids,
+            still_hidden,
+            Vec::new(),
+        ));
+    }
+
+    // A linked child cannot outlive the conversation that owns it: collect EVERY descendant
+    // first and refuse the whole delete if any of them is running, so a partial removal is
+    // impossible (`harness.ts:10064-10091`). EPHEMERAL branch rows are NOT descendants here —
+    // the reference's descendant walk never sees them (branch records are a separate ledger);
+    // this crate's roster carries them, so the walk skips `branch_threads` and the branch
+    // cascade below owns them.
+    let mut descendants: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = vec![id.clone()];
+    let mut pending: Vec<String> = vec![id.clone()];
+
+    while let Some(current) = pending.pop() {
+        for candidate in state.thread_ids() {
+            if candidate == current || seen.contains(&candidate) {
+                continue;
+            }
+
+            if state.branch_threads.contains(&candidate) {
+                continue;
+            }
+
+            let owned = state
+                .threads
+                .get(&candidate)
+                .is_some_and(|thread| thread.owner_thread_id.as_deref() == Some(current.as_str()));
+
+            if !owned {
+                continue;
+            }
+
+            seen.push(candidate.clone());
+            descendants.push(candidate.clone());
+            pending.push(candidate);
+        }
+    }
+
+    for child in &descendants {
+        let child_running = state
+            .threads
+            .get(child)
+            .is_some_and(|thread| thread.status == "running")
+            || state
+                .lanes
+                .get(child)
+                .is_some_and(|lane| lane.active_turn.is_some())
+            || state.active.iter().any(|run| &run.thread_id == child);
+
+        if child_running {
+            return Err(format!(
+                "Thread \"{child}\" is running; stop it before deleting \"{id}\"."
+            ));
+        }
+    }
+
+    // The released set: owner first, then cascade children in creation order; a conversation
+    // the caller had ALREADY released is excluded from every set (no double report, no re-mark,
+    // its original `inactive_at` survives).
+    let mut purged: Vec<String> = vec![id.clone()];
+    purged.extend(descendants.iter().cloned());
+
+    let releasing: Vec<String> = purged
+        .into_iter()
+        .filter(|candidate| {
+            state
+                .threads
+                .get(candidate)
+                .is_some_and(|thread| thread.inactive != Some(true))
+        })
+        .collect();
+
+    let removed_thread_ids: Vec<String> = releasing.clone();
+    let mut removed_invocation_ids: Vec<String> = Vec::new();
+    let mut removed_branch_ids: Vec<String> = Vec::new();
+    let now = crate::events::now_millis();
+    let mut dropped_turns: Vec<String> = Vec::new();
+
+    for released in &releasing {
+        // PHASE A — the backlogs, before any record borrow: the lane queue and the legacy queue
+        // end `cancelled` exactly like the cancel/delete paths settle them, and the steer mailbox
+        // drops (guidance queued for a released conversation has no next turn to be applied to,
+        // and a restored session must not resurrect a message nobody can any longer see the
+        // target of).
+        let mut lane_dropped: Vec<String> = Vec::new();
+
+        if let Some(lane) = state.lanes.get_mut(released) {
+            lane_dropped = std::mem::take(&mut lane.queue);
+        }
+
+        state.queue.retain(|turn_id| {
+            let addressed_here = state
+                .turns
+                .get(turn_id)
+                .and_then(|turn| turn.record.thread_id.as_deref())
+                .is_some_and(|owner| owner == released.as_str());
+
+            if addressed_here {
+                lane_dropped.push(turn_id.clone());
+            }
+
+            !addressed_here
+        });
+
+        dropped_turns.extend(lane_dropped);
+
+        if let Some(pending) = state.steer_mailbox.remove(released) {
+            let count = u64::try_from(pending.len()).unwrap_or(u64::MAX);
+            state.steer_active = state.steer_active.saturating_sub(count);
+        }
+
+        // PHASE B — THE MARK + THE INVALIDATION (`purgeThread`, `harness.ts:9881-9886`):
+        // `inactive` + the wall clock, and the generation bump — which has no carrier here (see
+        // [`SessionStore::thread_send`]'s note); a terminal target claims nothing. The owned
+        // invocation set is read under the same borrow: the rows whose OWNING conversation is
+        // this one, plus the record's own back-pointer run. The rows are NOT removed — they are
+        // hidden (`record_is_inactive_owned`) and stay readable by id.
+        let owned_invocations = {
+            let Some(record) = state.threads.get_mut(released) else {
+                continue;
+            };
+
+            record.inactive = Some(true);
+            record.inactive_at = Some(now);
+
+            let back_pointer = record.invocation_id.clone();
+
+            state
+                .agent_results
+                .iter()
+                .filter(|invocation| {
+                    invocation
+                        .thread_id
+                        .as_deref()
+                        .is_some_and(|owner| owner == released.as_str())
+                        || back_pointer
+                            .as_deref()
+                            .is_some_and(|pointer| pointer == invocation.invocation_id.as_str())
+                })
+                .map(|invocation| invocation.invocation_id.clone())
+                .collect::<Vec<String>>()
+        };
+
+        removed_invocation_ids.extend(owned_invocations.iter().cloned());
+
+        // PHASE C — THE BRANCH CASCADE (M2, `harness.ts:9904-9929`): purge branches by their
+        // PERSISTENT owner (`threadId`), the addressed id itself, and the invocation-id
+        // predicates the reference keeps as defensive fallbacks. A purged branch cannot hold a
+        // lane slot, and its EPHEMERAL roster row leaves the roster with its ledger entry —
+        // `removedBranchIds` is the one set genuinely removed, because a branch is a bounded
+        // audit-ledger entry, not a conversation. The detach is a whole-state call, so it runs
+        // after PHASE B's record borrow has ended.
+        let cascade: Vec<String> = state
+            .branch_records
+            .iter()
+            .filter(|branch| {
+                branch.thread_id.as_deref() == Some(released.as_str())
+                    || branch.branch_id == *released
+                    || owned_invocations.contains(&branch.branch_id)
+                    || branch
+                        .source_thread_id
+                        .as_deref()
+                        .is_some_and(|source| owned_invocations.iter().any(|owned| owned == source))
+            })
+            .map(|branch| branch.branch_id.clone())
+            .collect();
+
+        if !cascade.is_empty() {
+            state
+                .branch_records
+                .retain(|branch| !cascade.contains(&branch.branch_id));
+
+            for branch_id in &cascade {
+                dropped_turns.extend(state.detach_thread(branch_id));
+                removed_branch_ids.push(branch_id.clone());
+            }
+        }
+    }
+
+    // The dropped turn rows settle `cancelled`, like every other path that ends a backlog.
+    for turn_id in &dropped_turns {
+        if let Some(turn) = state.turn_mut(turn_id) {
+            turn.record.status =
+                store::turn_status_str(contract::SessionTurnStatus::Cancelled).to_owned();
+            turn.record.updated_at = now;
+            turn.projector.settle("cancelled", now);
+        }
+    }
+
+    Ok(delete_receipt(
+        &id,
+        removed_thread_ids,
+        removed_invocation_ids,
+        removed_branch_ids,
+    ))
+}
+
+/// The receipt document (`harness.ts:10154-10159`): `deleted` is the id the CALLER named (a
+/// refusal throws, so reaching a receipt means the conversation went); the three sets always
+/// ride — empty means "nothing went", not "this build does not say".
+fn delete_receipt(
+    deleted: &str,
+    removed_thread_ids: Vec<String>,
+    removed_invocation_ids: Vec<String>,
+    removed_branch_ids: Vec<String>,
+) -> Value {
+    let mut receipt = serde_json::Map::new();
+    receipt.insert("deleted".into(), json!(deleted));
+    receipt.insert("removedThreadIds".into(), json!(removed_thread_ids));
+    receipt.insert("removedInvocationIds".into(), json!(removed_invocation_ids));
+    receipt.insert("removedBranchIds".into(), json!(removed_branch_ids));
+
+    Value::Object(receipt)
 }

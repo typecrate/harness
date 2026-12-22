@@ -1101,12 +1101,16 @@ async fn a_submitted_task_runs_and_every_turn_read_describes_it() {
             .iter()
             .map(|row| row["event"]["type"].as_str().unwrap_or_default())
             .collect::<Vec<_>>(),
+        // W5b-i PIN UPDATE: the round's boundary precedes the `tool_result` — the
+        // scheduler delivers at the next head drain, TS's observable order
+        // (`harness.ts:18274-18280` + `:18023`); the old sequence encoded the
+        // sequential executor.
         vec![
             "start",
             "usage",
             "tool_call",
-            "tool_result",
             "attempt_commit",
+            "tool_result",
             "text",
             "usage",
             "done"
@@ -4648,9 +4652,9 @@ async fn the_toolbox_lists_creates_sources_patches_and_deletes() {
     server.stop().await;
 }
 
-/// T14: the toolbox row matrix - the four figures (`declared`, `enabled`, `origin`, `protected`)
-/// are FOUR answers to FOUR questions (`api-reads.ts:1250-1351`), and the execution scope is a
-/// fifth (`api-reads.ts:1424-1445`).
+/// T14: the toolbox row matrix - the frozen/core, call-axis, switchability, origin and protected
+/// figures are independent answers (`api-reads.ts:1250-1351` plus the live registration axis), and
+/// the execution scope is a further projection (`api-reads.ts:1424-1445`).
 ///
 /// The server's seed posture (`enableAllTools: true`) means a fresh session's searchable rows are
 /// `discovered`/enabled, its core rows are `catalogue`/declared/enabled, and a catalogued-only row
@@ -4676,17 +4680,80 @@ async fn the_session_toolbox_states_origin_scope_and_the_reversible_switch() {
             .unwrap_or_else(|| panic!("no row named {name}"))
     };
 
-    // A core declaration: declared, enabled, catalogue, protected, and `session_only` because
-    // `read` is not one of the two control-plane names (`toolRequest`, `tasks`).
+    // A core declaration: declared, enabled, switchable, catalogue, protected, and `session_only`
+    // because `read` is not one of the two control-plane names (`toolRequest`, `tasks`).
     assert_eq!(
         (
             row("read")["declared"].clone(),
             row("read")["enabled"].clone(),
+            row("read")["switchable"].clone(),
             row("read")["origin"].clone(),
             row("read")["protected"].clone(),
         ),
-        (json!(true), json!(true), json!("catalogue"), json!(true))
+        (
+            json!(true),
+            json!(true),
+            json!(true),
+            json!("catalogue"),
+            json!(true)
+        )
     );
+
+    // The thread tools are live Core declarations even when the session's FROZEN core list predates
+    // them: provenance stays `declared: false`, while the live configured-core union puts every
+    // row on the call axis and leaves its switch operable.
+    for name in ["threadDelete", "threadSend", "threadRead", "threadList"] {
+        assert_eq!(
+            (
+                row(name)["declared"].clone(),
+                row(name)["enabled"].clone(),
+                row(name)["switchable"].clone(),
+                row(name)["origin"].clone(),
+                row(name)["protected"].clone(),
+            ),
+            (
+                json!(false),
+                json!(true),
+                json!(true),
+                json!("catalogue"),
+                json!(true)
+            ),
+            "{name} is a live, undeclared core row"
+        );
+    }
+    // `threadFork` is Searchable and therefore follows the seeded-slot path, not the core union.
+    assert_eq!(
+        (
+            row("threadFork")["declared"].clone(),
+            row("threadFork")["enabled"].clone(),
+            row("threadFork")["switchable"].clone(),
+            row("threadFork")["origin"].clone(),
+        ),
+        (json!(false), json!(true), json!(true), json!("discovered"))
+    );
+
+    // The two catalogued-but-unregistered runtime-compiler rows stay visible as inventory, state
+    // their real off figure, and say explicitly that the enabled PATCH cannot operate on them.
+    for name in ["toolCreate", "toolRegistry"] {
+        assert_eq!(
+            (
+                row(name)["declared"].clone(),
+                row(name)["enabled"].clone(),
+                row(name)["switchable"].clone(),
+                row(name)["origin"].clone(),
+                row(name)["protected"].clone(),
+            ),
+            (
+                json!(false),
+                json!(false),
+                json!(false),
+                json!("catalogue"),
+                json!(false)
+            ),
+            "{name} is inventory, not a live registration"
+        );
+    }
+
     let detail = get(&server, &format!("{path}/read")).await;
 
     assert_eq!(detail.string_at("/tool/execution/scope"), "session_only");
@@ -4702,25 +4769,37 @@ async fn the_session_toolbox_states_origin_scope_and_the_reversible_switch() {
 
     assert_eq!(tasks.string_at("/tool/execution/scope"), "session_required");
 
-    // T18-F6: `toolCancel` is pending-only and this build never registers it, so it has no session
-    // row at all. A non-live conditional must not be invented as a core/protected row: the truthful
-    // surface is the shared unknown-name refusal on every verb, which is also what an underload
-    // registry without a pending cancellable tool answers.
-    assert!(
-        page.body["items"]
-            .as_array()
-            .expect("a page")
-            .iter()
-            .all(|row| row["name"] != json!("toolCancel")),
-        "the live toolbox has no toolCancel row"
+    // W5b-ii + R4/T10: `toolCancel` REGISTERS now (the scheduler landed), so the session toolbox carries
+    // its row — a pending-only control with no standing DECLARATION grant: declared false (not the
+    // frozen definition's), ENABLED (the pending-only EXCEPTION in `session_tool_rows`: the enabled
+    // set cannot state this row — pending-only provenance keeps it out of the frozen `coreTools`
+    // and the seed — but a registered slotless control is on unless this conversation switched it
+    // off, `api-reads.ts:1337`), catalogue origin, and PROTECTED (the live registration's
+    // visibility is core). Its identified read answers with the row plus the `session_only` gate;
+    // the SWITCH takes it exactly like any catalogue entry (R5: no protected-name exception — the
+    // gate is what an agent may reach) and is REVERSIBLE on the row itself; DELETE refuses with
+    // the protected sentence.
+    assert_eq!(
+        (
+            row("toolCancel")["declared"].clone(),
+            row("toolCancel")["enabled"].clone(),
+            row("toolCancel")["switchable"].clone(),
+            row("toolCancel")["origin"].clone(),
+            row("toolCancel")["protected"].clone(),
+        ),
+        (
+            json!(false),
+            json!(true),
+            json!(true),
+            json!("catalogue"),
+            json!(true)
+        )
     );
     let cancel = get(&server, &format!("{path}/toolCancel")).await;
 
-    assert_eq!(cancel.status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        cancel.message(),
-        format!("Unknown tool \"toolCancel\" in session \"{id}\".")
-    );
+    assert_eq!(cancel.status, StatusCode::OK);
+    assert_eq!(cancel.string_at("/tool/execution/scope"), "session_only");
+
     let cancel_patch = patch_json(
         &server,
         &format!("{path}/toolCancel"),
@@ -4728,17 +4807,44 @@ async fn the_session_toolbox_states_origin_scope_and_the_reversible_switch() {
     )
     .await;
 
-    assert_eq!(cancel_patch.status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        cancel_patch.message(),
-        format!("Unknown tool \"toolCancel\" in session \"{id}\".")
-    );
+    assert_eq!(cancel_patch.status, StatusCode::OK);
+
+    // R4: the figure the switch moves is the figure the toolbox states — off reads off, and
+    // switching back on reads on again (the row was truthful before; both directions now are).
+    let cancel_row = |body: &Value| -> Value {
+        body["items"]
+            .as_array()
+            .expect("a page")
+            .iter()
+            .find(|row| row["name"] == json!("toolCancel"))
+            .cloned()
+            .expect("the toolCancel row")
+    };
+    let after_cancel_off = get(&server, &format!("{path}?limit=100")).await;
+
+    assert_eq!(cancel_row(&after_cancel_off.body)["enabled"], json!(false));
+
+    let cancel_on = patch_json(
+        &server,
+        &format!("{path}/toolCancel"),
+        json!({ "enabled": true }),
+    )
+    .await;
+
+    assert_eq!(cancel_on.status, StatusCode::OK);
+
+    let after_cancel_on = get(&server, &format!("{path}?limit=100")).await;
+
+    assert_eq!(cancel_row(&after_cancel_on.body)["enabled"], json!(true));
+
     let cancel_delete = del(&server, &format!("{path}/toolCancel")).await;
 
-    assert_eq!(cancel_delete.status, StatusCode::NOT_FOUND);
+    assert_eq!(cancel_delete.status, StatusCode::FORBIDDEN);
     assert_eq!(
         cancel_delete.message(),
-        format!("Unknown tool \"toolCancel\" in session \"{id}\".")
+        format!(
+            "Tool \"toolCancel\" is harness-owned in session \"{id}\"; a protected entry cannot be unregistered."
+        )
     );
 
     // A seeded searchable row: enabled but NOT declared (the definition does not declare it).
@@ -4752,20 +4858,20 @@ async fn the_session_toolbox_states_origin_scope_and_the_reversible_switch() {
         (json!(false), json!(true), json!("discovered"), json!(false))
     );
 
-    // A catalogued-only row: the toolbox can list it, but this build cannot run it, so it is off and
-    // is neither declared nor protected.
+    // A default-on canvas row is seeded like the other searchable executable rows. It is not a
+    // standing declaration because its manifest visibility is searchable, not core.
     assert_eq!(
         (
-            row("records")["declared"].clone(),
-            row("records")["enabled"].clone(),
-            row("records")["origin"].clone(),
-            row("records")["protected"].clone(),
-            row("records")["visibility"].clone(),
+            row("canvas")["declared"].clone(),
+            row("canvas")["enabled"].clone(),
+            row("canvas")["origin"].clone(),
+            row("canvas")["protected"].clone(),
+            row("canvas")["visibility"].clone(),
         ),
         (
             json!(false),
-            json!(false),
-            json!("catalogue"),
+            json!(true),
+            json!("discovered"),
             json!(false),
             json!("searchable")
         )
@@ -4873,6 +4979,23 @@ async fn the_session_toolbox_states_origin_scope_and_the_reversible_switch() {
         )
     );
 
+    // The inventory flag matches the PATCH predicate: an enabled write to either catalogued-only
+    // row reaches the store's registration gate and answers Unknown tool, never a no-op 200.
+    for name in ["toolCreate", "toolRegistry"] {
+        let refused = patch_json(
+            &server,
+            &format!("{path}/{name}"),
+            json!({ "enabled": true }),
+        )
+        .await;
+
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{name}");
+        assert_eq!(
+            refused.message(),
+            format!("Unknown tool \"{name}\" in session \"{id}\".")
+        );
+    }
+
     // A CONTENT patch on a catalogue row needs a session-local source revision, which this build
     // cannot install (no runtime compiler) - the reference's capability refusal, not a 404.
     let content = patch_json(
@@ -4909,6 +5032,147 @@ async fn the_session_toolbox_states_origin_scope_and_the_reversible_switch() {
 
     assert_eq!(answer["enabled"], json!(["timeNow"]));
     assert_eq!(answer["matched"], json!(1));
+
+    server.stop().await;
+}
+
+/// R1's end-to-end axis: the four live Core thread tools are declared on a fresh request, their
+/// enabled-only PATCH moves the row the UI re-reads, and the NEXT provider request observes the
+/// same declaration state rather than a stale frozen-core omission.
+#[tokio::test]
+async fn live_thread_core_rows_track_enabled_switches_in_the_next_declaration() {
+    let root = Root::new("thread-core-switch");
+    let server = TestServer::start(&root).await;
+    let (base, script) = provider(vec![answered("unused", usage(1, 1))]).await;
+    let (id, _) = create_session(&server, &base, Some("thread core")).await;
+    let path = format!("/v1/harness/sessions/{id}/tools");
+
+    let row = |page: &Value, name: &str| -> Value {
+        page["items"]
+            .as_array()
+            .expect("a toolbox page")
+            .iter()
+            .find(|candidate| candidate["name"] == json!(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("no row named {name}"))
+    };
+    let thread_core = [
+        "threadDelete".to_owned(),
+        "threadSend".to_owned(),
+        "threadRead".to_owned(),
+        "threadList".to_owned(),
+    ];
+    let thread_tools = |request: &Value| -> Vec<String> {
+        request["tools"]
+            .as_array()
+            .expect("every provider request carries its tool array")
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .filter(|name| thread_core.iter().any(|candidate| candidate == name))
+            .map(str::to_owned)
+            .collect()
+    };
+    // A local macro rather than an async closure: the closure's returned future cannot safely
+    // borrow the prompt reference under this Rust lifetime rule, while expansion can.
+    macro_rules! run {
+        ($prompt:expr) => {{
+            let receipt = submit(&server, &id, $prompt, None).await;
+
+            assert_eq!(receipt.status, StatusCode::ACCEPTED);
+
+            let turn_id = receipt.string_at("/turn_id");
+
+            wait_for_turn(&server, &id, &turn_id, "done").await;
+        }};
+    }
+
+    let initial = get(&server, &format!("{path}?limit=100")).await;
+
+    for name in ["threadDelete", "threadSend", "threadRead", "threadList"] {
+        assert_eq!(
+            row(&initial.body, name)["enabled"],
+            json!(true),
+            "{name} starts on"
+        );
+    }
+
+    run!("declare the thread tools");
+
+    assert_eq!(
+        thread_tools(&script.requests()[0]),
+        vec![
+            "threadDelete".to_owned(),
+            "threadSend".to_owned(),
+            "threadRead".to_owned(),
+            "threadList".to_owned()
+        ]
+    );
+
+    let off = patch_json(
+        &server,
+        &format!("{path}/threadList"),
+        json!({ "enabled": false }),
+    )
+    .await;
+
+    assert_eq!(off.status, StatusCode::OK, "{}", off.body);
+
+    let after_off = get(&server, &format!("{path}?limit=100")).await;
+    let withheld = row(&after_off.body, "threadList");
+
+    // The frozen provenance is deliberately unchanged by the live switch.
+    assert_eq!(
+        (
+            withheld["declared"].clone(),
+            withheld["enabled"].clone(),
+            withheld["switchable"].clone()
+        ),
+        (json!(false), json!(false), json!(true))
+    );
+
+    run!("observe the withheld thread tool");
+
+    assert_eq!(
+        thread_tools(&script.requests()[1]),
+        vec![
+            "threadDelete".to_owned(),
+            "threadSend".to_owned(),
+            "threadRead".to_owned()
+        ]
+    );
+
+    let on = patch_json(
+        &server,
+        &format!("{path}/threadList"),
+        json!({ "enabled": true }),
+    )
+    .await;
+
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+
+    let after_on = get(&server, &format!("{path}?limit=100")).await;
+    let restored = row(&after_on.body, "threadList");
+
+    assert_eq!(
+        (
+            restored["declared"].clone(),
+            restored["enabled"].clone(),
+            restored["switchable"].clone()
+        ),
+        (json!(false), json!(true), json!(true))
+    );
+
+    run!("restore the thread tool");
+
+    assert_eq!(
+        thread_tools(&script.requests()[2]),
+        vec![
+            "threadDelete".to_owned(),
+            "threadSend".to_owned(),
+            "threadRead".to_owned(),
+            "threadList".to_owned()
+        ]
+    );
 
     server.stop().await;
 }
@@ -6784,9 +7048,13 @@ async fn an_owner_question_parks_the_run_and_the_answer_settles_it() {
             "start",
             "usage",
             "tool_call",
+            // W5b-i PIN UPDATE: the boundary precedes the `tool_result` — the answer
+            // rides the call's own stack (the host's event), while the scheduled result
+            // is delivered at the next head drain, TS's observable order
+            // (`harness.ts:18274-18280` + `:18023`).
+            "attempt_commit",
             "action_answer",
             "tool_result",
-            "attempt_commit",
             "text",
             "usage",
             "done"
@@ -6932,13 +7200,15 @@ async fn an_owner_question_parks_the_run_and_the_answer_settles_it() {
             .iter()
             .map(|row| row["event"]["type"].as_str().unwrap_or_default())
             .collect::<Vec<_>>(),
+        // W5b-i PIN UPDATE: the boundary precedes the `tool_result` (the same re-order
+        // the option pin above records), which moves `action_answer` from index 3 to 4.
         vec![
             "start",
             "usage",
             "tool_call",
+            "attempt_commit",
             "action_answer",
             "tool_result",
-            "attempt_commit",
             "text",
             "usage",
             "done"
@@ -6946,7 +7216,7 @@ async fn an_owner_question_parks_the_run_and_the_answer_settles_it() {
         "a free-text answer lands as the same event pair an option does"
     );
     assert_eq!(
-        settled_events.body["items"][3]["event"]["answer"]["choice"],
+        settled_events.body["items"][4]["event"]["answer"]["choice"],
         json!({"kind": "custom", "text": max_custom}),
         "verbatim, because the answer IS the recorded choice (4,000 characters is the boundary)"
     );
@@ -7780,8 +8050,10 @@ async fn a_session_create_body_refusal_quotes_the_reference_and_never_the_serial
         (json!("general"), "The request body must be a JSON object."),
         (json!(null), "The request body must be a JSON object."),
         (
+            // T27: ISSUE 0005 (C) widened the create route's field set to include the seeded
+            // transcript (`api.ts:3331` - `['harness', 'title', 'settings', 'messages']`).
             json!({"nope": 1}),
-            "Unknown field \"nope\". Allowed fields: harness, title, settings.",
+            "Unknown field \"nope\". Allowed fields: harness, title, settings, messages.",
         ),
         (
             json!({"harness": 123}),

@@ -296,10 +296,22 @@ impl Store {
 
         // A transcript is validated as data. `serde_json::from_value` is this port's `readHarnessMessages`:
         // the message union's serde impl IS the contract's shape, so a structural failure is exactly the
-        // condition TS reports.
+        // condition TS reports. The reader's ATTACHMENT leg (`core/snapshot.ts:764-877`) runs on top of
+        // the decode - tool media on the download profile, user media on the upload profile - and its
+        // refusal is the SAME data outcome (`sessions.ts:12894-12925`: a refusal is stored raw and
+        // explained, never a 4xx).
         let (accepted, error) =
             match serde_json::from_value::<Vec<HarnessMessage>>(body.messages.clone()) {
-                Ok(messages) => (messages, None),
+                Ok(messages) => {
+                    match attachment_refusal(&messages, &format!("thread \"{thread_id}\" messages"))
+                    {
+                        None => (messages, None),
+                        Some(violation) => (
+                            SessionState::unreadable_transcript(&violation),
+                            Some(violation),
+                        ),
+                    }
+                }
                 Err(error) => (
                     SessionState::unreadable_transcript(&error.to_string()),
                     Some(error.to_string()),
@@ -423,6 +435,49 @@ impl Store {
     }
 }
 
+/// The attachment leg of the shared transcript reader (`core/snapshot.ts:764-877`,
+/// `readHarnessMessages`): the reader re-validates every persisted entry's media on the way
+/// IN - USER entries on the UPLOAD profile (the grammar; unbounded since the
+/// unrestricted-admission wave), TOOL entries on the DOWNLOAD profile (the grammar PLUS the
+/// crate's cap gates, `crate::tools::result::download_media_refusal`) - and a violation
+/// refuses the whole document with `{label}[{index}].attachments {detail}`
+/// (`snapshot.ts:788-790`, `:867-869`). Returns the FIRST violation in entry order, or
+/// `None` when every entry's media reads clean.
+///
+/// The serde decode of [`HarnessMessage`] is the shape contract; this pass is the
+/// attachment re-validation the shared reader performs on top of it, so BOTH transcript
+/// doors run it: the whole-document write (`put_transcript`, TS `sessions.ts:12900`) and
+/// the boot restore (`store/mod.rs` `restore_session`, TS `tolerateThreadTranscripts`,
+/// `sessions.ts:4690-4733`).
+#[must_use]
+pub fn attachment_refusal(messages: &[HarnessMessage], label: &str) -> Option<String> {
+    for (index, message) in messages.iter().enumerate() {
+        let attachments = match message {
+            HarnessMessage::User { attachments, .. } | HarnessMessage::Tool { attachments, .. } => {
+                attachments
+            }
+            HarnessMessage::System { .. } | HarnessMessage::Assistant { .. } => continue,
+        };
+
+        let entry_label = format!("{label}[{index}]");
+
+        // The grammar leg runs first on both profiles (`readAttachment`'s shared rules),
+        // then the profile's own gates: the download profile's caps are the crate's
+        // `download_media_refusal`, the upload profile's are unbounded.
+        if let Err(error) = crate::attachments::validate_attachments(attachments) {
+            return Some(format!("{entry_label}.attachments {}", error.message));
+        }
+
+        if let HarnessMessage::Tool { .. } = message
+            && let Some(refusal) = crate::tools::result::download_media_refusal(attachments)
+        {
+            return Some(format!("{entry_label}.attachments {refusal}"));
+        }
+    }
+
+    None
+}
+
 /// The link set of one conversation's three reads.
 #[must_use]
 fn transcript_links(session_id: &str, thread_id: &str) -> TranscriptWriteLinks {
@@ -460,3 +515,75 @@ fn session_path(session_id: &str) -> String {
 }
 
 use crate::store::CommitOutcome;
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    use crate::contract::{AttachmentKind, HarnessAttachment};
+
+    use super::*;
+
+    /// One PNG attachment whose DECODED payload is `bytes` long: the real magic signature
+    /// first (the grammar leg's signature check reads it), zeros after, canonical base64
+    /// over the whole thing, and `size` equal to the decoded length as the grammar demands.
+    fn png_attachment(id: &str, bytes: usize) -> HarnessAttachment {
+        let mut payload = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        payload.resize(bytes, 0);
+
+        HarnessAttachment {
+            id: id.to_owned(),
+            kind: AttachmentKind::Image,
+            marker: "[Image 1]".to_owned(),
+            name: "shot.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: bytes as u64,
+            data: BASE64.encode(payload),
+        }
+    }
+
+    /// THE BYTE LEG OF THE READER'S ATTACHMENT VALIDATION, literally: a tool entry four bytes
+    /// past the download profile's per-file cap passes the grammar and is refused by the cap
+    /// gate, wrapped in the reader's `{label}[{index}].attachments {detail}` sentence with the
+    /// gate's own decoded-byte detail (`attachments.ts:492-494`, pinned byte-for-byte in
+    /// `tools::result`).
+    #[test]
+    fn the_attachment_leg_reports_a_tool_entry_past_the_download_byte_cap() {
+        let messages = vec![HarnessMessage::Tool {
+            content: "saved".to_owned(),
+            tool_call_id: "call-1".to_owned(),
+            name: "download".to_owned(),
+            attachments: vec![png_attachment("dl-1", 20 * 1024 * 1024 + 4)],
+            outcome: None,
+            included: None,
+            message_id: None,
+        }];
+
+        assert_eq!(
+            attachment_refusal(&messages, "thread \"t1\" messages"),
+            Some(
+                "thread \"t1\" messages[0].attachments attachments[0].data is 20971524 bytes, \
+                 above the 20971520-byte attachment limit."
+                    .to_owned()
+            )
+        );
+    }
+
+    /// THE USER LEG IS THE UNBOUNDED UPLOAD PROFILE: the same entry on a user message reads
+    /// clean (grammar only), because submit/restore admission carries no count or byte cap.
+    #[test]
+    fn the_attachment_leg_keeps_user_entries_unbounded() {
+        let messages = vec![HarnessMessage::User {
+            content: "look".to_owned(),
+            attachments: vec![png_attachment("att-1", 20 * 1024 * 1024 + 4)],
+            included: None,
+            message_id: None,
+        }];
+
+        assert_eq!(
+            attachment_refusal(&messages, "thread \"t1\" messages"),
+            None
+        );
+    }
+}

@@ -106,10 +106,12 @@ OPTIONS:
                              EADDRINUSE (start.ts:421-440), so this bind does too -
                              nothing is killed and the process exits 1.
         --database-root <dir>
-                             Durable state root. <dir>/harness/state.json is the
-                             session and definition document and
-                             <dir>/harness/sessions/<id>/events.jsonl is one
-                             session's journal.
+                             Durable state root (persistence v2). <dir>/harness/index.json
+                             is the header (the session index), each session's record is
+                             <dir>/harness/sessions/<id>/session.json with its transcripts
+                             under sessions/<id>/threads/ and its events.jsonl journal in
+                             the same footprint, and <dir>/harness/agents.json is the
+                             global agent overlay.
                              Default <repo-parent>/temporary/dump, the same dump
                              boundary the TypeScript service uses.
         --static-root <dir>  Serve a built UI beside the API, on the paths the API
@@ -1024,7 +1026,7 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&text).expect("the manifest text is JSON");
 
-        assert_eq!(parsed["counts"]["templates"], serde_json::json!(52));
+        assert_eq!(parsed["counts"]["templates"], serde_json::json!(55));
         assert_eq!(
             parsed["delivery_surface"]["static_mirror"]["root"],
             serde_json::json!("/srv/ui/dist")

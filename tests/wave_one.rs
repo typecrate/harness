@@ -7,14 +7,15 @@
 //!
 //! WHAT IS DELIBERATELY A PLACEHOLDER HERE
 //! ---------------------------------------
-//! Two of the four operations answer `500` after their full gate sequence, because the ENGINE they
-//! write is not part of this wave and the wave that owns it does not exist yet:
+//! ONE of the four operations still answers `500` after its full gate sequence, because the
+//! contract field it needs is not part of this wave:
 //!
-//!   * `GET  .../records` - no record store in this port (`src/api/records.rs`'s module doc states
-//!     the whole argument), so there is no `store_rev` to print.
 //!   * `PATCH .../blocks/{block_id}` - `contract::HarnessMessage` carries no `included` /
 //!     `reasoningIncluded` field, and adding them touches 27 construction sites in files this wave
 //!     does not own (`src/api/turns.rs`'s handler doc states the same).
+//!
+//! (`GET .../records` WAS the second placeholder; W9b/T20 landed the record engine's observation
+//! plane and the route's projection, so it now answers — pinned below.)
 //!
 //! What IS implemented and is therefore pinned exactly: the route table (see `tests/routes.rs`),
 //! every gate and refusal sentence in TS's order, the request and response DTOs, the `toolSettings`
@@ -672,11 +673,11 @@ fn the_record_store_joins_the_stream_vocabulary() {
 }
 
 // ---------------------------------------------------------------------------
-// 3 - `GET .../records`: the gates, then the placeholder
+// 3 - `GET .../records`: the gates, then the read surface (W9b)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_records_route_runs_its_gates_before_the_placeholder() {
+async fn the_records_route_runs_its_gates_then_answers_the_read_surface() {
     let root = Root::new("records");
     let records = |session: &str, query: &str| -> String {
         format!(
@@ -726,30 +727,43 @@ async fn the_records_route_runs_its_gates_before_the_placeholder() {
             .assert_refusal(400, SAFE_MAX_SENTENCE);
     }
 
-    // 3. A real session and a well-formed cursor - the one answer this build cannot give yet. The
-    // last figure is `Number.MAX_SAFE_INTEGER`, which the gate accepts.
+    // 3. A real session and a well-formed cursor - the READ SURFACE (W9b/T20 replaced the 500).
+    // The last figure is `Number.MAX_SAFE_INTEGER`, which the gate accepts.
     // `?since=+7` IS accepted, on the decoder's rule rather than the gate's: a query value is
     // form-decoded, so `+` becomes a space, and `paramOf` trims (`decodeComponent` and `paramOf`
     // both do this in TS, `api.ts:481-488`) - one reason the gate sees `7` and not `+7`.
-    for query in [
-        "",
-        "?since=0",
-        "?since=7",
-        "?since=+7",
-        "?since=9007199254740991",
+    //
+    // A FRESH session's store answers at the zero watermarks: no `since` is the snapshot (empty
+    // collections and feed), `since` 0 is an empty delta with `reset: false` (`since ===
+    // storeRev` is CURRENT, not a reset — records.ts:5239-5244), and ANY `since` above the zero
+    // watermark is the honest `reset: true` (the cursor is ahead of a store that never moved).
+    // The full shape pins (collection rows, change envelopes, the bumped counter, the stream
+    // frame) live in `the_records_read_surface_answers_the_snapshot_and_the_delta` below.
+    for (query, reset) in [
+        ("", None),
+        ("?since=0", Some(false)),
+        ("?since=7", Some(true)),
+        ("?since=+7", Some(true)),
     ] {
         let reply = Reply::get(&root, &records(&session, query)).await;
 
-        assert_eq!(reply.status, 500, "`{query}` reaches the engine gap");
-        assert_eq!(
-            reply.message(),
-            "The record store is not implemented on this build; GET records answers once the record-store stage lands."
-        );
-        assert!(
-            !reply.headers.contains_key(&EPOCH_HEADER),
-            "a 500 is a refusal too, so it carries no epoch"
-        );
+        assert_eq!(reply.status, 200, "`{query}` answers the read surface");
+        assert_eq!(reply.body["session_id"], json!(session));
+        assert_eq!(reply.body["revision"], json!(0));
+        assert_eq!(reply.body["store_rev"], json!(0));
+        assert_eq!(reply.body["collections_rev"], json!(0));
+        assert_eq!(reply.body["changes"], json!([]));
+
+        if let Some(reset) = reset {
+            assert_eq!(reply.body["reset"], json!(reset), "`{query}`");
+        }
     }
+
+    let ahead = Reply::get(&root, &records(&session, "?since=9007199254740991")).await;
+
+    assert_eq!(ahead.status, 200);
+    assert_eq!(ahead.body["changes"], json!([]));
+    assert_eq!(ahead.body["reset"], json!(true));
 
     // 4. The verb gate is the route table's, so `records` answers 405 with the one verb it
     // declares rather than a 404.
@@ -762,6 +776,268 @@ async fn the_records_route_runs_its_gates_before_the_placeholder() {
                 contract::HARNESS_API_ROOT
             ),
         );
+}
+
+/// W9b/T20 — the records read surface ANSWERS: the snapshot's whole body (four built-ins in
+/// declaration order, their field descriptors, the change envelopes of real writes), the delta's
+/// `since`/`reset` contract, the bumped `records` counter as `X-Harness-Revision`, and the
+/// `records.updated` stream frame the write side publishes (`api.ts:1595-1620`'s case: the two
+/// watermarks and never a record). The writes ride the SESSION TOOL route so the whole chain —
+/// dispatch arm, record door, engine, commit, hub — is exercised over the wire.
+///
+/// The two `at`/`updated_at` stamps are the call's own wall-clock ISO text (non-deterministic), so
+/// each is CAPTURED from the first answer and the rest of the document is pinned exact around it.
+#[tokio::test]
+async fn the_records_read_surface_answers_the_snapshot_and_the_delta() {
+    let root = Root::new("records-read");
+    let records = |session: &str, query: &str| -> String {
+        format!(
+            "{}/sessions/{session}/records{query}",
+            contract::HARNESS_API_ROOT
+        )
+    };
+    let session = create_session(&root.path).await;
+
+    // The hub listener: `records.updated` frames only, payloads collected in arrival order.
+    let runtime = runtime::runtime_for(&root.path).expect("the runtime the route built");
+    let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&frames);
+    let _subscription = runtime.hub.subscribe(std::sync::Arc::new(
+        move |event: &typecrate_harness::events::HubEvent| {
+            if event.kind == "records.updated" {
+                sink.lock()
+                    .expect("the listener mutex")
+                    .push(event.payload.clone());
+            }
+        },
+    ));
+
+    // 1. The bootstrap read of a FRESH store: every built-in whole, in declaration order, with
+    // its field descriptor (key/type/required/values — `required` is a plain boolean, an absent
+    // flag is `false`, and only an enum carries `values`).
+    let snapshot = Reply::get(&root, &records(&session, "")).await;
+
+    assert_eq!(snapshot.status, 200, "{}", snapshot.message());
+    snapshot.assert_success_headers(Some(0));
+    assert_eq!(
+        snapshot.body["collections"],
+        json!([
+            {
+                "name": "tasks",
+                "store_rev": 0,
+                "count": 0,
+                "fields": [
+                    { "key": "text", "type": "text", "required": true },
+                    { "key": "completed", "type": "boolean", "required": false }
+                ],
+                "entries": []
+            },
+            {
+                "name": "chapters",
+                "store_rev": 0,
+                "count": 0,
+                "fields": [
+                    { "key": "title", "type": "text", "required": true },
+                    { "key": "summary", "type": "text", "required": true },
+                    { "key": "content", "type": "text", "required": false },
+                    { "key": "status", "type": "enum", "required": false, "values": ["planned", "draft", "complete"] },
+                    { "key": "order", "type": "integer", "required": false }
+                ],
+                "entries": []
+            },
+            {
+                "name": "profiles",
+                "store_rev": 0,
+                "count": 0,
+                "fields": [
+                    { "key": "name", "type": "text", "required": true },
+                    { "key": "description", "type": "text", "required": true },
+                    { "key": "traits", "type": "strings", "required": false },
+                    { "key": "notes", "type": "text", "required": false }
+                ],
+                "entries": []
+            },
+            {
+                "name": "locations",
+                "store_rev": 0,
+                "count": 0,
+                "fields": [
+                    { "key": "name", "type": "text", "required": true },
+                    { "key": "description", "type": "text", "required": true },
+                    { "key": "notes", "type": "text", "required": false }
+                ],
+                "entries": []
+            }
+        ]),
+        "the four built-ins, declaration order, descriptors and all"
+    );
+    assert_eq!(snapshot.body["changes"], json!([]));
+
+    // 2. One ADD through the session tool route — the record door over the wire. The manual call's
+    // identity is the session's entry agent (`instruct`) with no conversation, so the attribution
+    // is `updated_by`/`by` = "instruct" and NO thread id (the store's "no conversation" spelling
+    // becomes ABSENT — Decision L).
+    let execution = Reply::post(
+        &root,
+        &format!(
+            "{}/sessions/{session}/tools/tasks/executions",
+            contract::HARNESS_API_ROOT
+        ),
+        json!({ "parameters": { "tasks": [{ "text": "ship W9b" }] } }),
+    )
+    .await;
+
+    assert_eq!(execution.status, 200, "{}", execution.message());
+    let added: Value =
+        serde_json::from_str(execution.body["result"].as_str().expect("a JSON result"))
+            .expect("the add answers");
+
+    assert_eq!(added["addedIds"], json!(["1"]));
+    assert_eq!(
+        added["counts"],
+        json!({ "total": 1, "completed": 0, "pending": 1 })
+    );
+
+    let at = added["entry"]["updatedAt"]
+        .as_str()
+        .expect("the write stamps its call time")
+        .to_owned();
+
+    // The frame the write side published: the two watermarks and never a record.
+    assert_eq!(
+        *frames.lock().expect("the listener mutex"),
+        vec![json!({ "records": { "store_rev": 1, "collections_rev": 0 } })],
+        "one call = one `records.updated` frame (records.ts:5062-5085)"
+    );
+
+    // 3. The snapshot AFTER the write: the tasks row (declared fields ride inline beside the
+    // fixed keys; a `getOnly` body would be ABSENT), and the store-wide change envelope — `seq`
+    // is the store-wide position, `rev` the collection's own revision.
+    let written = Reply::get(&root, &records(&session, "")).await;
+
+    assert_eq!(written.status, 200);
+    written.assert_success_headers(Some(1));
+    assert_eq!(written.body["store_rev"], json!(1));
+    assert_eq!(written.body["collections_rev"], json!(0));
+    assert_eq!(
+        written.body["collections"][0]["entries"],
+        json!([
+            {
+                "id": "1",
+                "rev": 1,
+                "updated_by": "instruct",
+                "updated_at": at,
+                "text": "ship W9b",
+                "completed": false
+            }
+        ])
+    );
+    assert_eq!(
+        written.body["changes"],
+        json!([
+            {
+                "seq": 1,
+                "collection": "tasks",
+                "rev": 1,
+                "id": "1",
+                "op": "add",
+                "by": "instruct",
+                "at": at,
+                "item_rev": 1
+            }
+        ])
+    );
+
+    // 4. The delta contract: `since` 0 carries the event; `since` 1 is current and empty; a
+    // `since` above the watermark is the honest `reset: true`.
+    let delta = Reply::get(&root, &records(&session, "?since=0")).await;
+
+    assert_eq!(delta.status, 200);
+    delta.assert_success_headers(Some(1));
+    assert_eq!(delta.body["store_rev"], json!(1));
+    assert_eq!(delta.body["collections_rev"], json!(0));
+    assert_eq!(
+        delta.body["changes"],
+        json!([
+            {
+                "seq": 1,
+                "collection": "tasks",
+                "rev": 1,
+                "id": "1",
+                "op": "add",
+                "by": "instruct",
+                "at": at,
+                "item_rev": 1
+            }
+        ])
+    );
+    assert_eq!(delta.body["reset"], json!(false));
+
+    let current = Reply::get(&root, &records(&session, "?since=1")).await;
+
+    assert_eq!(current.status, 200);
+    assert_eq!(current.body["changes"], json!([]));
+    assert_eq!(current.body["reset"], json!(false));
+
+    let rewound = Reply::get(&root, &records(&session, "?since=5")).await;
+
+    assert_eq!(rewound.status, 200);
+    assert_eq!(rewound.body["changes"], json!([]));
+    assert_eq!(rewound.body["reset"], json!(true));
+
+    // 5. A guarded PATCH (the read rev it took is the token) advances the collection revision,
+    // names the moved field in the feed, and moves the counter again.
+    let patched = Reply::post(
+        &root,
+        &format!(
+            "{}/sessions/{session}/tools/tasks/executions",
+            contract::HARNESS_API_ROOT
+        ),
+        json!({ "parameters": { "tasks": [{ "id": "1", "completed": true }], "expects": [{ "id": "1", "rev": 1 }] } }),
+    )
+    .await;
+
+    assert_eq!(patched.status, 200, "{}", patched.message());
+    let patched: Value =
+        serde_json::from_str(patched.body["result"].as_str().expect("a JSON result"))
+            .expect("the patch answers");
+
+    assert_eq!(patched["changedIds"], json!(["1"]));
+    assert_eq!(
+        patched["counts"],
+        json!({ "total": 1, "completed": 1, "pending": 0 })
+    );
+
+    let moved = Reply::get(&root, &records(&session, "?since=1")).await;
+
+    assert_eq!(moved.status, 200);
+    moved.assert_success_headers(Some(2));
+    assert_eq!(moved.body["store_rev"], json!(2));
+    assert_eq!(
+        moved.body["changes"],
+        json!([
+            {
+                "seq": 2,
+                "collection": "tasks",
+                "rev": 2,
+                "id": "1",
+                "op": "update",
+                "by": "instruct",
+                "at": patched["entry"]["updatedAt"].as_str().expect("a stamp"),
+                "fields": ["completed"],
+                "item_rev": 2
+            }
+        ])
+    );
+
+    // The second write published its own frame: two frames, both watermarks-only.
+    assert_eq!(
+        *frames.lock().expect("the listener mutex"),
+        vec![
+            json!({ "records": { "store_rev": 1, "collections_rev": 0 } }),
+            json!({ "records": { "store_rev": 2, "collections_rev": 0 } }),
+        ],
+    );
 }
 
 // ---------------------------------------------------------------------------

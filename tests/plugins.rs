@@ -34,6 +34,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use typecrate_harness::config::ServerConfig;
+use typecrate_harness::persistence;
 use typecrate_harness::runtime;
 use typecrate_harness::server;
 
@@ -57,13 +58,14 @@ const LIMIT_MESSAGE: &str =
 const CATALOGUE: [&str; 3] = ["async-ping", "context-compaction", "context-trimmer"];
 
 /// The EFFECTIVE values of a compaction plugin nobody has touched, except the limit: the
-/// row projects every DECLARED key (`plugins.ts valuesOf`), and the compactor declares six.
-/// The five that no test patches stay at their declared defaults, so writing them once here
+/// row projects every DECLARED key (`plugins.ts valuesOf`), and the compactor declares seven.
+/// The six that no test patches stay at their declared defaults, so writing them once here
 /// keeps each assertion about `contextLimit` honest about the whole map.
 fn compaction_values(limit: Value) -> Value {
     json!({
         "contextLimit": limit,
         "modelLimits": "{}",
+        "headroomRatio": 0.15,
         "enabled": true,
         "minTokens": 200,
         "safetyTurns": 6,
@@ -126,38 +128,48 @@ impl Root {
         Self { path }
     }
 
-    /// `<root>/harness/state.json` (`persistence::state_file_path`).
+    /// `<root>/harness/index.json` - the v2 document header, the file whose absence means
+    /// "first run" (`persistence::index_file_path`).
     fn state_file(&self) -> PathBuf {
-        self.path.join("harness").join("state.json")
+        self.path
+            .join("harness")
+            .join(typecrate_harness::persistence::HARNESS_INDEX_FILE)
     }
 
-    /// The durable document, read from DISK: what a durability assertion is about is that the BYTES
-    /// landed, not that a second round trip agrees.
+    /// The durable tree read from DISK as ONE merged document (index header fields + every
+    /// `session.json` record with its transcripts re-attached): what a durability assertion is
+    /// about is that the BYTES landed, not that a second round trip agrees.
     fn state(&self) -> Value {
-        let text = self.state_text();
-
-        serde_json::from_str(&text).expect("state.json is JSON")
+        read_fixture_document(&self.path)
     }
 
+    /// The tree's raw text - the index first, then every session shard - which is what "no secret
+    /// anywhere in the tree" and the key-order pins are asserted against.
     fn state_text(&self) -> String {
-        fs::read_to_string(self.state_file())
-            .unwrap_or_else(|error| panic!("`{}` must exist: {error}", self.state_file().display()))
-    }
+        let mut text = fs::read_to_string(self.state_file()).unwrap_or_else(|error| {
+            panic!("`{}` must exist: {error}", self.state_file().display())
+        });
 
-    /// Replaces the durable document with a hand-edited one - the way an operator or a future
-    /// migration would. The parent directory is created because a fixture may run before the server
-    /// ever wrote a document.
-    fn write_state(&self, document: &Value) {
-        if let Some(parent) = self.state_file().parent() {
-            fs::create_dir_all(parent)
-                .unwrap_or_else(|error| panic!("`{}`: {error}", parent.display()));
+        let sessions = self.path.join("harness").join("sessions");
+
+        if let Ok(entries) = fs::read_dir(&sessions) {
+            for entry in entries.flatten() {
+                let file = entry.path().join("session.json");
+
+                if let Ok(shard) = fs::read_to_string(&file) {
+                    text.push('\n');
+                    text.push_str(&shard);
+                }
+            }
         }
 
-        fs::write(
-            self.state_file(),
-            serde_json::to_string_pretty(document).expect("the fixture is JSON"),
-        )
-        .unwrap_or_else(|error| panic!("`{}`: {error}", self.state_file().display()));
+        text
+    }
+
+    /// Replaces the durable tree with a hand-edited document - the way an operator or a future
+    /// migration would - written as the v2 shard set.
+    fn write_state(&self, document: &Value) {
+        write_fixture_document(&self.path, document);
     }
 }
 
@@ -491,34 +503,22 @@ async fn the_catalogue_answers_both_builtins_with_their_declared_metadata_and_va
         "the row IS the plugin's own metadata beside the values in force"
     );
 
-    // `context-compaction`, byte for byte. This literal was stale in every field the 2026-11
-    // plugin-host push moved: the description text, FIVE hooks instead of one, the SIX declared
-    // settings (contextLimit, modelLimits, enabled, minTokens, safetyTurns, mode) instead of
-    // one, the 200000 default that replaced 100000, and the reserved `enabled` row key.
-    // Cross-checked against the parity reference
-    // `packages/underload/harness/src/plugins/context-compaction.plugin.ts:364-446` for every
-    // structural field (name, title, version, tags, hooks, and each setting's key/label/type/
-    // default/min/step) and against the shipped catalogue in `src/plugins.rs` for the prose.
+    // `context-compaction`, byte for byte against the TS AUTHORITY -
+    // `packages/underload/harness/src/engine/plugins/context-compaction.plugin.ts`'s `metadata`
+    // export (W14c/T30 re-sync: the prose was previously pinned against the shipped catalogue in
+    // `src/plugins.rs`, a self-referential check that had drifted with it). The description is the
+    // descriptor's pinned ONE-LINER (the same string `session-plugins-api.test.ts:477` pins on the
+    // TS wire), and the six setting descriptions (`contextLimit`, `modelLimits`, `enabled`,
+    // `minTokens`, `safetyTurns`, `mode`) are ABSENT here exactly as the descriptor declares them
+    // - the 2026-11-12 settings-pane ruling, the same rule the `headroomRatio` row below already
+    // followed. Structural fields (name, title, version, tags, hooks, each setting's
+    // key/label/type/default/min/step) were already at parity and did not move.
     assert_eq!(
         page.body["items"][1],
         json!({
             "name": "context-compaction",
             "title": "Context Compaction",
-            "description": "Watches each agent conversation against a context limit and, when the \
-                    limit is reached, compacts the conversation at the turn boundary before the \
-                    next model request is sent. In the default \"summarize\" mode the \
-                    conversation does the work: the thread is parked, an instruction the plugin \
-                    commits into the transcript is answered by this same agent with a summary of \
-                    what is done, what it is working on and where it left off, and everything \
-                    before that instruction (and the turns between it and the answer) stops being \
-                    sent. The thread resumes with a nudge to continue, and the context is small \
-                    again: the instruction plus the agent's own summary. The older \"exclude\" \
-                    mode prunes only the tool units a later success already answered. Neither \
-                    mode deletes anything: a withheld unit keeps its place in history and can be \
-                    switched back on. The limit is the firing point: compaction starts as soon as \
-                    the estimate reaches the effective limit, which is the per-model override for \
-                    the model the conversation is running, capped by that model's declared \
-                    context window when one is declared.",
+            "description": "Compacts the thread context when the conversation reaches a configured token threshold.",
             // C1/R2: the display-only prompt this plugin sends to the model. It sits right after
             // `description` because that is the contract's member order
             // (`harness-api.ts:1128-1141`, YAML `PluginSummary.system_prompt` after `description`),
@@ -547,46 +547,31 @@ async fn the_catalogue_answers_both_builtins_with_their_declared_metadata_and_va
                     "type": "number",
                     "default": 200000,
                     "min": 1000,
-                    "step": 1000,
-                    "description": "The firing point: estimated tokens a conversation may reach \
-                            before this plugin compacts it, measured with the ~4 characters/token \
-                            estimate the UI context bar uses, anchored on the reported prompt \
-                            size of the last request that reported usage — so after the first \
-                            report it can differ from the bar by whatever the tool schemas and \
-                            message framing actually cost. There is no separate headroom: the \
-                            estimate at or above this number fires the pass on that turn. It is \
-                            this value unless modelLimits overrides it for the model this \
-                            conversation runs, or caps it at that model's declared context \
-                            window. Set to 0 to turn compaction off for every model."
+                    "step": 1000
                 },
                 {
                     "key": "modelLimits",
                     "label": "Per-model limits (JSON)",
                     "type": "string",
-                    "default": "{}",
-                    "description": "A JSON object keyed by model id, each value `{ \"limit\": \
-                            number, \"window\": number }` — both optional. `limit` replaces \
-                            contextLimit for that model, for an operator who is willing to pay \
-                            more (or less) for one model than for the rest. `window` states the \
-                            model's HARD context window: it caps whatever limit is in force, so a \
-                            512000 ceiling on a 262144-token model still compacts around the 256k \
-                            behaviour rather than waiting for a size the provider never accepts. \
-                            Example: `{\"gpt-4o\": {\"limit\": 512000, \"window\": 131072}, \
-                            \"llama-8b\": {\"window\": 8192}}`. The model id is read live from \
-                            the agent, so switching models changes the ceiling on the next turn. \
-                            Anything malformed — broken JSON, a value that is not an object, a \
-                            non-positive or non-numeric limit — is ignored and the global limit \
-                            applies, never an error."
+                    "default": "{}"
+                },
+                // THE HEADROOM ROW (2026-11-17, declared by T4): byte-faithful to the current TS
+                // descriptor - which declares NO help paragraph, so the wire row OMITS the
+                // `description` key entirely (the contract's absent-not-null rule).
+                {
+                    "key": "headroomRatio",
+                    "label": "Headroom before a declared window (ratio)",
+                    "type": "number",
+                    "default": 0.15,
+                    "min": 0,
+                    "max": 0.5,
+                    "step": 0.01
                 },
                 {
                     "key": "enabled",
                     "label": "Compact conversations",
                     "type": "boolean",
-                    "default": true,
-                    "description": "Runs compaction on or off, in either mode. Off changes nothing \
-                            else: the limit is still read, the context bar still measures, and no \
-                            other plugin is affected. It is the switch an operator expects when \
-                            they want the behaviour gone without removing the built-in."
+                    "default": true
                 },
                 {
                     "key": "minTokens",
@@ -594,20 +579,7 @@ async fn the_catalogue_answers_both_builtins_with_their_declared_metadata_and_va
                     "type": "number",
                     "default": 200,
                     "min": 0,
-                    "step": 50,
-                    "description": "A pass must withhold at least this many estimated tokens, or \
-                            it does nothing at all — no flag write, no persistence notification, \
-                            no save. A prune that saves 40 tokens is a provider prompt-cache \
-                            invalidation for nothing, so this floor is what makes running on \
-                            every turn cheap. Measured as a difference of the same estimate, so \
-                            any provider anchor cancels out of it and only the withheld \
-                            characters count. In \"summarize\" mode the same number is read the \
-                            other way round, as a trivial floor on the LIVE estimate: a \
-                            conversation smaller than this is never worth a compaction round \
-                            trip, so the pass refuses rather than paying for a summary of a \
-                            handful of turns. Set it to 0 to remove the floor, which a small \
-                            per-model limit needs: a floor above that limit would never be \
-                            crossed."
+                    "step": 50
                 },
                 {
                     "key": "safetyTurns",
@@ -615,41 +587,19 @@ async fn the_catalogue_answers_both_builtins_with_their_declared_metadata_and_va
                     "type": "number",
                     "default": 6,
                     "min": 0,
-                    "step": 1,
-                    "description": "How many units at the END of the conversation no pass may \
-                            touch. A unit is one assistant tool-call block plus its results, or \
-                            one standalone message. The horizon counts UNITS from the end, never \
-                            the per-run turn counter: a failure the model has not moved past yet \
-                            is the highest-signal thing in the window, and pruning it is how an \
-                            agent repeats the call it just watched fail. 0 removes the horizon. \
-                            It belongs to \"exclude\" mode; \"summarize\" mode needs no horizon \
-                            because the recent tail is exactly what the agent is summarizing."
+                    "step": 1
                 },
                 {
                     "key": "mode",
                     "label": "Compaction mode",
                     "type": "string",
-                    "default": "summarize",
-                    "description": "Which compaction runs when the limit is reached. \"summarize\" \
-                            — the default since the 2026-11-10 context-compaction ruling — parks \
-                            the conversation at the turn boundary and lets its NEXT model turn \
-                            write the summary: the agent condenses what is done, what it is \
-                            working on and where it left off, everything before that instruction \
-                            stops being sent, and the conversation resumes with a nudge. \
-                            \"exclude\" is the earlier behaviour: a superseded tool unit keeps \
-                            its place in canonical history and simply stops being sent, which is \
-                            the reversible option the evidence favours and the cheaper one — no \
-                            extra model turn. \"annotate\" — replace the result with a one-line \
-                            handle back to the full text — is the planned SECOND WRITER over the \
-                            same candidate list the policy already computes before writing \
-                            anything, and any value other than these two (including that one) \
-                            behaves as \"exclude\", the flow that cannot spend a model turn by \
-                            accident. The value actually used is reported in the pass diagnostic."
+                    "default": "summarize"
                 }
             ],
             "values": {
                 "contextLimit": 200000,
                 "modelLimits": "{}",
+                "headroomRatio": 0.15,
                 "enabled": true,
                 "minTokens": 200,
                 "safetyTurns": 6,
@@ -657,6 +607,254 @@ async fn the_catalogue_answers_both_builtins_with_their_declared_metadata_and_va
             }
         }),
         "the row IS the plugin's own metadata beside the values in force"
+    );
+
+    server.stop().await;
+}
+
+/// The TRIMMER row, byte-for-byte against the current TS descriptor
+/// (`packages/underload/harness/src/engine/plugins/context-trimmer.plugin.ts:446-761`, re-synced
+/// 2026-12-21 by W12c/T25). This is the mirror discipline the tools rows use: the literal below was
+/// transcribed from the reference source, and a drift in ONE label, default, bound or hint fails
+/// this test - and the stale pre-2026-11-13 spellings are pinned ABSENT by name.
+#[tokio::test]
+async fn the_trimmer_row_is_byte_faithful_to_the_current_descriptor() {
+    let root = Root::new("trimmer-row");
+    let server = TestServer::start(&root).await;
+
+    let page = list(&server, "").await;
+    let row = &page.body["items"][2];
+
+    assert_eq!(row["name"], "context-trimmer");
+    assert_eq!(row["title"], "Context Trimmer");
+    assert_eq!(
+        row["description"],
+        "Withholds superseded tool units, stale tool requests and thinking; deletes nothing."
+    );
+    assert_eq!(row["version"], "1.0.0");
+    assert_eq!(row["tags"], json!(["context", "trimming", "lifecycle"]));
+    assert_eq!(row["hooks"], json!(["turn.before"]));
+    assert_eq!(row["builtin"], json!(true));
+    assert_eq!(row["enabled"], json!(true));
+
+    // THE 17-KEY SURFACE, in declaration order (the descriptor list IS the render order).
+    assert_eq!(
+        row["settings"],
+        json!([
+            {
+                "key": "enabled",
+                "label": "Context trimming",
+                "type": "boolean",
+                "default": true,
+                "description": "Turns each policy off from the next turn; entries already withheld stay out."
+            },
+            {
+                "key": "trimInvalidTools",
+                "label": "Automatic Trim Invalid Tools",
+                "type": "boolean",
+                "default": true,
+                "description": "Trims nothing until a later included completed call answers every tool name it called.",
+                "group": { "id": "invalid-tools", "title": "Invalid Tools" }
+            },
+            {
+                "key": "invalidToolTurns",
+                "label": "Invalid tools · trim after (tool turns)",
+                "type": "number",
+                "default": 2,
+                "min": 0,
+                "max": 4096,
+                "step": 1,
+                "description": "Protects the newest N tool turns; 0 protects none.",
+                "group": { "id": "invalid-tools", "title": "Invalid Tools" },
+                "parentKey": "trimInvalidTools"
+            },
+            {
+                "key": "invalidOutcomes",
+                "label": "Outcomes that count as invalid",
+                "type": "string",
+                "default": "failed,rejected",
+                "description": "Comma-separated subset of failed, rejected, cancelled, empty; empty means a blank result.",
+                "group": { "id": "invalid-tools", "title": "Invalid Tools" },
+                "parentKey": "trimInvalidTools"
+            },
+            {
+                "key": "trimThoughts",
+                "label": "Automatic Trim Thoughts",
+                "type": "boolean",
+                "default": true,
+                "group": { "id": "chain-of-thoughts", "title": "Chain of Thoughts" }
+            },
+            {
+                "key": "thoughtTurns",
+                "label": "Thoughts · trim after (model steps)",
+                "type": "number",
+                "default": 2,
+                "min": 0,
+                "max": 4096,
+                "step": 1,
+                "description": "Protects the newest N model steps; the newest step always travels.",
+                "group": { "id": "chain-of-thoughts", "title": "Chain of Thoughts" },
+                "parentKey": "trimThoughts"
+            },
+            {
+                "key": "minThoughtChars",
+                "label": "Minimum thinking saved per pass (characters)",
+                "type": "number",
+                "default": 0,
+                "min": 0,
+                "max": 1000000,
+                "step": 50,
+                "group": { "id": "chain-of-thoughts", "title": "Chain of Thoughts" },
+                "parentKey": "trimThoughts"
+            },
+            {
+                "key": "dropSupersededToolCalls",
+                "label": "Automatic Trim Superseded Tools",
+                "type": "boolean",
+                "default": true,
+                "group": { "id": "superseded-tools", "title": "Superseded Tools" }
+            },
+            {
+                "key": "supersededTurns",
+                "label": "Superseded tools · trim after (tool turns)",
+                "type": "number",
+                "default": 2,
+                "min": 0,
+                "max": 4096,
+                "step": 1,
+                "group": { "id": "superseded-tools", "title": "Superseded Tools" },
+                "parentKey": "dropSupersededToolCalls"
+            },
+            {
+                "key": "supersedeMatch",
+                "label": "Supersession match",
+                "type": "string",
+                "default": "name",
+                "description": "'name' matches any later call of the tool; 'fingerprint' needs identical arguments.",
+                "group": { "id": "superseded-tools", "title": "Superseded Tools" },
+                "parentKey": "dropSupersededToolCalls"
+            },
+            {
+                "key": "dropDuplicateCalls",
+                "label": "Automatic Trim Duplicate Tools",
+                "type": "boolean",
+                "default": false,
+                "description": "Needs an exact re-run with identical arguments; supersedeMatch does not widen it.",
+                "group": { "id": "duplicate-tools", "title": "Duplicate Tools" }
+            },
+            {
+                "key": "duplicateTurns",
+                "label": "Duplicate tools · trim after (tool turns)",
+                "type": "number",
+                "default": 2,
+                "min": 0,
+                "max": 4096,
+                "step": 1,
+                "group": { "id": "duplicate-tools", "title": "Duplicate Tools" },
+                "parentKey": "dropDuplicateCalls"
+            },
+            {
+                "key": "truncateToolRequests",
+                "label": "Automatic Truncate Tool Requests",
+                "type": "boolean",
+                "default": false,
+                "description": "Drops the request entry only; its tool results stay in the request.",
+                "group": { "id": "tool-requests", "title": "Tool Requests" }
+            },
+            {
+                "key": "truncateTurns",
+                "label": "Truncate tool requests after (tool turns)",
+                "type": "number",
+                "default": 2,
+                "min": 0,
+                "max": 4096,
+                "step": 1,
+                "group": { "id": "tool-requests", "title": "Tool Requests" },
+                "parentKey": "truncateToolRequests"
+            },
+            {
+                "key": "minTokens",
+                "label": "Minimum saving per pass (tokens)",
+                "type": "number",
+                "default": 0,
+                "min": 0,
+                "max": 1000000,
+                "step": 50,
+                "description": "Each tool axis must save this many tokens, or it writes nothing; thinking is never gated.",
+                "group": { "id": "global-limits", "title": "Global Limits" }
+            },
+            {
+                "key": "safetyUnits",
+                "label": "Recent units to protect",
+                "type": "number",
+                "default": 0,
+                "min": 0,
+                "max": 4096,
+                "step": 1,
+                "group": { "id": "global-limits", "title": "Global Limits" }
+            },
+            {
+                "key": "maxUnits",
+                "label": "Maximum units per pass",
+                "type": "number",
+                "default": 0,
+                "min": 0,
+                "max": 4096,
+                "step": 1,
+                "description": "Tool units one axis may withhold per pass; 0 is unbounded, not disabled.",
+                "group": { "id": "global-limits", "title": "Global Limits" }
+            }
+        ]),
+        "the row IS the plugin's own metadata beside the values in force - every label, bound and \
+         hint transcribed from `context-trimmer.plugin.ts`"
+    );
+
+    // THE STALE SPELLINGS ARE GONE: the three pre-2026-11-13 keys this row carried before the
+    // re-sync appear nowhere - not in `settings[]`, not in `values`.
+    let settings: Vec<&str> = row["settings"]
+        .as_array()
+        .expect("a settings array")
+        .iter()
+        .map(|setting| setting["key"].as_str().expect("a key"))
+        .collect();
+
+    for stale in [
+        "dropInvalidToolCallsOnceAnswered",
+        "dropOldThoughts",
+        "thoughtKeepUnits",
+    ] {
+        assert!(
+            !settings.contains(&stale),
+            "the pre-2026-11-13 spelling `{stale}` survives the re-sync"
+        );
+        assert!(
+            row["values"].get(stale).is_none(),
+            "the stale key `{stale}` still resolves a value"
+        );
+    }
+
+    // The values map is the declared defaults, 17 keys, in declaration order.
+    assert_eq!(
+        row["values"],
+        json!({
+            "enabled": true,
+            "trimInvalidTools": true,
+            "invalidToolTurns": 2,
+            "invalidOutcomes": "failed,rejected",
+            "trimThoughts": true,
+            "thoughtTurns": 2,
+            "minThoughtChars": 0,
+            "dropSupersededToolCalls": true,
+            "supersededTurns": 2,
+            "supersedeMatch": "name",
+            "dropDuplicateCalls": false,
+            "duplicateTurns": 2,
+            "truncateToolRequests": false,
+            "truncateTurns": 2,
+            "minTokens": 0,
+            "safetyUnits": 0,
+            "maxUnits": 0
+        })
     );
 
     server.stop().await;
@@ -1197,7 +1395,7 @@ async fn every_malformed_patch_says_exactly_what_was_wrong_and_changes_nothing()
     assert_eq!(unknown_key.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         unknown_key.message(),
-        "Unknown setting \"context_limit\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, enabled, \
+        "Unknown setting \"context_limit\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, headroomRatio, enabled, \
          minTokens, safetyTurns, mode."
     );
 
@@ -1208,7 +1406,7 @@ async fn every_malformed_patch_says_exactly_what_was_wrong_and_changes_nothing()
     assert_eq!(wrong_scope.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         wrong_scope.message(),
-        "Unknown setting \"intervalMs\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, enabled, \
+        "Unknown setting \"intervalMs\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, headroomRatio, enabled, \
          minTokens, safetyTurns, mode."
     );
 
@@ -1284,7 +1482,7 @@ async fn every_malformed_patch_says_exactly_what_was_wrong_and_changes_nothing()
     assert_eq!(first_offender.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         first_offender.message(),
-        "Unknown setting \"zzz\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, enabled, minTokens, safetyTurns, mode.",
+        "Unknown setting \"zzz\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, headroomRatio, enabled, minTokens, safetyTurns, mode.",
         "the unknown key that arrived FIRST is the one named"
     );
 
@@ -1305,7 +1503,7 @@ async fn every_malformed_patch_says_exactly_what_was_wrong_and_changes_nothing()
     assert_eq!(mixed.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         mixed.message(),
-        "Unknown setting \"maxTokens\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, enabled, \
+        "Unknown setting \"maxTokens\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, headroomRatio, enabled, \
          minTokens, safetyTurns, mode."
     );
     assert_eq!(
@@ -1433,7 +1631,7 @@ async fn a_non_object_settings_block_produces_the_sentence_its_spread_produces()
         assert_eq!(
             refused.message(),
             "Unknown setting \"0\" for plugin \"context-compaction\". Allowed settings: \
-             contextLimit, modelLimits, enabled, minTokens, safetyTurns, mode."
+             contextLimit, modelLimits, headroomRatio, enabled, minTokens, safetyTurns, mode."
         );
     }
 
@@ -1729,11 +1927,13 @@ async fn a_document_whose_plugin_settings_shape_is_wrong_names_the_slot() {
     assert_eq!(booted.store.plugin_revision(), 0);
     assert_eq!(booted.store.plugin_snapshot(), Map::new());
 
-    // The version did NOT move for this additive field: a pre-plugin document is still readable.
+    // The version is 2 because of the SHARD SPLIT (W13), not because of this member: `pluginSettings`
+    // is additive inside the v2 header exactly as it was inside v1's - absent on every document
+    // written before the plugin uplift, and a document that never carried it still boots.
     assert_eq!(
         typecrate_harness::persistence::HARNESS_DATABASE_VERSION,
-        1,
-        "`pluginSettings` is additive and must not bump the database version"
+        2,
+        "the bump belongs to the v2 shard layout, not to `pluginSettings`"
     );
 
     runtime::evict_runtime(&root.path);
@@ -2340,6 +2540,7 @@ async fn a_session_patch_moves_that_session_and_no_other_scope() {
         json!({
             "contextLimit": 4000,
             "modelLimits": "{}",
+            "headroomRatio": 0.15,
             "enabled": false,
             "minTokens": 200,
             "safetyTurns": 6,
@@ -2528,6 +2729,7 @@ async fn a_session_created_after_a_template_edit_is_born_with_the_edited_values(
         json!({
             "contextLimit": 150_000,
             "modelLimits": "{}",
+            "headroomRatio": 0.15,
             "enabled": true,
             "minTokens": 200,
             "safetyTurns": 6,
@@ -2699,7 +2901,7 @@ async fn every_session_plugin_refusal_says_what_was_wrong_and_changes_nothing() 
             "context-compaction",
             "settings a string",
             json!({ "settings": "enabled=true" }),
-            "Unknown setting \"0\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, enabled, minTokens, safetyTurns, mode.",
+            "Unknown setting \"0\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, headroomRatio, enabled, minTokens, safetyTurns, mode.",
         ),
         (
             "context-compaction",
@@ -2711,7 +2913,7 @@ async fn every_session_plugin_refusal_says_what_was_wrong_and_changes_nothing() 
             "context-compaction",
             "an unknown key",
             json!({ "settings": { "nope": true } }),
-            "Unknown setting \"nope\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, enabled, minTokens, safetyTurns, mode.",
+            "Unknown setting \"nope\" for plugin \"context-compaction\". Allowed settings: contextLimit, modelLimits, headroomRatio, enabled, minTokens, safetyTurns, mode.",
         ),
         (
             // The allow-list APPENDS the framework's reserved key for a plugin that never declares it,
@@ -2921,6 +3123,7 @@ async fn a_session_plugin_write_is_durable_before_the_answer_and_survives_a_rest
         json!({
             "contextLimit": 4000,
             "modelLimits": "{}",
+            "headroomRatio": 0.15,
             "enabled": true,
             "minTokens": 200,
             "safetyTurns": 6,
@@ -3028,38 +3231,53 @@ async fn the_display_metadata_files_each_setting_row_under_its_section() {
     assert_eq!(page.status, StatusCode::OK);
 
     // THE TRIMMER: the only plugin in this catalogue that files its rows into sections. The table is
-    // upstream's, in DECLARATION order (`context-trimmer.plugin.ts:529-749`), and every parent key
-    // names a boolean row that this catalogue actually SHIPS - a `parentKey` naming an absent row
-    // would hide its child in the pane forever, which is why the two parents upstream names
-    // (`trimInvalidTools`, `trimThoughts`) are remapped to this build's toggles.
+    // upstream's, in DECLARATION order (`context-trimmer.plugin.ts:502-760`), and since the
+    // 2026-12-21 ROW RE-SYNC (W12c/T25) every parent key is upstream's VERBATIM - the catalogue now
+    // ships the toggles upstream parents its rows under (`trimInvalidTools`, `trimThoughts`, ...), so
+    // the remap the pre-resync table carried is retired. `enabled` declares no group on purpose.
     assert_eq!(
         display_projection(&page.body["items"][2]),
         vec![
             json!({ "key": "enabled", "group": null, "parentKey": null }),
+            json!({
+                "key": "trimInvalidTools",
+                "group": { "id": "invalid-tools", "title": "Invalid Tools" },
+                "parentKey": null,
+            }),
+            json!({
+                "key": "invalidToolTurns",
+                "group": { "id": "invalid-tools", "title": "Invalid Tools" },
+                "parentKey": "trimInvalidTools",
+            }),
+            json!({
+                "key": "invalidOutcomes",
+                "group": { "id": "invalid-tools", "title": "Invalid Tools" },
+                "parentKey": "trimInvalidTools",
+            }),
+            json!({
+                "key": "trimThoughts",
+                "group": { "id": "chain-of-thoughts", "title": "Chain of Thoughts" },
+                "parentKey": null,
+            }),
+            json!({
+                "key": "thoughtTurns",
+                "group": { "id": "chain-of-thoughts", "title": "Chain of Thoughts" },
+                "parentKey": "trimThoughts",
+            }),
+            json!({
+                "key": "minThoughtChars",
+                "group": { "id": "chain-of-thoughts", "title": "Chain of Thoughts" },
+                "parentKey": "trimThoughts",
+            }),
             json!({
                 "key": "dropSupersededToolCalls",
                 "group": { "id": "superseded-tools", "title": "Superseded Tools" },
                 "parentKey": null,
             }),
             json!({
-                "key": "dropInvalidToolCallsOnceAnswered",
-                "group": { "id": "invalid-tools", "title": "Invalid Tools" },
-                "parentKey": null,
-            }),
-            json!({
-                "key": "invalidOutcomes",
-                "group": { "id": "invalid-tools", "title": "Invalid Tools" },
-                "parentKey": "dropInvalidToolCallsOnceAnswered",
-            }),
-            json!({
-                "key": "dropOldThoughts",
-                "group": { "id": "chain-of-thoughts", "title": "Chain of Thoughts" },
-                "parentKey": null,
-            }),
-            json!({
-                "key": "thoughtKeepUnits",
-                "group": { "id": "chain-of-thoughts", "title": "Chain of Thoughts" },
-                "parentKey": null,
+                "key": "supersededTurns",
+                "group": { "id": "superseded-tools", "title": "Superseded Tools" },
+                "parentKey": "dropSupersededToolCalls",
             }),
             json!({
                 "key": "supersedeMatch",
@@ -3072,13 +3290,23 @@ async fn the_display_metadata_files_each_setting_row_under_its_section() {
                 "parentKey": null,
             }),
             json!({
-                "key": "minTokens",
-                "group": { "id": "global-limits", "title": "Global Limits" },
+                "key": "duplicateTurns",
+                "group": { "id": "duplicate-tools", "title": "Duplicate Tools" },
+                "parentKey": "dropDuplicateCalls",
+            }),
+            json!({
+                "key": "truncateToolRequests",
+                "group": { "id": "tool-requests", "title": "Tool Requests" },
                 "parentKey": null,
             }),
             json!({
-                "key": "minThoughtChars",
-                "group": { "id": "chain-of-thoughts", "title": "Chain of Thoughts" },
+                "key": "truncateTurns",
+                "group": { "id": "tool-requests", "title": "Tool Requests" },
+                "parentKey": "truncateToolRequests",
+            }),
+            json!({
+                "key": "minTokens",
+                "group": { "id": "global-limits", "title": "Global Limits" },
                 "parentKey": null,
             }),
             json!({
@@ -3092,7 +3320,8 @@ async fn the_display_metadata_files_each_setting_row_under_its_section() {
                 "parentKey": null,
             }),
         ],
-        "every section id and title is one `PLUGIN_SETTING_GROUPS` can print"
+        "every section id and title is one `PLUGIN_SETTING_GROUPS` can print, and every parent is \
+         upstream's own boolean toggle now that the catalogue ships it"
     );
 
     // The EMITTED key order of a grouped row: the two display members ride at the END, right after
@@ -3144,12 +3373,13 @@ async fn the_display_metadata_files_each_setting_row_under_its_section() {
         vec![
             json!({ "key": "contextLimit", "group": null, "parentKey": null }),
             json!({ "key": "modelLimits", "group": null, "parentKey": null }),
+            json!({ "key": "headroomRatio", "group": null, "parentKey": null }),
             json!({ "key": "enabled", "group": null, "parentKey": null }),
             json!({ "key": "minTokens", "group": null, "parentKey": null }),
             json!({ "key": "safetyTurns", "group": null, "parentKey": null }),
             json!({ "key": "mode", "group": null, "parentKey": null }),
         ],
-        "six declared rows, none filed under a section"
+        "seven declared rows, none filed under a section"
     );
     assert_eq!(
         display_projection(&page.body["items"][0]),
@@ -3166,4 +3396,198 @@ async fn the_display_metadata_files_each_setting_row_under_its_section() {
     );
 
     server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// The v2 fixture seam
+// ---------------------------------------------------------------------------
+
+/// Writes `document` as the v2 shard tree: `harness/index.json` plus one
+/// `harness/sessions/<id>/session.json` per session (every `core.threads[]` row stripped of
+/// `messages`) plus one `threads/<tid>.json` per transcript - the layout `write_harness_database`
+/// commits (`src/persistence.rs`). The document's own `version` member is IGNORED and the shards
+/// carry v2, which is what lets a hand-edited v1-era document feed the v2 reader.
+fn write_fixture_document(directory: &Path, document: &Value) {
+    let state = directory.join("harness");
+
+    std::fs::create_dir_all(&state).expect("a fixture directory is creatable");
+
+    let mut index = serde_json::Map::new();
+
+    index.insert(
+        "version".to_string(),
+        serde_json::json!(persistence::HARNESS_DATABASE_VERSION),
+    );
+    index.insert(
+        "savedAt".to_string(),
+        document
+            .get("savedAt")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(0)),
+    );
+
+    for key in [
+        "registry",
+        "deleted",
+        "globalSettings",
+        "pluginSettings",
+        "toolSettings",
+    ] {
+        if let Some(value) = document.get(key) {
+            index.insert(key.to_string(), value.clone());
+        }
+    }
+
+    let rows = document
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    index.insert(
+        "sessions".to_string(),
+        Value::Array(
+            rows.iter()
+                .enumerate()
+                .map(|(position, row)| {
+                    serde_json::json!({ "id": row.get("id").cloned().unwrap_or(Value::Null), "ordinal": position + 1 })
+                })
+                .collect(),
+        ),
+    );
+
+    std::fs::write(
+        state.join(persistence::HARNESS_INDEX_FILE),
+        serde_json::to_string(&Value::Object(index)).expect("the index serializes"),
+    )
+    .expect("the fixture index is writable");
+
+    for row in &rows {
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .expect("the fixture names every session");
+        let session_dir = state.join("sessions").join(id);
+
+        std::fs::create_dir_all(&session_dir).expect("a session directory is creatable");
+
+        // Split, exactly as `split_session_record` does on the typed record: the row keeps every
+        // key but `messages`, and the transcript rides its own shard.
+        let mut record = row.clone();
+        let mut transcripts: Vec<(String, Value)> = Vec::new();
+
+        if let Some(threads) = record
+            .get_mut("core")
+            .and_then(|core| core.get_mut("threads"))
+            .and_then(Value::as_array_mut)
+        {
+            for row in threads.iter_mut() {
+                let Some(object) = row.as_object() else {
+                    continue;
+                };
+
+                let Some(thread_id) = object.get("id").and_then(Value::as_str).map(str::to_string)
+                else {
+                    continue;
+                };
+
+                if !persistence::thread_id_is_grammar_ok(&thread_id)
+                    || !object.contains_key("messages")
+                {
+                    continue;
+                }
+
+                transcripts.push((thread_id, row["messages"].clone()));
+
+                if let Some(object) = row.as_object_mut() {
+                    object.remove("messages");
+                }
+            }
+        }
+
+        std::fs::write(
+            session_dir.join(persistence::HARNESS_SESSION_FILE),
+            serde_json::to_string(&record).expect("the session record serializes"),
+        )
+        .expect("the fixture session record is writable");
+
+        for (thread_id, messages) in transcripts {
+            let threads_dir = session_dir.join(persistence::HARNESS_THREAD_DIRECTORY);
+
+            std::fs::create_dir_all(&threads_dir).expect("a threads directory is creatable");
+
+            std::fs::write(
+                threads_dir.join(format!("{thread_id}.json")),
+                serde_json::to_string(&persistence::thread_shard_payload(
+                    id, &thread_id, &messages,
+                ))
+                .expect("the shard serializes"),
+            )
+            .expect("the fixture thread shard is writable");
+        }
+    }
+}
+
+/// The tree read back as ONE merged document: `index.json` with `sessions` replaced by each
+/// `session.json` record, every transcript re-attached from its thread shard (the raw stored
+/// value, marker and all), in index order - the same graph `read_harness_database` reassembles.
+fn read_fixture_document(directory: &Path) -> Value {
+    let index_text = std::fs::read_to_string(persistence::index_file_path(directory))
+        .expect("the checkpoint index is readable");
+    let mut merged: Value =
+        serde_json::from_str(&index_text).expect("the checkpoint index is JSON");
+
+    let rows = merged["sessions"].as_array().cloned().unwrap_or_default();
+
+    let sessions: Vec<Value> = rows
+        .iter()
+        .map(|entry| {
+            let file =
+                persistence::session_file_path(directory, entry["id"].as_str().unwrap_or_default());
+            let text = std::fs::read_to_string(&file)
+                .unwrap_or_else(|error| panic!("{}: {error}", file.display()));
+            let mut record: Value =
+                serde_json::from_str(&text).expect("the session record is JSON");
+
+            // Re-attach the transcripts the way the reader does.
+            if let Some(threads) = record
+                .get_mut("core")
+                .and_then(|core| core.get_mut("threads"))
+                .and_then(Value::as_array_mut)
+            {
+                for row in threads.iter_mut() {
+                    let Some(thread_id) = row.get("id").and_then(Value::as_str).map(str::to_string)
+                    else {
+                        continue;
+                    };
+
+                    if !persistence::thread_id_is_grammar_ok(&thread_id) {
+                        continue;
+                    }
+
+                    let shard = persistence::thread_file_path(
+                        directory,
+                        entry["id"].as_str().unwrap_or_default(),
+                        &thread_id,
+                    );
+
+                    if let Ok(text) = std::fs::read_to_string(&shard)
+                        && let Ok(envelope) = serde_json::from_str::<Value>(&text)
+                        && let Some(messages) =
+                            envelope.as_object().and_then(|row| row.get("messages"))
+                    {
+                        row.as_object_mut()
+                            .expect("a thread row is an object")
+                            .insert("messages".to_string(), messages.clone());
+                    }
+                }
+            }
+
+            record
+        })
+        .collect();
+
+    merged["sessions"] = Value::Array(sessions);
+
+    merged
 }

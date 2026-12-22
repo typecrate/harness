@@ -191,7 +191,7 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
     PluginMetadata {
         name: "context-compaction",
         title: "Context Compaction",
-        description: "Watches each agent conversation against a context limit and, when the limit is reached, compacts the conversation at the turn boundary before the next model request is sent. In the default \"summarize\" mode the conversation does the work: the thread is parked, an instruction the plugin commits into the transcript is answered by this same agent with a summary of what is done, what it is working on and where it left off, and everything before that instruction (and the turns between it and the answer) stops being sent. The thread resumes with a nudge to continue, and the context is small again: the instruction plus the agent's own summary. The older \"exclude\" mode prunes only the tool units a later success already answered. Neither mode deletes anything: a withheld unit keeps its place in history and can be switched back on. The limit is the firing point: compaction starts as soon as the estimate reaches the effective limit, which is the per-model override for the model the conversation is running, capped by that model's declared context window when one is declared.",
+        description: "Compacts the thread context when the conversation reaches a configured token threshold.",
         version: "1.0.0",
         tags: &["context", "compaction", "lifecycle"],
         hooks: &[
@@ -210,9 +210,11 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 min: Some(1000.0),
                 max: None,
                 step: Some(1000.0),
-                description: Some(
-                    "The firing point: estimated tokens a conversation may reach before this plugin compacts it, measured with the ~4 characters/token estimate the UI context bar uses, anchored on the reported prompt size of the last request that reported usage — so after the first report it can differ from the bar by whatever the tool schemas and message framing actually cost. There is no separate headroom: the estimate at or above this number fires the pass on that turn. It is this value unless modelLimits overrides it for the model this conversation runs, or caps it at that model's declared context window. Set to 0 to turn compaction off for every model.",
-                ),
+                // No description, per the 2026-11-12 settings-pane ruling the reference
+                // descriptor follows (`context-compaction.plugin.ts`'s metadata declares none on
+                // this row and its five siblings): the wire row omits the key
+                // (`plugin_setting_of`'s absent-not-null rule).
+                description: None,
             },
             PluginSettingDescriptor {
                 key: "modelLimits",
@@ -222,9 +224,24 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 min: None,
                 max: None,
                 step: None,
-                description: Some(
-                    "A JSON object keyed by model id, each value `{ \"limit\": number, \"window\": number }` — both optional. `limit` replaces contextLimit for that model, for an operator who is willing to pay more (or less) for one model than for the rest. `window` states the model's HARD context window: it caps whatever limit is in force, so a 512000 ceiling on a 262144-token model still compacts around the 256k behaviour rather than waiting for a size the provider never accepts. Example: `{\"gpt-4o\": {\"limit\": 512000, \"window\": 131072}, \"llama-8b\": {\"window\": 8192}}`. The model id is read live from the agent, so switching models changes the ceiling on the next turn. Anything malformed — broken JSON, a value that is not an object, a non-positive or non-numeric limit — is ignored and the global limit applies, never an error.",
-                ),
+                description: None,
+            },
+            // THE HEADROOM ROW (2026-11-17, declared by T4 in the reference descriptor): filed
+            // directly under `modelLimits`, the entry it depends on - the buffer only ever comes
+            // off a binding ceiling, so the knob sits beside the fact it reads. `max: 0.5` is the
+            // plugin's own `HEADROOM_MAX_RATIO` cap restated at the write edge, and `0` is the
+            // documented opt-out (fire exactly at the limit). NO description: like every other
+            // compaction row the reference descriptor declares none, so the wire row omits the key
+            // (`plugin_setting_of`'s absent-not-null rule).
+            PluginSettingDescriptor {
+                key: "headroomRatio",
+                label: "Headroom before a declared window (ratio)",
+                kind: PluginSettingType::Number,
+                default: DeclaredDefault::Number(0.15),
+                min: Some(0.0),
+                max: Some(0.5),
+                step: Some(0.01),
+                description: None,
             },
             PluginSettingDescriptor {
                 key: "enabled",
@@ -234,9 +251,7 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 min: None,
                 max: None,
                 step: None,
-                description: Some(
-                    "Runs compaction on or off, in either mode. Off changes nothing else: the limit is still read, the context bar still measures, and no other plugin is affected. It is the switch an operator expects when they want the behaviour gone without removing the built-in.",
-                ),
+                description: None,
             },
             PluginSettingDescriptor {
                 key: "minTokens",
@@ -246,9 +261,7 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 min: Some(0.0),
                 max: None,
                 step: Some(50.0),
-                description: Some(
-                    "A pass must withhold at least this many estimated tokens, or it does nothing at all — no flag write, no persistence notification, no save. A prune that saves 40 tokens is a provider prompt-cache invalidation for nothing, so this floor is what makes running on every turn cheap. Measured as a difference of the same estimate, so any provider anchor cancels out of it and only the withheld characters count. In \"summarize\" mode the same number is read the other way round, as a trivial floor on the LIVE estimate: a conversation smaller than this is never worth a compaction round trip, so the pass refuses rather than paying for a summary of a handful of turns. Set it to 0 to remove the floor, which a small per-model limit needs: a floor above that limit would never be crossed.",
-                ),
+                description: None,
             },
             PluginSettingDescriptor {
                 key: "safetyTurns",
@@ -258,9 +271,7 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 min: Some(0.0),
                 max: None,
                 step: Some(1.0),
-                description: Some(
-                    "How many units at the END of the conversation no pass may touch. A unit is one assistant tool-call block plus its results, or one standalone message. The horizon counts UNITS from the end, never the per-run turn counter: a failure the model has not moved past yet is the highest-signal thing in the window, and pruning it is how an agent repeats the call it just watched fail. 0 removes the horizon. It belongs to \"exclude\" mode; \"summarize\" mode needs no horizon because the recent tail is exactly what the agent is summarizing.",
-                ),
+                description: None,
             },
             PluginSettingDescriptor {
                 key: "mode",
@@ -270,22 +281,28 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 min: None,
                 max: None,
                 step: None,
-                description: Some(
-                    "Which compaction runs when the limit is reached. \"summarize\" — the default since the 2026-11-10 context-compaction ruling — parks the conversation at the turn boundary and lets its NEXT model turn write the summary: the agent condenses what is done, what it is working on and where it left off, everything before that instruction stops being sent, and the conversation resumes with a nudge. \"exclude\" is the earlier behaviour: a superseded tool unit keeps its place in canonical history and simply stops being sent, which is the reversible option the evidence favours and the cheaper one — no extra model turn. \"annotate\" — replace the result with a one-line handle back to the full text — is the planned SECOND WRITER over the same candidate list the policy already computes before writing anything, and any value other than these two (including that one) behaves as \"exclude\", the flow that cannot spend a model turn by accident. The value actually used is reported in the pass diagnostic.",
-                ),
+                description: None,
             },
         ],
     },
-    // `context-trimmer.plugin.ts`'s `metadata` export, verbatim - captured from the reference
-    // server's own `GET /plugins` row (see the module header for the provenance).
+    // `context-trimmer.plugin.ts`'s `metadata` export, RE-SYNCED 2026-12-21 (W12c/T25) to the
+    // current descriptor - the 2026-11-13 switch surface: the 17-key set with the toggle+horizon
+    // pairs (`trimInvalidTools`/`invalidToolTurns`, `dropSupersededToolCalls`/`supersededTurns`,
+    // `trimThoughts`/`thoughtTurns`, `truncateToolRequests`/`truncateTurns`,
+    // `dropDuplicateCalls`/`duplicateTurns`), the two closed sets, the economy knobs, and the
+    // ONE-SHORT-SENTENCE row description. The pre-2026-11-13 spellings this row carried
+    // (`dropInvalidToolCallsOnceAnswered`, `dropOldThoughts`, `thoughtKeepUnits`) are GONE -
+    // the parity pin in `tests/plugins.rs` compares the projected row string-for-string.
     PluginMetadata {
         name: "context-trimmer",
         title: "Context Trimmer",
-        description: "The posture this built-in exists to hold: the engine core trims nothing by default — every recorded message stays in the provider request — and this plugin is the one place trimming happens, one rule per switch. At the start of each assistant turn it finds tool calls that failed or were rejected and were later replaced by a successful call to the same tool, and excludes those paired call+result units from the context. Which outcomes count as invalid, whether supersession matches the tool name or the exact call fingerprint, whether thinking from earlier turns stops being replayed, and how much a pass must save before it writes anything are each a separate switch, and every one of them defaults to today's behaviour. A unit is withheld whole or not at all, an unanswered call is never touched, and a completed result is never invalid on its own unless dropDuplicateCalls is on and the fingerprints match. Nothing is deleted: a withheld unit keeps its place in canonical history and can be switched back on, and a switch flipped off stops new writes without restoring what an earlier turn already withheld.",
+        description: "Withholds superseded tool units, stale tool requests and thinking; deletes nothing.",
         version: "1.0.0",
         tags: &["context", "trimming", "lifecycle"],
         hooks: &["turn.before"],
         settings: &[
+            // THE MASTER SWITCH: no group on purpose - it sits above the policy categories. It
+            // carries THE ONE withhold-only caveat, stated once where every operator reads it.
             PluginSettingDescriptor {
                 key: "enabled",
                 label: "Context trimming",
@@ -295,32 +312,31 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 max: None,
                 step: None,
                 description: Some(
-                    "Runs every trimming policy this plugin has, on or off. Off stops the pass, so none of the switches below is consulted and nothing is withheld from that turn on; it changes nothing else: units an earlier turn already trimmed stay trimmed until they are switched back on from the context view, no other plugin is affected, and the transcript is never rewritten. This is the framework's own key, so the switch in the Plugins row and this read are one stored value with one write path. Off is NOT the engine's posture: the engine's posture is every policy below off, which sends everything that was recorded.",
+                    "Turns each policy off from the next turn; entries already withheld stay out.",
                 ),
             },
+            // ==== CATEGORY: INVALID TOOLS ==================================================
             PluginSettingDescriptor {
-                key: "dropSupersededToolCalls",
-                label: "Drop superseded tool calls",
+                key: "trimInvalidTools",
+                label: "Automatic Trim Invalid Tools",
                 kind: PluginSettingType::Boolean,
                 default: DeclaredDefault::Flag(true),
                 min: None,
                 max: None,
                 step: None,
                 description: Some(
-                    "The shipped rule, verbatim. A tool-call unit whose every committed result was failed or rejected, that is FULLY answered, and where EVERY tool name it called has a completed answer in some later unit that is still included, stops being sent as a whole unit: the assistant block and every result answering one of its calls leave together, so the request stays pair-clean. Every name must be answered, so a block that called A and B where only A was retried successfully stays whole — half a unit leaving is worse than the whole unit staying, and the failed half's result is what the model would lose. Flipping this off stops new writes and restores nothing an earlier turn already withheld. An unanswered unit is never touched, and a completed result is never invalid on its own: only dropDuplicateCalls can withhold a healthy unit, and only on an exact fingerprint match.",
+                    "Trims nothing until a later included completed call answers every tool name it called.",
                 ),
             },
             PluginSettingDescriptor {
-                key: "dropInvalidToolCallsOnceAnswered",
-                label: "Drop invalid tool calls once answered",
-                kind: PluginSettingType::Boolean,
-                default: DeclaredDefault::Flag(true),
-                min: None,
-                max: None,
-                step: None,
-                description: Some(
-                    "The same rule generalised over what counts as an invalid result, which is what invalidOutcomes decides. It is INDEPENDENT of dropSupersededToolCalls: turning one off leaves the other running, and with both off no tool unit is ever withheld, so the request carries every recorded tool call the harness has — the engine's posture. Like the shipped rule it withholds only a fully answered unit, only as a whole unit, and only once a still-included later unit has answered every name it called; a resolver that is itself withheld is not evidence, because then the model would see neither the failure nor the answer. Off stops new writes and restores nothing.",
-                ),
+                key: "invalidToolTurns",
+                label: "Invalid tools · trim after (tool turns)",
+                kind: PluginSettingType::Number,
+                default: DeclaredDefault::Number(2.0),
+                min: Some(0.0),
+                max: Some(4096.0),
+                step: Some(1.0),
+                description: Some("Protects the newest N tool turns; 0 protects none."),
             },
             PluginSettingDescriptor {
                 key: "invalidOutcomes",
@@ -331,32 +347,62 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 max: None,
                 step: None,
                 description: Some(
-                    "Which committed results count as invalid for dropInvalidToolCallsOnceAnswered, as a comma-separated set drawn from failed, rejected, cancelled, empty. failed and rejected are the shipped rule. cancelled is opt-in only: the agent CHOSE to stop there, and a healthy control outcome is not garbage in this package — a unit mixing a cancelled answer with a healthy one is a keep either way. empty is opt-in and dangerous: it treats a completed result whose text is blank as invalid, and a legitimately empty answer — a grep with no matches, a zero-hit search — is indistinguishable from a stub, so withholding it removes the one fact that proves the agent already looked. Unknown names (including completed, which is only ever reachable through dropDuplicateCalls) are dropped and the pass says so; a set that resolves to nothing disables the generalisation, leaving dropSupersededToolCalls as the only tool policy. The set actually used is reported in the pass diagnostic.",
+                    "Comma-separated subset of failed, rejected, cancelled, empty; empty means a blank result.",
                 ),
             },
+            // ==== CATEGORY: CHAIN OF THOUGHTS ==============================================
             PluginSettingDescriptor {
-                key: "dropOldThoughts",
-                label: "Drop old thinking",
-                kind: PluginSettingType::String,
-                default: DeclaredDefault::Text("turn"),
+                key: "trimThoughts",
+                label: "Automatic Trim Thoughts",
+                kind: PluginSettingType::Boolean,
+                default: DeclaredDefault::Flag(true),
                 min: None,
                 max: None,
                 step: None,
+                description: None,
+            },
+            PluginSettingDescriptor {
+                key: "thoughtTurns",
+                label: "Thoughts · trim after (model steps)",
+                kind: PluginSettingType::Number,
+                default: DeclaredDefault::Number(2.0),
+                min: Some(0.0),
+                max: Some(4096.0),
+                step: Some(1.0),
                 description: Some(
-                    "Which of the model's own thinking stops being replayed. \"off\": nothing is ever withheld and every recorded thought stays eligible for replay — the engine's posture, and the right value for a backend whose template concatenates historical thinking. \"turn\" (the default): the OPEN turn keeps its thinking — every committed assistant entry after the last user entry, which is why a mailbox or autoanswer user message legitimately moves the boundary — and the thinking of every CLOSED turn is withheld; it is the only tier every strict provider contract accepts at once, and it pins the provider's cache divergence point one turn back forever instead of walking it backwards through history. \"all\": every committed thought is withheld, including the open turn's — only sane on a transport that replays nothing, and it costs the current-turn continuity that every measured failure mode blames for re-deciding and for thin tool calls. Any other string behaves as \"turn\" and the diagnostic says so. The write is a per-entry FLAG on the assistant entry, never an edit of the text: the entry still travels, with its content and tool calls intact, and only its request copy drops the thinking, so provider pairing is untouched and canonical history keeps every thought — including of an entry this pass flagged. An entry with no recorded thinking, one that is already flagged, and one whose whole unit is already withheld are never candidates, so a second pass over an unchanged transcript writes nothing. The estimator does not count reasoning, so a withheld thought registers as zero saved tokens; measure the effect in characters with minThoughtChars. Withhold-only: switching to \"off\" stops new writes and restores nothing.",
+                    "Protects the newest N model steps; the newest step always travels.",
                 ),
             },
             PluginSettingDescriptor {
-                key: "thoughtKeepUnits",
-                label: "Earlier units that keep thinking",
+                key: "minThoughtChars",
+                label: "Minimum thinking saved per pass (characters)",
                 kind: PluginSettingType::Number,
                 default: DeclaredDefault::Number(0.0),
                 min: Some(0.0),
-                max: Some(32.0),
+                max: Some(1_000_000.0),
+                step: Some(50.0),
+                description: None,
+            },
+            // ==== CATEGORY: SUPERSEDED TOOLS ================================================
+            PluginSettingDescriptor {
+                key: "dropSupersededToolCalls",
+                label: "Automatic Trim Superseded Tools",
+                kind: PluginSettingType::Boolean,
+                default: DeclaredDefault::Flag(true),
+                min: None,
+                max: None,
+                step: None,
+                description: None,
+            },
+            PluginSettingDescriptor {
+                key: "supersededTurns",
+                label: "Superseded tools · trim after (tool turns)",
+                kind: PluginSettingType::Number,
+                default: DeclaredDefault::Number(2.0),
+                min: Some(0.0),
+                max: Some(4096.0),
                 step: Some(1.0),
-                description: Some(
-                    "How many otherwise-withheld thinking entries, counted from the NEWEST entry backwards, additionally keep their thinking — the recent-N tier, for the backends that are trained on their own reasoning (local Qwen/GLM/Kimi, DeepSeek with tools, the keep-all Claude generations). Only consulted while dropOldThoughts is \"turn\" or \"all\"; it counts only entries that actually carry recorded thinking, and it never re-enables thinking an earlier turn already withheld. Every value ABOVE 0 is documented as cache-hostile: a sliding window walks the provider's divergence point backwards through previously-stable history on every eviction, which is strictly worse than 0 on both the window and the cache — use \"off\" if the whole history is wanted. 0 keeps exactly one turn: the open one. It runs BEFORE minThoughtChars, which measures what the rescue leaves behind.",
-                ),
+                description: None,
             },
             PluginSettingDescriptor {
                 key: "supersedeMatch",
@@ -367,43 +413,68 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 max: None,
                 step: None,
                 description: Some(
-                    "What makes a later call the answer to an earlier one. \"name\" is the shipped rule: the tool NAME alone, deliberately looser than compaction's fingerprint, because a failed call followed later by a successful call of the same tool is almost always superseded work whether or not the retry used the same arguments (read(\"a.ts\") failing and read(\"b.ts\") answering the question the agent actually had). \"fingerprint\" is compaction's exact rule — tool name AND canonical arguments must match — which makes the two passes agree by construction instead of by comment and is the value that makes compaction's failure-retry pruning redundant. Any other string behaves as \"name\" and the diagnostic says so. Neither value relaxes granularity: the unit still leaves whole, and every name the block called still has to be answered.",
+                    "'name' matches any later call of the tool; 'fingerprint' needs identical arguments.",
+                ),
+            },
+            // ==== CATEGORY: DUPLICATE TOOLS ================================================
+            PluginSettingDescriptor {
+                key: "dropDuplicateCalls",
+                label: "Automatic Trim Duplicate Tools",
+                kind: PluginSettingType::Boolean,
+                // `DROP_DUPLICATE_CALLS_DEFAULT = false`: the canvas `userView` stable-argument
+                // contract ships WITHOUT assuming the row is on.
+                default: DeclaredDefault::Flag(false),
+                min: None,
+                max: None,
+                step: None,
+                description: Some(
+                    "Needs an exact re-run with identical arguments; supersedeMatch does not widen it.",
                 ),
             },
             PluginSettingDescriptor {
-                key: "dropDuplicateCalls",
-                label: "Drop duplicate tool calls",
+                key: "duplicateTurns",
+                label: "Duplicate tools · trim after (tool turns)",
+                kind: PluginSettingType::Number,
+                default: DeclaredDefault::Number(2.0),
+                min: Some(0.0),
+                max: Some(4096.0),
+                step: Some(1.0),
+                description: None,
+            },
+            // ==== CATEGORY: TOOL REQUESTS ==================================================
+            PluginSettingDescriptor {
+                key: "truncateToolRequests",
+                label: "Automatic Truncate Tool Requests",
                 kind: PluginSettingType::Boolean,
                 default: DeclaredDefault::Flag(false),
                 min: None,
                 max: None,
                 step: None,
                 description: Some(
-                    "Withhold an EARLIER unit when a later, still-included unit re-ran the SAME work and answered it — matched on the exact fingerprint (tool name plus canonical arguments), NEVER on name alone — whatever the earlier unit's own outcome, so a unit the model read and used is reachable. Off by default: this is the one switch here that can withhold work the model actually used, and it is the largest class of redundant context in a long trajectory. It never touches an unanswered unit, never acts on a name-only match, and only ever withholds a unit whose re-run produced completed answers.",
+                    "Drops the request entry only; its tool results stay in the request.",
                 ),
             },
+            PluginSettingDescriptor {
+                key: "truncateTurns",
+                label: "Truncate tool requests after (tool turns)",
+                kind: PluginSettingType::Number,
+                default: DeclaredDefault::Number(2.0),
+                min: Some(0.0),
+                max: Some(4096.0),
+                step: Some(1.0),
+                description: None,
+            },
+            // ==== CATEGORY: GLOBAL LIMITS ==================================================
             PluginSettingDescriptor {
                 key: "minTokens",
                 label: "Minimum saving per pass (tokens)",
                 kind: PluginSettingType::Number,
                 default: DeclaredDefault::Number(0.0),
                 min: Some(0.0),
-                max: Some(1000000.0),
+                max: Some(1_000_000.0),
                 step: Some(50.0),
                 description: Some(
-                    "A pass must withhold at least this many estimated tokens of TOOL-UNIT text, or it writes nothing at all: no flag, no notification, no save, no diagnostic. A prune that saves 40 tokens is a provider prompt-cache invalidation for nothing, so this floor is what makes trimming on every turn cheap. 0 (the default) is the shipped posture: the rule only ever removes pure noise, so no floor was needed. The scoping to tool writes is not a detail — the estimator does not count reasoning, so a floor shared with the thinking writes would silently disable the thoughts switch whenever it was above zero.",
-                ),
-            },
-            PluginSettingDescriptor {
-                key: "minThoughtChars",
-                label: "Minimum thinking saved per pass (characters)",
-                kind: PluginSettingType::Number,
-                default: DeclaredDefault::Number(0.0),
-                min: Some(0.0),
-                max: Some(1000000.0),
-                step: Some(50.0),
-                description: Some(
-                    "The thinking twin of minTokens, measured in CHARACTERS of withheld thinking — the only measure available for text the estimator does not count. A thinking pass below this floor writes nothing at all. 0 (the default) removes the floor. Do not convert this number into tokens: while the estimator is not reasoning-aware the two figures cannot be compared, and a tokens-saved number that includes thinking would disagree with the context bar the operator is reading.",
+                    "Each tool axis must save this many tokens, or it writes nothing; thinking is never gated.",
                 ),
             },
             PluginSettingDescriptor {
@@ -414,9 +485,7 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 min: Some(0.0),
                 max: Some(4096.0),
                 step: Some(1.0),
-                description: Some(
-                    "How many units at the END of the transcript no tool trim may touch. A unit is one assistant tool-call block plus its results, or one standalone message, and the horizon counts UNITS from the end — never the per-run turn counter, which counts model steps inside one run and cannot express a conversation-level position. 0 (the default) removes the horizon, which is the shipped argument: a failure the model just replaced with a success is exactly the pair that is safe to drop from the NEXT request. Raise it when re-sending the last few units is cheaper than re-prefilling from the oldest trimmed position in the provider's cache.",
-                ),
+                description: None,
             },
             PluginSettingDescriptor {
                 key: "maxUnits",
@@ -427,7 +496,7 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 max: Some(4096.0),
                 step: Some(1.0),
                 description: Some(
-                    "Cap on how many tool units ONE pass may withhold; 0 (the default) is unbounded. It exists for the first pass over a conversation restored weeks ago: unbounded, that single turn withholds every superseded unit at once and the provider's cached prefix diverges at the oldest trimmed position. Withholding is oldest-first, so a cap removes the oldest noise now and leaves the newest superseded units for a later turn.",
+                    "Tool units one axis may withhold per pass; 0 is unbounded, not disabled.",
                 ),
             },
         ],
@@ -442,7 +511,7 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
 // contract's DTOs (`harness-server.swagger.yaml:5385-5445`); they say WHERE a row is drawn and WHAT the
 // plugin sends to the model, and the validator, the store and the durable document never consult them
 // (`harness-api.ts:1096-1112`). The TypeScript build declares them INLINE on each descriptor
-// (`src/engine/plugins/context-trimmer.plugin.ts:463-760`'s settings array and
+// (`src/engine/plugins/context-trimmer.plugin.ts:502-760`'s settings array and
 // `src/engine/plugins/context-compaction.plugin.ts:414-441`'s `systemPrompt`). This crate cannot do the
 // same thing without touching a struct two NON-OWNED places construct (`tests/plugin_host.rs:1107-1378`
 // builds `PluginMetadata`/`PluginSettingDescriptor` literals, and `src/plugin/async_ping.rs:209` returns
@@ -451,75 +520,80 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
 // upstream port, which this stage is closing, and they are consulted by exactly one projection
 // ([`plugin_setting_row_of`]).
 //
-// THE ONE DELIBERATE DIFFERENCE FROM UPSTREAM'S WORDING, and it is a correctness difference: upstream
-// parents the `invalidOutcomes` row under `trimInvalidTools` and the thinking rows under `trimThoughts`,
-// two toggles THIS catalogue does not ship - the trimmer rows here are the pre-2026-11-13 set
-// (`dropInvalidToolCallsOnceAnswered` / `dropOldThoughts` / `thoughtKeepUnits`). A `parentKey` names a
-// row that must exist, because the pane hides a nested row while its parent checkbox is off, so a verbatim
-// `trimInvalidTools` here would hide `invalidOutcomes` forever rather than nest it. Each of the two
-// therefore names the toggle this catalogue ACTUALLY holds for that category, and the three rows whose
-// upstream parent has no boolean counterpart here (`dropOldThoughts` is a STRING tier, and
-// `thoughtKeepUnits`/`minThoughtChars` are gated by it) carry NO parent at all. Contract rule
-// (`harness-api.ts:1104`): `parentKey` is the key of the BOOLEAN setting that gates the row.
+// THE TABLE IS UPSTREAM-FAITHFUL SINCE THE 2026-12-21 ROW RE-SYNC (W12c/T25): the catalogue now ships
+// the toggles upstream parents its rows under (`trimInvalidTools`, `trimThoughts`,
+// `dropSupersededToolCalls`, `dropDuplicateCalls`, `truncateToolRequests`), so every `parentKey` below
+// names a boolean row this catalogue ACTUALLY holds, verbatim - the remap the pre-resync table carried
+// (a `parentKey` must name a boolean row, because the pane hides a nested row while its parent checkbox
+// is off) is retired. Contract rule (`harness-api.ts:1104`): `parentKey` is the key of the BOOLEAN
+// setting that gates the row.
 
 /// The section headings the trimmer files its rows under, `(id, title)` in upstream's first-appearance
-/// order (`context-trimmer.plugin.ts:529-749`). `id` is the stable key a renderer opens one section per
+/// order (`context-trimmer.plugin.ts:521-760`). `id` is the stable key a renderer opens one section per
 /// id with, in first-appearance order; `title` is printed verbatim.
 ///
-/// Upstream declares a sixth group, `tool-requests` / "Tool Requests", for the `truncateToolRequests`
-/// family; this catalogue holds no row of that family, so the group is not declared here - an unused
-/// heading would be dead data that a reader assumes some row uses.
-const PLUGIN_SETTING_GROUPS: [(&str, &str); 5] = [
+/// SIX groups now: the re-sync added upstream's `tool-requests` / "Tool Requests" section (the
+/// `truncateToolRequests` family), which the pre-resync table did not declare because this catalogue
+/// held no row of that family.
+const PLUGIN_SETTING_GROUPS: [(&str, &str); 6] = [
     ("invalid-tools", "Invalid Tools"),
     ("chain-of-thoughts", "Chain of Thoughts"),
     ("superseded-tools", "Superseded Tools"),
     ("duplicate-tools", "Duplicate Tools"),
+    ("tool-requests", "Tool Requests"),
     ("global-limits", "Global Limits"),
 ];
 
 /// One row's display hints: `(plugin, key, group id, parent key)`, in the plugin's DECLARATION order so
-/// the table reads like upstream's settings array. A row absent here is ungrouped and unnested, which is
-/// what the flat top-level run always was.
+/// the table reads like upstream's settings array. A row absent here is ungrouped and unnested, which
+/// is what the flat top-level run always was.
 ///
 /// Keyed by plugin because `minTokens` exists in BOTH context plugins and only the trimmer's copy is
-/// filed under "Global Limits" (`context-trimmer.plugin.ts:719`).
-const SETTING_DISPLAY: [(&str, &str, Option<&str>, Option<&str>); 11] = [
-    // CATEGORY: INVALID TOOLS. `dropInvalidToolCallsOnceAnswered` is this catalogue's invalid-tools
-    // toggle (upstream's toggle for the same category is `trimInvalidTools`), so it files the category
-    // and is not filed under anything.
+/// filed under "Global Limits" (`context-trimmer.plugin.ts:718`).
+const SETTING_DISPLAY: [(&str, &str, Option<&str>, Option<&str>); 16] = [
+    // `enabled` declares NO group on purpose: the master switch sits above the policy categories.
+    // CATEGORY: INVALID TOOLS - the toggle files the category, its horizon and the closed set nest
+    // under it (`context-trimmer.plugin.ts:526-578`).
     (
         "context-trimmer",
-        "dropInvalidToolCallsOnceAnswered",
+        "trimInvalidTools",
         Some("invalid-tools"),
         None,
+    ),
+    (
+        "context-trimmer",
+        "invalidToolTurns",
+        Some("invalid-tools"),
+        Some("trimInvalidTools"),
     ),
     (
         "context-trimmer",
         "invalidOutcomes",
         Some("invalid-tools"),
-        Some("dropInvalidToolCallsOnceAnswered"),
+        Some("trimInvalidTools"),
     ),
-    // CATEGORY: CHAIN OF THOUGHTS. Three rows, and no parent: the row that gates them here
-    // (`dropOldThoughts`) is a string tier, not the boolean a `parentKey` has to name.
+    // CATEGORY: CHAIN OF THOUGHTS (`:580-622`): the horizon and the character floor nest under the
+    // toggle that gates them.
     (
         "context-trimmer",
-        "dropOldThoughts",
+        "trimThoughts",
         Some("chain-of-thoughts"),
         None,
     ),
     (
         "context-trimmer",
-        "thoughtKeepUnits",
+        "thoughtTurns",
         Some("chain-of-thoughts"),
-        None,
+        Some("trimThoughts"),
     ),
     (
         "context-trimmer",
         "minThoughtChars",
         Some("chain-of-thoughts"),
-        None,
+        Some("trimThoughts"),
     ),
-    // CATEGORY: SUPERSEDED TOOLS.
+    // CATEGORY: SUPERSEDED TOOLS (`:624-663`): the matcher is read by BOTH supersession rules and
+    // the duplicate rule never does.
     (
         "context-trimmer",
         "dropSupersededToolCalls",
@@ -528,19 +602,44 @@ const SETTING_DISPLAY: [(&str, &str, Option<&str>, Option<&str>); 11] = [
     ),
     (
         "context-trimmer",
+        "supersededTurns",
+        Some("superseded-tools"),
+        Some("dropSupersededToolCalls"),
+    ),
+    (
+        "context-trimmer",
         "supersedeMatch",
         Some("superseded-tools"),
         Some("dropSupersededToolCalls"),
     ),
-    // CATEGORY: DUPLICATE TOOLS.
+    // CATEGORY: DUPLICATE TOOLS (`:665-687`).
     (
         "context-trimmer",
         "dropDuplicateCalls",
         Some("duplicate-tools"),
         None,
     ),
-    // CATEGORY: GLOBAL LIMITS. The three knobs that gate no policy of their own, so they carry no
-    // parent and apply whatever every switch above says (`context-trimmer.plugin.ts:717-760`).
+    (
+        "context-trimmer",
+        "duplicateTurns",
+        Some("duplicate-tools"),
+        Some("dropDuplicateCalls"),
+    ),
+    // CATEGORY: TOOL REQUESTS (`:689-712`) - the truncate family, absent from the pre-resync table.
+    (
+        "context-trimmer",
+        "truncateToolRequests",
+        Some("tool-requests"),
+        None,
+    ),
+    (
+        "context-trimmer",
+        "truncateTurns",
+        Some("tool-requests"),
+        Some("truncateToolRequests"),
+    ),
+    // CATEGORY: GLOBAL LIMITS (`:714-760`). The three knobs that gate no policy of their own carry
+    // no parent and apply whatever every switch above says.
     ("context-trimmer", "minTokens", Some("global-limits"), None),
     (
         "context-trimmer",
@@ -1657,6 +1756,8 @@ mod tests {
             object(json!({
                 "contextLimit": 200_000,
                 "modelLimits": "{}",
+                "headroomRatio": 0.15,
+                "headroomRatio": 0.15,
                 "enabled": true,
                 "minTokens": 200,
                 "safetyTurns": 6,
@@ -1755,6 +1856,8 @@ mod tests {
             object(json!({
                 "contextLimit": 200_000,
                 "modelLimits": "{}",
+                "headroomRatio": 0.15,
+                "headroomRatio": 0.15,
                 "enabled": true,
                 "minTokens": 200,
                 "safetyTurns": 6,
@@ -1796,6 +1899,8 @@ mod tests {
             object(json!({
                 "contextLimit": 200_000,
                 "modelLimits": "{}",
+                "headroomRatio": 0.15,
+                "headroomRatio": 0.15,
                 "enabled": true,
                 "minTokens": 200,
                 "safetyTurns": 6,
@@ -1806,15 +1911,20 @@ mod tests {
             store.values("context-trimmer"),
             object(json!({
                 "enabled": true,
-                "dropSupersededToolCalls": true,
-                "dropInvalidToolCallsOnceAnswered": true,
+                "trimInvalidTools": true,
+                "invalidToolTurns": 2,
                 "invalidOutcomes": "failed,rejected",
-                "dropOldThoughts": "turn",
-                "thoughtKeepUnits": 0,
+                "trimThoughts": true,
+                "thoughtTurns": 2,
+                "minThoughtChars": 0,
+                "dropSupersededToolCalls": true,
+                "supersededTurns": 2,
                 "supersedeMatch": "name",
                 "dropDuplicateCalls": false,
+                "duplicateTurns": 2,
+                "truncateToolRequests": false,
+                "truncateTurns": 2,
                 "minTokens": 0,
-                "minThoughtChars": 0,
                 "safetyUnits": 0,
                 "maxUnits": 0
             }))
@@ -1885,6 +1995,7 @@ mod tests {
             vec![
                 "contextLimit",
                 "modelLimits",
+                "headroomRatio",
                 "enabled",
                 "minTokens",
                 "safetyTurns",

@@ -1118,10 +1118,22 @@ fn config_scopes_the_credential_to_its_provider() {
         model: "merge/ds4-flash".to_string(),
     };
 
+    // THE SHIPPED CHANNEL (T27): distinct from the live settings ON PURPOSE, because the reset
+    // targets are the shipped pair - not the live values, and not this crate's built-in constants
+    // either (`api.ts:2249-2258` "the reset target is `defaults`"). The pins below assert the
+    // distinction: a null write lands on the SHIPPED value even when it differs from both the
+    // live value and `config::DEFAULT_*`.
+    let shipped = config::HarnessRuntimeSettings {
+        base_url: "http://shipped.test/v1".to_string(),
+        api_key: "shipped-key".to_string(),
+        model: "shipped/model".to_string(),
+    };
+
     // Same provider, spelled differently: the key stays. `new URL` lowercases the host and
     // drops a default port, which is why these compare equal (`config.ts:172-175`).
     let renamed = config::apply_settings_patch(
         &current,
+        &shipped,
         &json!({ "base_url": "HTTP://Provider.Test:80/v1/" }),
     )
     .expect("an equivalent URL is the same provider");
@@ -1131,19 +1143,24 @@ fn config_scopes_the_credential_to_its_provider() {
     // A query string is NOT the same endpoint, so it must not receive the configured key.
     let redirected = config::apply_settings_patch(
         &current,
+        &shipped,
         &json!({ "base_url": "http://provider.test/v1?redirect=elsewhere" }),
     )
     .expect("a query-different URL is still valid");
     assert_eq!(redirected.api_key, "", "a foreign endpoint gets no key");
 
     // A different provider clears the key, unless the same patch supplies a new one.
-    let moved =
-        config::apply_settings_patch(&current, &json!({ "base_url": "http://other.test/v1" }))
-            .unwrap();
+    let moved = config::apply_settings_patch(
+        &current,
+        &shipped,
+        &json!({ "base_url": "http://other.test/v1" }),
+    )
+    .unwrap();
     assert_eq!(moved.api_key, "");
 
     let moved_with_key = config::apply_settings_patch(
         &current,
+        &shipped,
         &json!({ "base_url": "http://other.test/v1", "api_key": "fresh" }),
     )
     .unwrap();
@@ -1151,7 +1168,7 @@ fn config_scopes_the_credential_to_its_provider() {
 
     // An explicit empty string is an explicit "no key".
     assert_eq!(
-        config::apply_settings_patch(&current, &json!({ "api_key": "" }))
+        config::apply_settings_patch(&current, &shipped, &json!({ "api_key": "" }))
             .unwrap()
             .api_key,
         ""
@@ -1159,45 +1176,59 @@ fn config_scopes_the_credential_to_its_provider() {
 
     // Model-only and null writes keep the credential.
     assert_eq!(
-        config::apply_settings_patch(&current, &json!({ "model": "other/model" }))
+        config::apply_settings_patch(&current, &shipped, &json!({ "model": "other/model" }))
             .unwrap()
             .api_key,
         "secret"
     );
+    // THE NULL RESETS, pinned against the SHIPPED channel (`api.ts:2249-2258`): each null lands
+    // on the shipped value, NOT on the live value it replaces and NOT on the built-in constant.
     assert_eq!(
-        config::apply_settings_patch(&current, &json!({ "model": Value::Null }))
+        config::apply_settings_patch(&current, &shipped, &json!({ "model": Value::Null }))
             .unwrap()
             .model,
-        config::DEFAULT_MODEL
+        "shipped/model"
+    );
+    assert_eq!(
+        config::apply_settings_patch(&current, &shipped, &json!({ "base_url": Value::Null }))
+            .unwrap()
+            .base_url,
+        "http://shipped.test/v1"
+    );
+    assert_eq!(
+        config::apply_settings_patch(&current, &shipped, &json!({ "api_key": Value::Null }))
+            .unwrap()
+            .api_key,
+        "shipped-key"
     );
 
     // Body-level refusals, with the exact TS wording.
     assert_eq!(
-        config::apply_settings_patch(&current, &json!({ "provider": "x" }))
+        config::apply_settings_patch(&current, &shipped, &json!({ "provider": "x" }))
             .unwrap_err()
             .message,
         "Unknown field \"provider\". Allowed fields: base_url, model, api_key."
     );
     assert_eq!(
-        config::apply_settings_patch(&current, &json!({}))
+        config::apply_settings_patch(&current, &shipped, &json!({}))
             .unwrap_err()
             .message,
         "A config patch must change at least one setting."
     );
     assert_eq!(
-        config::apply_settings_patch(&current, &json!({ "model": 7 }))
+        config::apply_settings_patch(&current, &shipped, &json!({ "model": 7 }))
             .unwrap_err()
             .message,
         "\"settings.model\" must be a string or null."
     );
     assert_eq!(
-        config::apply_settings_patch(&current, &json!({ "base_url": "" }))
+        config::apply_settings_patch(&current, &shipped, &json!({ "base_url": "" }))
             .unwrap_err()
             .message,
         "A provider base URL cannot be empty."
     );
     assert_eq!(
-        config::apply_settings_patch(&current, &json!({ "thread_execution": "worker" }))
+        config::apply_settings_patch(&current, &shipped, &json!({ "thread_execution": "worker" }))
             .unwrap_err()
             .message,
         "Unknown field \"thread_execution\". Allowed fields: base_url, model, api_key.",

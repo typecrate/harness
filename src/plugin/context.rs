@@ -85,8 +85,11 @@ use super::settings::{MapSettingsProvider, SettingsProvider, SettingsView};
 ///
 /// TS also accepts an ENTRY object captured from `entries`, resolved by message identity; in Rust
 /// an entry is a value, so the durable address is spelled [`EntryTarget::MessageId`] and the index
-/// [`EntryTarget::Index`]. The cascade rule is identical for both: a target names a UNIT, never one
-/// message, so a request never ends up with a half-answered `tool_calls[]` or an orphan result.
+/// [`EntryTarget::Index`]. The WRITE is PER ENTRY, not a unit cascade (R8, W12a): a target names
+/// one message, and the implementation withholds exactly that entry — a tool-call block's assistant
+/// entry can be withheld while its results keep riding, and one result can be withheld while its
+/// call's slot goes to the projection's `withheld` placeholder (`store/plugin_runtime.rs`'s
+/// `set_included`; the R8 rule TS states at `types/index.ts:7895-7905`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryTarget {
     /// The canonical index, interpreted against the CURRENT transcript.
@@ -154,13 +157,15 @@ pub struct ContextEntry {
     /// captured BEFORE that call (`types/index.ts:4363-4366`).
     pub index: usize,
     /// The canonical message itself - read-only by contract: an inclusion change goes through
-    /// `set_included`, which cascades the unit and notifies persistence.
+    /// `set_included`, which withholds THIS entry only (the R8 per-entry write, W12a) and
+    /// notifies persistence.
     pub message: HarnessMessage,
-    /// EFFECTIVE unit inclusion: `false` when this entry, OR ANY OTHER MEMBER of its unit, is
-    /// disabled. A live view of canonical state, not a snapshot.
+    /// EFFECTIVE inclusion: `false` when THIS entry's stored flag is `false` (the R8 per-entry
+    /// read, W12a — no other member's flag travels here). A live view of canonical state, not
+    /// a snapshot.
     pub included: bool,
-    /// Whether this entry's THINKING travels in the request (`reasoningIncluded`). The second axis,
-    /// and NOT cascaded: a thought belongs to one assistant entry, not to the unit.
+    /// Whether this entry's THINKING travels in the request (`reasoningIncluded`). The second
+    /// axis, also per entry (R8, W12a): a thought belongs to one assistant entry.
     pub reasoning_included: bool,
     /// The estimator's cost of THIS entry alone. The planners sum these to report "tokens saved",
     /// and the estimator does NOT count reasoning - which is exactly why the trimmer measures
@@ -246,8 +251,11 @@ pub trait TurnControls: Send + Sync {
     /// agree whenever nothing has been written.
     fn current_estimated_tokens(&self) -> f64;
 
-    /// Switch one transcript entry - or, when it belongs to a tool-call block, the WHOLE unit - off
-    /// or on for the model (`types/index.ts:4480-4538`).
+    /// Switch one transcript entry off or on for the model (`types/index.ts:4480-4538`). The
+    /// write is PER ENTRY (R8, W12a): a tool-call block's members are switched one at a time —
+    /// no unit cascade — and the request projection is what keeps the pairing honest (a
+    /// withheld assistant entry's results ride on; a withheld result leaves its call's slot to
+    /// the `withheld` placeholder).
     ///
     /// `false` stores `included: false`; `true` REMOVES the key, because only `false` is ever
     /// stored: an unflagged transcript stays byte-identical and re-enabling is the exact inverse of
@@ -645,7 +653,7 @@ mod tests {
         assert_eq!(prune.index, 0);
         assert!(
             !prune.included,
-            "the effective unit flag travels, that is the whole point"
+            "the entry's own effective flag travels, that is the whole point"
         );
     }
 

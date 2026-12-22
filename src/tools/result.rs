@@ -82,6 +82,34 @@ pub const TOOL_UI_BRAND: &str = "__toolUi";
 /// The brand key of a `toolMedia(content, attachments)` result (`core/tool-media.ts:88`).
 pub const TOOL_MEDIA_BRAND: &str = "__toolMedia";
 
+// ---------------------------------------------------------------------------
+// The download attachment profile (P0 delivery fix, `docs/tasks/2026-11-28-screenshot-tool.md` §2)
+// ---------------------------------------------------------------------------
+//
+// The trusted DOWNLOAD profile the reference enforces on tool-fetched media
+// (`packages/underload/harness/src/engine/shared/attachments.ts` `DOWNLOAD_ATTACHMENT_LIMITS`:
+// 20 MiB per attachment, 4 attachments, 80 MiB total). The spec's home for these constants is
+// `contract.rs`; they live HERE because this module is the gate that spends them (`tools::mod`'s
+// dispatch consults [`tool_media_cap_refusal`] before a completed outcome may carry media), and
+// `web.rs`'s transfer cap (`MAX_DOWNLOAD_BYTES`) restates the same per-attachment figure.
+// `tools::web::MAX_DOWNLOAD_BYTES` and these two byte figures must stay equal.
+
+/// `MAX_DOWNLOAD_ATTACHMENT_BYTES` (`attachments.ts:79`): 20 MiB DECODED bytes per attachment.
+pub const MAX_DOWNLOAD_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+
+/// `DOWNLOAD_ATTACHMENT_LIMITS.count` (`attachments.ts:92`): one validated tool-media list carries
+/// at most four attachments per call.
+pub const MAX_DOWNLOAD_ATTACHMENTS: usize = 4;
+
+/// `MAX_DOWNLOAD_TOTAL_ATTACHMENT_BYTES` (the spec §2's figure): 4 x 20 MiB, the per-call total.
+pub const MAX_DOWNLOAD_TOTAL_ATTACHMENT_BYTES: u64 = 80 * 1024 * 1024;
+
+/// The base64-text ceiling the reference's cheap pre-check derives from the per-attachment cap
+/// (`attachments.ts:479`: `Math.ceil(perAttachmentBytes / 3) * 4 + 4`). Text longer than this
+/// cannot decode to at or below the cap, so it is refused without a scan - the same guard that
+/// keeps a hostile multi-megabyte string from being walked character by character.
+const DOWNLOAD_BASE64_CEILING: usize = (MAX_DOWNLOAD_ATTACHMENT_BYTES as usize).div_ceil(3) * 4 + 4;
+
 /// A tool body's answer: the value the model reads, or the failure message TS's
 /// `HarnessError` would carry (`harness.ts:5021` wraps the latter into
 /// `Tool "<name>" failed: <message>`).
@@ -795,6 +823,78 @@ pub fn create_tool_result_turn_budget() -> ToolResultTurnBudget {
     )
 }
 
+// ---------------------------------------------------------------------------
+// THE CONTEXT-SCALED SIZING (`result-budget.ts:207-306`, compaction T5.2's sibling)
+// ---------------------------------------------------------------------------
+
+/// The shipped window the shares are ratios OF (`DEFAULT_MODEL_CONTEXT_TOKENS`, `:184`): the same
+/// 200000 the compaction plugin's `contextLimit` default is, written as a literal on purpose -
+/// core may not depend on the plugin tree, and a plugin default is an operator setting, not a
+/// kernel fact. If that default moves, the two numbers have to move together.
+pub const DEFAULT_MODEL_CONTEXT_TOKENS: f64 = 200_000.0;
+
+/// `MODEL_TOKEN_BYTES` (`:171`): the estimate's 4 bytes-per-token rule the budgets derive from.
+const MODEL_TOKEN_BYTES: f64 = 4.0;
+
+/// The token decisions the byte constants are consequences of (`:207-208`).
+const MODEL_TOOL_RESULT_BUDGET_TOKENS: f64 = 8_192.0;
+const MODEL_TOOL_RESULTS_PER_TURN_BUDGET_TOKENS: f64 = 24_576.0;
+
+/// The smallest budgets the sizing hands out whatever the window (`:225-226`): a caller sizing
+/// against a 2,000-token window would otherwise get a per-result budget below the spill envelope's
+/// own overhead, which means an envelope that cannot contain its own note.
+const RESULT_BUDGET_MIN_BYTES: f64 = 4.0 * 1024.0;
+const TURN_BUDGET_MIN_BYTES: f64 = 8.0 * 1024.0;
+
+/// The two budgets for a window the operator configured differently, sized from the SAME shares
+/// the shipped defaults use (`toolResultBudgetsForContextTokens`, `:306-318`): a host whose model
+/// has a 32k window gets ~5.2k/~15.7k-token budgets instead of inheriting a number sized for
+/// 200k, and a host with a 1M window is not punished for it. `context_tokens` is the window in
+/// TOKENS; a non-finite or non-positive value falls back to the shipped default - an operator who
+/// typed `0` means "use the default".
+///
+/// APPLIED TO `DEFAULT_MODEL_CONTEXT_TOKENS` THIS RETURNS THE PUBLISHED BYTE CONSTANTS EXACTLY
+/// (32768 / 98304): the shares are the token figures over the default window, so the derivation
+/// cannot drift from [`MODEL_TOOL_RESULT_BUDGET_BYTES`]. The per-turn aggregate is raised to hold
+/// at least one full result, or the ledger would spill a result that fits on its own.
+///
+/// ADDITIVE, and deliberately NOT wired into a live request path: the reference harness applies
+/// the FLAT constants internally and exports this helper for a host configuring its OWN caps
+/// (`harness.ts:21689-21702`); this crate's flat budget owners (`completed_outcome`, the file
+/// tools' page budgets) keep the flat figures, and the scaled sizing is the ported rule a future
+/// window-aware call site reads instead of hand-scaling.
+#[must_use]
+pub fn tool_result_budgets_for_context_tokens(context_tokens: f64) -> (usize, usize) {
+    let tokens = if context_tokens.is_finite() && context_tokens > 0.0 {
+        context_tokens
+    } else {
+        DEFAULT_MODEL_CONTEXT_TOKENS
+    };
+
+    // The shares, computed the same way the reference computes them (token figure over the
+    // default window), so the f64 arithmetic lands on the same values.
+    let result_share = MODEL_TOOL_RESULT_BUDGET_TOKENS / DEFAULT_MODEL_CONTEXT_TOKENS;
+    let turn_share = MODEL_TOOL_RESULTS_PER_TURN_BUDGET_TOKENS / DEFAULT_MODEL_CONTEXT_TOKENS;
+
+    let per_result = (tokens * MODEL_TOKEN_BYTES * result_share)
+        .floor()
+        .max(RESULT_BUDGET_MIN_BYTES);
+    let per_turn = (tokens * MODEL_TOKEN_BYTES * turn_share)
+        .floor()
+        .max(TURN_BUDGET_MIN_BYTES);
+
+    (per_result as usize, per_turn.max(per_result) as usize)
+}
+
+/// [`create_tool_result_turn_budget`] sized for a model's declared context window
+/// (`toolResultBudgetsForContextTokens` fed through [`ToolResultTurnBudget::new`]).
+#[must_use]
+pub fn create_tool_result_turn_budget_for_context(context_tokens: f64) -> ToolResultTurnBudget {
+    let (per_result, per_turn) = tool_result_budgets_for_context_tokens(context_tokens);
+
+    ToolResultTurnBudget::new(per_turn, per_result)
+}
+
 impl ToolResultTurnBudget {
     /// A ledger with explicit budgets. A non-positive `aggregate_bytes` disables the
     /// aggregate guard entirely (the per-result cap still applies), which is the honest
@@ -994,24 +1094,41 @@ fn normalize_panels(value: &Value) -> Vec<ToolUiPanel> {
     panels
 }
 
-/// Decodes one media entry, rejecting (by dropping) an entry that is not a complete
-/// attachment. The download-profile byte bounds are enforced by the `download` tool
-/// itself, which is the boundary that produced the bytes.
-fn normalize_media(value: &Value) -> Vec<HarnessAttachment> {
+/// Decodes one media list, FAILING on the first entry that is not a complete attachment -
+/// the reference's "never silently dropped" rule (`tool-media.ts:26-31`: a forged or
+/// hand-built envelope is REJECTED, because "your 500 MB file was downloaded but the model
+/// never saw it" is a silent omission). The thrown sentence is the reference's own
+/// (`tool-media.ts:77`, `validateMedia`): `Cannot attach tool media: {detail}`, where the
+/// detail is this crate's validator wording - serde's decode failure for an entry, and the
+/// shared `attachments must be an array.` (`attachments.ts:516`) for a list that is not
+/// one. The download-profile byte bounds stay the dispatch gate's job
+/// ([`tool_media_cap_refusal`]), which runs this peel too.
+fn normalize_media(value: &Value) -> Result<Vec<HarnessAttachment>, String> {
     let Some(entries) = value.as_array() else {
-        return Vec::new();
+        return Err("attachments must be an array.".to_owned());
     };
 
-    entries
-        .iter()
-        .filter_map(|entry| serde_json::from_value::<HarnessAttachment>(entry.clone()).ok())
-        .collect()
+    let mut media: Vec<HarnessAttachment> = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        match serde_json::from_value::<HarnessAttachment>(entry.clone()) {
+            Ok(attachment) => media.push(attachment),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+
+    Ok(media)
 }
 
 /// Peels `__toolMedia` and `__toolUi` until the plain value remains
 /// (`unwrapToolResult`).
-#[must_use]
-pub fn unwrap_tool_result(value: Value) -> Extracted {
+///
+/// # Errors
+///
+/// The `Cannot attach tool media: {detail}` sentence when a `__toolMedia` list is not an
+/// array or one of its entries is not a complete attachment (`tool-media.ts:118-120`:
+/// REJECTED, never silently dropped).
+pub fn unwrap_tool_result(value: Value) -> Result<Extracted, String> {
     let mut content = value;
     let mut panels: Option<Vec<ToolUiPanel>> = None;
     let mut media: Option<Vec<HarnessAttachment>> = None;
@@ -1020,9 +1137,10 @@ pub fn unwrap_tool_result(value: Value) -> Extracted {
         if media.is_none()
             && let Some(envelope) = branded(&content, TOOL_MEDIA_BRAND)
         {
-            media = Some(normalize_media(
-                envelope.get(TOOL_MEDIA_BRAND).unwrap_or(&Value::Null),
-            ));
+            media = Some(
+                normalize_media(envelope.get(TOOL_MEDIA_BRAND).unwrap_or(&Value::Null))
+                    .map_err(|detail| format!("Cannot attach tool media: {detail}"))?,
+            );
             content = envelope.get("content").cloned().unwrap_or(Value::Null);
             continue;
         }
@@ -1040,11 +1158,11 @@ pub fn unwrap_tool_result(value: Value) -> Extracted {
         break;
     }
 
-    Extracted {
+    Ok(Extracted {
         content,
         panels,
         media,
-    }
+    })
 }
 
 /// The event/catalogue projection of media: identity and size, never the bytes
@@ -1073,6 +1191,97 @@ pub fn media_value(media: &[HarnessAttachment]) -> Value {
             .filter_map(|descriptor| serde_json::to_value(descriptor).ok())
             .collect(),
     )
+}
+
+// ---------------------------------------------------------------------------
+// The download-profile cap gate (P0 delivery fix, spec §2)
+// ---------------------------------------------------------------------------
+
+/// The decoded byte length of a base64 text WITHOUT decoding it - the same arithmetic as
+/// `crate::attachments`' private `decoded_bytes`: whole 4-character groups of 3 bytes, less the
+/// trailing padding run. Saturating, so a hostile length cannot overflow the sizing.
+fn download_decoded_bytes(data: &str) -> usize {
+    let padding = usize::from(data.ends_with("==")) * 2
+        + usize::from(!data.ends_with("==") && data.ends_with('='));
+
+    (data.len() / 4).saturating_mul(3).saturating_sub(padding)
+}
+
+/// The download-profile refusal for one media list, in the reference's gate ORDER
+/// (`validateAttachments`, `attachments.ts:511-557`): the count gate first, then each entry's
+/// byte gates (`readAttachment`'s cheap ceiling and decoded-byte ceiling, `:479-494`), then the
+/// per-list total. The MESSAGES are the reference's verbatim, because the dispatch turns one into
+/// the same `Tool "<name>" failed: <message>` sentence the TS `toolMedia` throw produces.
+///
+/// WHAT THIS GATE IS NOT: it is not the grammar validator. Id/marker/name/MIME grammars, the
+/// canonical-base64 rule, the declared-size equality and the magic signatures stay where they
+/// live (`crate::attachments`, re-run at the wire boundary). A NON-canonical `data` is measured
+/// by this arithmetic anyway - an approximation the grammar stage corrects - so only the cap
+/// verdicts are ported here.
+#[must_use]
+pub fn download_media_refusal(media: &[HarnessAttachment]) -> Option<String> {
+    // `attachments.ts:519-521`: the count gate runs before any entry is read.
+    if media.len() > MAX_DOWNLOAD_ATTACHMENTS {
+        return Some(format!(
+            "attachments may contain at most {MAX_DOWNLOAD_ATTACHMENTS} entries; received {}.",
+            media.len()
+        ));
+    }
+
+    let mut total: u64 = 0;
+
+    for (index, attachment) in media.iter().enumerate() {
+        let label = format!("attachments[{index}]");
+
+        // `attachments.ts:479-481`: the cheap ceiling BEFORE any scan.
+        if attachment.data.len() > DOWNLOAD_BASE64_CEILING {
+            return Some(format!(
+                "{label}.data exceeds the {MAX_DOWNLOAD_ATTACHMENT_BYTES}-byte attachment limit."
+            ));
+        }
+
+        // `attachments.ts:492-494`: the DECODED length is what the cap measures, never the
+        // base64 text (the ~4/3 expansion must not collide with the ceiling).
+        let decoded = u64::try_from(download_decoded_bytes(&attachment.data)).unwrap_or(u64::MAX);
+
+        if decoded > MAX_DOWNLOAD_ATTACHMENT_BYTES {
+            return Some(format!(
+                "{label}.data is {decoded} bytes, above the {MAX_DOWNLOAD_ATTACHMENT_BYTES}-byte attachment limit."
+            ));
+        }
+
+        total = total.saturating_add(decoded);
+    }
+
+    // `attachments.ts:546-551`: the per-list total. With the per-attachment and count caps above
+    // it this fires only AT the boundary (4 x 20 MiB = 80 MiB is admitted; one byte more of any
+    // entry would already have been refused per-entry), so it is ported for parity, not reach.
+    if total > MAX_DOWNLOAD_TOTAL_ATTACHMENT_BYTES {
+        return Some(format!(
+            "attachments total {total} bytes, above the {MAX_DOWNLOAD_TOTAL_ATTACHMENT_BYTES}-byte per-turn limit."
+        ));
+    }
+
+    None
+}
+
+/// The refusal for one tool RESULT's `__toolMedia`, if it cannot commit: a cap breach OR a
+/// malformed envelope.
+///
+/// This is the dispatch gate (`tools::mod`): it peels the envelope exactly as
+/// [`unwrap_tool_result`] does - the value is cloned because the peel walks it by reference and
+/// the cap check needs the parsed attachments - and refuses when the media list breaks the
+/// download profile. A MALFORMED list (not an array, or an entry that is not a complete
+/// attachment) fails with the reference's `Cannot attach tool media: {detail}` sentence
+/// (`tool-media.ts:77`), which the gate turns into the same `Tool "<name>" failed: ...`
+/// delivery the TS `toolMediaOf` throw lands in - the residual "never silently dropped" fix.
+/// `None` means the result may commit.
+#[must_use]
+pub fn tool_media_cap_refusal(value: &Value) -> Option<String> {
+    match unwrap_tool_result(value.clone()) {
+        Err(detail) => Some(detail),
+        Ok(extracted) => download_media_refusal(&extracted.media.unwrap_or_default()),
+    }
 }
 
 /// The committed form of a SUCCESSFUL tool body: unwrap the envelopes, serialize, bound
@@ -1111,7 +1320,25 @@ pub fn completed_outcome_with_budget(
     started: Instant,
     budget_bytes: usize,
 ) -> ToolExecOutcome {
-    let extracted = unwrap_tool_result(value);
+    let extracted = match unwrap_tool_result(value) {
+        Ok(extracted) => extracted,
+        // A MALFORMED `__toolMedia` fails the call with the reference's sentence
+        // (`tool-media.ts:77`), the shape the reference's throw takes at the delivery
+        // boundary. The dispatch gate (`tools::mod`) normally refuses the value before it
+        // reaches here and names the tool; this arm is the direct-caller shape: the sentence
+        // itself, no media, `ok: false`.
+        Err(detail) => {
+            return ToolExecOutcome {
+                ok: false,
+                content: detail.clone(),
+                panels: None,
+                media: None,
+                attachments: Vec::new(),
+                error: Some(detail),
+                duration_ms: elapsed_millis(started),
+            };
+        }
+    };
     let bounded = bound_tool_result(&serialize_value(&extracted.content), budget_bytes);
     let media = extracted.media.unwrap_or_default();
     let panels = extracted.panels;
@@ -1138,6 +1365,10 @@ pub fn completed_outcome_with_budget(
         } else {
             Some(media_value(&media))
         },
+        // P0 delivery fix (spec §2): the BYTES ride the outcome, not only the descriptor
+        // projection above. `turn.rs` commits these on `HarnessMessage::Tool`; the event and the
+        // HTTP routes keep reading `media`, so an attachment-less tool's outcome is unchanged.
+        attachments: media,
         error,
         duration_ms: elapsed_millis(started),
     }
@@ -1162,6 +1393,9 @@ pub fn failed_outcome(name: &str, message: &str, started: Instant) -> ToolExecOu
         content: bounded.content.clone(),
         panels: None,
         media: None,
+        // A failed call carries no media: the failure sentence replaced the whole envelope
+        // (spec §2: `failed_outcome`/`rejected_outcome` set an empty list).
+        attachments: Vec::new(),
         error: Some(bounded.content),
         duration_ms: elapsed_millis(started),
     }
@@ -1180,6 +1414,8 @@ pub fn rejected_outcome(message: &str) -> ToolExecOutcome {
         content: bounded.content.clone(),
         panels: None,
         media: None,
+        // A call that never executed carries no media (spec §2).
+        attachments: Vec::new(),
         error: Some(bounded.content),
         duration_ms: 0,
     }
@@ -2447,8 +2683,8 @@ mod tests {
             "content": { TOOL_UI_BRAND: [{ "id": "p", "slot": "right", "title": "T", "blocks": [{ "type": "text", "text": "hi" }] }], "content": "body" },
         });
 
-        let left = unwrap_tool_result(ui_then_media);
-        let right = unwrap_tool_result(media_then_ui);
+        let left = unwrap_tool_result(ui_then_media).expect("both envelopes are well-formed");
+        let right = unwrap_tool_result(media_then_ui).expect("both envelopes are well-formed");
 
         assert_eq!(left.content, json!("body"));
         assert_eq!(right.content, json!("body"));
@@ -2479,10 +2715,235 @@ mod tests {
     #[test]
     fn a_forged_brand_without_content_travels_untouched() {
         let forged = json!({ TOOL_UI_BRAND: [], "other": 1 });
-        let extracted = unwrap_tool_result(forged.clone());
+        let extracted =
+            unwrap_tool_result(forged.clone()).expect("a forged brand is not an envelope");
 
         assert_eq!(extracted.content, forged);
         assert!(extracted.panels.is_none());
+    }
+
+    // ── the download attachment profile (P0 delivery fix, spec 2026-11-28 §2) ──────────────
+
+    /// One parsed attachment of the shape `download` stamps (`dl-1`, `[Image 1]`), for the cap
+    /// gate's inputs. `data`/`size` are the test's own figures.
+    fn cap_attachment(id: &str, data: &str, size: u64) -> HarnessAttachment {
+        HarnessAttachment {
+            id: id.to_owned(),
+            kind: crate::contract::AttachmentKind::Image,
+            marker: "[Image 1]".to_owned(),
+            name: "shot.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size,
+            data: data.to_owned(),
+        }
+    }
+
+    /// A media list of `count` copies of one entry, ids numbered so the count gate is the only
+    /// rule a long list can trip.
+    fn cap_attachments(count: usize, data: &str, size: u64) -> Vec<HarnessAttachment> {
+        (0..count)
+            .map(|index| cap_attachment(&format!("dl-{}", index + 1), data, size))
+            .collect()
+    }
+
+    #[test]
+    fn a_completed_outcome_carries_the_attachment_bytes_beside_the_descriptor() {
+        // "aGVsbG8=" is canonical base64 for the five bytes "hello".
+        let value = json!({
+            TOOL_MEDIA_BRAND: [{
+                "id": "shot-1",
+                "kind": "image",
+                "marker": "[Image 1]",
+                "name": "shot.png",
+                "mime": "image/png",
+                "size": 5,
+                "data": "aGVsbG8=",
+            }],
+            "content": "body",
+        });
+
+        let outcome = completed_outcome(value, Instant::now());
+
+        assert!(outcome.ok);
+        assert_eq!(outcome.content, "body");
+        // THE P0 FIX: the bytes ride the outcome, not only the descriptor projection.
+        assert_eq!(
+            outcome.attachments,
+            vec![HarnessAttachment {
+                id: "shot-1".to_owned(),
+                kind: crate::contract::AttachmentKind::Image,
+                marker: "[Image 1]".to_owned(),
+                name: "shot.png".to_owned(),
+                mime: "image/png".to_owned(),
+                size: 5,
+                data: "aGVsbG8=".to_owned(),
+            }]
+        );
+        // The event/HTTP channel is unchanged: `tool_media_descriptors`' projection - identity,
+        // kind, name, MIME and size, never base64 and never the marker.
+        assert_eq!(
+            outcome.media,
+            Some(json!([{
+                "id": "shot-1",
+                "kind": "image",
+                "name": "shot.png",
+                "mime": "image/png",
+                "size": 5,
+            }]))
+        );
+    }
+
+    #[test]
+    fn an_attachment_less_outcome_is_unchanged_and_the_failure_classes_carry_no_media() {
+        let plain = completed_outcome(json!("body"), Instant::now());
+
+        assert!(plain.attachments.is_empty());
+        assert!(plain.media.is_none());
+
+        assert!(
+            failed_outcome("shot", "boom", Instant::now())
+                .attachments
+                .is_empty()
+        );
+        assert!(rejected_outcome("nope").attachments.is_empty());
+    }
+
+    #[test]
+    fn the_count_gate_refuses_a_fifth_attachment_with_the_reference_sentence() {
+        let four = cap_attachments(4, "aGVsbG8=", 5);
+
+        assert_eq!(download_media_refusal(&four), None);
+
+        let five = cap_attachments(5, "aGVsbG8=", 5);
+
+        assert_eq!(
+            download_media_refusal(&five).as_deref(),
+            Some("attachments may contain at most 4 entries; received 5.")
+        );
+    }
+
+    #[test]
+    fn the_per_attachment_cap_measures_decoded_bytes_and_the_cheap_ceiling_first() {
+        // AT the cap (27 962 027 `A` + `=` decodes to exactly 20 971 520 bytes): admitted.
+        let at_cap = format!("{}=", "A".repeat(27_962_027));
+
+        assert_eq!(
+            download_media_refusal(&[cap_attachment("dl-1", &at_cap, 20 * 1024 * 1024)]),
+            None
+        );
+
+        // ONE group past it: the decoded ceiling refuses with the reference's decoded sentence
+        // (`attachments.ts:492-494`), measured in bytes, never in base64 text.
+        let one_group_over = "A".repeat(27_962_032);
+
+        assert_eq!(
+            download_media_refusal(&[cap_attachment("dl-1", &one_group_over, 0)]).as_deref(),
+            Some(
+                "attachments[0].data is 20971524 bytes, above the 20971520-byte attachment limit."
+            )
+        );
+
+        // Past the CHEAP ceiling (4 more characters): the pre-scan refusal fires first
+        // (`attachments.ts:479-481`), before any decode is measured.
+        let over_ceiling = "A".repeat(27_962_033);
+
+        assert_eq!(
+            download_media_refusal(&[cap_attachment("dl-1", &over_ceiling, 0)]).as_deref(),
+            Some("attachments[0].data exceeds the 20971520-byte attachment limit.")
+        );
+    }
+
+    #[test]
+    fn the_total_gate_admits_the_boundary_and_the_shape_a_download_stamps_passes() {
+        // Four attachments at exactly the per-attachment cap: the total is exactly 80 MiB, and
+        // "above" is strict, so the boundary is admitted (the total gate is parity, not reach:
+        // 4 x 20 MiB is the widest list the count cap allows).
+        let boundary =
+            cap_attachments(4, &format!("{}=", "A".repeat(27_962_027)), 20 * 1024 * 1024);
+
+        assert_eq!(download_media_refusal(&boundary), None);
+
+        // The exact shape `download` stamps for a small file: one `dl-1`, `[Image 1]`, canonical
+        // base64, declared size equal to the decoded length.
+        let download_shape = cap_attachment("dl-1", "aGVsbG8=", 5);
+
+        assert_eq!(download_media_refusal(&[download_shape]), None);
+    }
+
+    #[test]
+    fn the_cap_gate_peels_the_envelope_exactly_as_the_commit_does() {
+        // No brand at all: nothing to refuse.
+        assert_eq!(tool_media_cap_refusal(&json!({ "content": "body" })), None);
+
+        // A five-entry list nested under a `__toolUi` brand is refused through the SAME peel
+        // `unwrap_tool_result` runs - the gate cannot be routed around by nesting.
+        let nested = json!({
+            TOOL_UI_BRAND: [{ "id": "p", "slot": "right", "title": "T", "blocks": [{ "type": "text", "text": "hi" }] }],
+            "content": {
+                TOOL_MEDIA_BRAND: cap_attachments(5, "aGVsbG8=", 5).iter().map(|entry| {
+                    serde_json::to_value(entry).expect("an attachment serializes")
+                }).collect::<Vec<_>>(),
+                "content": "body",
+            },
+        });
+
+        assert_eq!(
+            tool_media_cap_refusal(&nested).as_deref(),
+            Some("attachments may contain at most 4 entries; received 5.")
+        );
+    }
+
+    /// THE "never silently dropped" fix (`tool-media.ts:26-31`, `:69-79`, `:118-120`): a
+    /// malformed `__toolMedia` list FAILS the call with the reference's own sentence instead
+    /// of committing the entries that happened to decode. The detail is this crate's validator
+    /// wording (serde's decode failure; the shared list sentence for a non-array), which is
+    /// the same division of labour TS has - the prefix is verbatim, the detail is local.
+    #[test]
+    fn a_malformed_media_list_fails_the_call_instead_of_being_dropped() {
+        // An entry missing fields: serde's decode failure names the first one.
+        let broken_entry = json!({
+            TOOL_MEDIA_BRAND: [{ "id": "dl-1" }],
+            "content": "body",
+        });
+        let malformed_entry = "Cannot attach tool media: missing field `kind`";
+
+        // A list that is not an array: the shared validator's own sentence.
+        let broken_list = json!({
+            TOOL_MEDIA_BRAND: "nope",
+            "content": "body",
+        });
+        let malformed_list = "Cannot attach tool media: attachments must be an array.";
+
+        // THE PEEL fails with the verbatim sentence.
+        assert_eq!(
+            unwrap_tool_result(broken_entry.clone()).err(),
+            Some(malformed_entry.to_owned())
+        );
+        assert_eq!(
+            unwrap_tool_result(broken_list.clone()).err(),
+            Some(malformed_list.to_owned())
+        );
+
+        // THE DISPATCH GATE reports it, so `tools::mod` fails the call through the same
+        // `Tool "<name>" failed: ...` delivery the reference's throw lands in.
+        assert_eq!(
+            tool_media_cap_refusal(&broken_entry).as_deref(),
+            Some(malformed_entry)
+        );
+        assert_eq!(
+            tool_media_cap_refusal(&broken_list).as_deref(),
+            Some(malformed_list)
+        );
+
+        // THE DIRECT-CALLER shape of the commit: a failed outcome carrying the sentence,
+        // no media, and the honest `ok: false`.
+        let outcome = completed_outcome(broken_entry, Instant::now());
+
+        assert!(!outcome.ok);
+        assert_eq!(outcome.content, malformed_entry);
+        assert_eq!(outcome.error.as_deref(), Some(malformed_entry));
+        assert!(outcome.attachments.is_empty());
+        assert!(outcome.media.is_none());
     }
 
     #[test]
@@ -2585,5 +3046,76 @@ mod tests {
                 }]
             }]
         );
+    }
+}
+
+#[cfg(test)]
+mod context_scaled_budget_tests {
+    use super::*;
+
+    #[test]
+    fn the_default_window_sizes_to_the_published_byte_constants_exactly() {
+        // 200000 * 4 * (8192/200000) = 32768 and 200000 * 4 * (24576/200000) = 98304 - the
+        // derivation cannot drift from the flat constants it restates.
+        assert_eq!(
+            tool_result_budgets_for_context_tokens(DEFAULT_MODEL_CONTEXT_TOKENS),
+            (32_768, 98_304)
+        );
+        assert_eq!(
+            tool_result_budgets_for_context_tokens(DEFAULT_MODEL_CONTEXT_TOKENS),
+            (
+                MODEL_TOOL_RESULT_BUDGET_BYTES,
+                MODEL_TOOL_RESULTS_PER_TURN_BUDGET_BYTES
+            )
+        );
+    }
+
+    #[test]
+    fn a_tight_window_gets_the_scaled_down_budgets_and_a_loose_one_is_not_punished() {
+        // 32000 * 4 * 0.04096 = 5242.88 -> 5242; 32000 * 4 * 0.12288 = 15728.64 -> 15728.
+        assert_eq!(
+            tool_result_budgets_for_context_tokens(32_000.0),
+            (5_242, 15_728)
+        );
+
+        // 1_000_000 * 4 * 0.04096 = 163840; 1_000_000 * 4 * 0.12288 = 491520.
+        assert_eq!(
+            tool_result_budgets_for_context_tokens(1_000_000.0),
+            (163_840, 491_520)
+        );
+    }
+
+    #[test]
+    fn a_corrupt_window_falls_back_to_the_default_and_the_floors_hold_a_tiny_one_up() {
+        // An operator who typed 0 means "use the default"; NaN is the same answer.
+        assert_eq!(
+            tool_result_budgets_for_context_tokens(0.0),
+            tool_result_budgets_for_context_tokens(DEFAULT_MODEL_CONTEXT_TOKENS)
+        );
+        assert_eq!(
+            tool_result_budgets_for_context_tokens(f64::NAN),
+            tool_result_budgets_for_context_tokens(DEFAULT_MODEL_CONTEXT_TOKENS)
+        );
+
+        // A 2000-token window would size to 327/983 bytes; the floors keep an envelope that can
+        // contain its own note (4 KiB / 8 KiB).
+        assert_eq!(
+            tool_result_budgets_for_context_tokens(2_000.0),
+            (4_096, 8_192)
+        );
+    }
+
+    #[test]
+    fn the_scaled_ledger_carries_the_sized_pair() {
+        let mut turn = create_tool_result_turn_budget_for_context(32_000.0);
+
+        assert_eq!(turn.aggregate_bytes(), 15_728);
+        // The per-result figure is what `commit` charges by default; the ledger's own accessor is
+        // the aggregate, so the pair is proven through one commit below the aggregate.
+        let bounded = turn.commit(&"a".repeat(4_000), None, None);
+
+        assert!(!bounded.truncated, "a result inside both budgets is intact");
+        assert_eq!(bounded.original_bytes, 4_000);
+        assert_eq!(turn.committed_bytes(), 4_000);
     }
 }
