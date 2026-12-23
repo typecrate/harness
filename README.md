@@ -48,18 +48,25 @@ cargo fmt -- --check
 cargo clippy --all-targets -- -D warnings   # strict: nothing here is allowed to warn
 cargo test                                  # every pinned suite; see [Verification](#verification) for the targets
 cargo build --release --bin typecrate-harness-server
+yarn workspace @typecrate/harness start -- --port 5181
 ```
 
-The same eight lines as npm scripts (`check`, `test`, `lint`, `fmt`, `fmt:check`, `build`, `start`,
-`verify`; `verify` is the full gate). `npm start` runs the real listener (T5a), and `npm run build`
-builds it in release profile; nothing in this package is a placeholder any more.
+The same verbs are npm scripts (`check`, `test`, `lint`, `fmt`, `fmt:check`, `build`, `start`,
+`verify`; `verify` is the full gate). `start` first runs `vite-node scripts/sync-vault.ts`, which
+exports the least-privilege `services-exa` vault artifact when `config/vault` exists, and only then
+runs Cargo. A standalone checkout without `config/vault` takes that soft skip; the runtime keeps
+search unavailable until an explicit export exists. Direct `cargo run` bypasses the export, so run
+`yarn workspace @config/vault export -- --consumer services-exa` first.
 
 ## Running it
 
 ```bash
+# Preferred package start: exports services-exa, then runs Cargo.
+yarn workspace @typecrate/harness start -- --host 127.0.0.1 --port 5181 --database-root /var/lib/harness
+
+# Direct Cargo bypasses that export; regenerate first when using this form.
+yarn workspace @config/vault export -- --consumer services-exa
 cargo run --bin typecrate-harness-server -- --database-root ../temporary/dump
-# or
-npm start -- --host 127.0.0.1 --port 5181 --database-root /var/lib/harness
 ```
 
 | Flag | Default | Notes |
@@ -85,7 +92,11 @@ both spellings, and THIS build refuses to start on `worker` - see
 `HARNESS_MAX_LANE_WORKERS`, plus the provider and runtime bounds. Request admission itself is
 uncapped (see "Admission" under [The surface](#the-surface)); there are no body/input/page-cap
 variables because those caps no longer exist. A `.env` at the package root fills
-gaps and never overrides an exported value (`src/environment.rs`).
+gaps for these general settings and never overrides an exported value
+(`src/environment.rs`). It is not a search-credential channel: the default Exa
+key and endpoint come only from `config/vault/generated/services-exa.json`, which
+the runtime parses at startup. `build.rs` watches that generated file, and
+`scripts/sync-vault.ts` refreshes it before Cargo on package start.
 
 The API key is **never persisted**: `state.json` stores the provider `baseURL` and `model` only, and
 the credential lives in the process (or in the browser session that posted it).

@@ -5,10 +5,11 @@
 //!   * `tools/webfetch/index.ts` + `request.ts` - `WebFetchResult`
 //!     (`{provider, url, contentType, format, characters, truncated, content, title?}`),
 //!     the 404/401/403/429 status sentences, and "the native provider needs no key";
-//!   * `tools/websearch/index.ts` + `exa.ts` / `tavily.ts` / `linkup.ts` - the provider
-//!     preference order (`WEBSEARCH_ENVIRONMENT = [EXA_API_KEY, TAVILY_API_KEY,
-//!     LINKUP_API_KEY]`) and `WebSearchResult`
-//!     (`{provider, query, maxResults, results: [{title, url, snippet, published?}]}`);
+//!   * `tools/websearch/index.ts` + `exa.ts` / `tavily.ts` / `linkup.ts` - provider
+//!     preference and `WebSearchResult` (`{provider, query, maxResults, results:
+//!     [{title, url, snippet, published?}]}`). This port's DEFAULT Exa credential
+//!     and endpoint come only from `config/vault/generated/services-exa.json`;
+//!     Tavily/Linkup remain explicit injection seams only.
 //!   * `tools/webdownload/download.tool.ts` - the streamed, byte-capped transfer, the MIME ->
 //!     attachment-kind table, and the `toolMedia(summary, [attachment])` envelope that keeps the
 //!     bytes OUT of the text the model reads.
@@ -77,6 +78,7 @@ use crate::contract::{AttachmentKind, HarnessAttachment};
 use crate::payload;
 use crate::tools::result::TOOL_MEDIA_BRAND;
 use crate::tools::ssrf;
+use crate::tools::web_vault::{self, WebVault, WebVaultProblem};
 
 /// `MAX_URL_CHARS` (`webdownload/download.tool.ts:182`, and the same 2 048 in
 /// `webfetch/request.ts:105` / `websearch/request.ts:76`): a URL longer than this is refused
@@ -84,26 +86,25 @@ use crate::tools::ssrf;
 pub const MAX_URL_CHARS: usize = 2_048;
 /// `MAX_DOWNLOAD_ATTACHMENT_BYTES` (`shared/attachments.ts:88`): 20 MiB decoded.
 pub const MAX_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
-/// The provider key set, in the documented preference order
-/// (`harnesses/websearch.ts:33` `WEBSEARCH_ENVIRONMENT`).
-pub const SEARCH_ENVIRONMENT: [&str; 3] = ["EXA_API_KEY", "TAVILY_API_KEY", "LINKUP_API_KEY"];
-/// The invocation-time dependency answer when search is enabled but no provider key exists.
-pub const WEBSEARCH_UNCONFIGURED_HINT: &str = "Web search has no provider key. Set EXA_API_KEY, TAVILY_API_KEY, or LINKUP_API_KEY in packages/typecrate/harness/.env (or the process environment), then restart the harness server.";
+/// The one least-privilege vault artifact that can activate production search.
+pub const WEBSEARCH_CREDENTIAL_SOURCE: &str = "config/vault/generated/services-exa.json";
+/// The invocation-time dependency answer when the vault supplies no usable key.
+pub const WEBSEARCH_UNCONFIGURED_HINT: &str = "Web search has no usable Exa key in config/vault/generated/services-exa.json. Export it with `yarn workspace @config/vault export -- --consumer services-exa`, then restart the harness through `yarn workspace @typecrate/harness start` (a direct `cargo run` must export first).";
 
-/// The credentials a web capability may use, resolved ONCE when the registry is built
-/// (`harnesses/websearch.ts:63-69` reads the environment at catalogue-construction time,
-/// never at import, because the server loads `.env` after its imports).
+/// The credentials a web capability may use, resolved when the registry is built.
+/// Exa defaults come only from the generated `services-exa` vault; Tavily and
+/// Linkup have no vault slots and are explicit test/internal injection seams.
 #[derive(Clone, Debug, Default)]
 pub struct WebKeys {
     pub exa: Option<String>,
     pub tavily: Option<String>,
     pub linkup: Option<String>,
-    /// The base URL every provider endpoint is resolved against. `None` keeps the published
-    /// endpoints (`api.exa.ai` and friends); a value replaces only the AUTHORITY, keeping each
-    /// provider's path. The reference stubs `globalThis.fetch` for this; a Rust deployment
-    /// (and this crate's tests) points the same seam at a proxy or a stub server, which is why
-    /// it rides on the keys rather than on a process-global environment read at call time.
+    /// The base URL every provider endpoint is resolved against. The vault's
+    /// `exa_api_endpoints` head fills this when present; `TYPECRATE_WEB_ENDPOINT_BASE`
+    /// remains the non-secret override/test seam and wins over the vault value.
     pub endpoint_base: Option<String>,
+    /// Safe, value-free reason the default vault artifact could not be used.
+    pub vault_problem: Option<WebVaultProblem>,
     /// Resolution answers the **download** SSRF gate consults instead of the system resolver,
     /// keyed by host name — the mirror of the reference tool's injectable `lookup`
     /// (webdownload/download.tool.ts:1303, 1322). It is a TEST seam, because the gate has to be
@@ -118,25 +119,46 @@ pub struct WebKeys {
     pub connect_to: BTreeMap<String, Vec<SocketAddr>>,
 }
 
+/// One cached production vault read per process. The artifact changes between
+/// starts, and each Cargo start exports it before this runtime builds.
+static DEFAULT_VAULT: OnceLock<Result<WebVault, WebVaultProblem>> = OnceLock::new();
+
+fn default_vault() -> &'static Result<WebVault, WebVaultProblem> {
+    DEFAULT_VAULT.get_or_init(|| web_vault::load_from_path(web_vault::default_artifact_path()))
+}
+
 impl WebKeys {
-    /// Reads the three documented variables.
+    /// Builds the production key set from the fixed vault artifact, with only
+    /// the non-secret endpoint override read from the process environment.
     #[must_use]
     pub fn from_environment() -> Self {
-        let read = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        };
+        let endpoint_base = std::env::var("TYPECRATE_WEB_ENDPOINT_BASE")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
 
-        Self {
-            exa: read("EXA_API_KEY"),
-            tavily: read("TAVILY_API_KEY"),
-            linkup: read("LINKUP_API_KEY"),
-            endpoint_base: read("TYPECRATE_WEB_ENDPOINT_BASE"),
-            // Both download seams are process-local overrides: production always runs with the
-            // real resolver and no pinned addresses.
-            ..Self::default()
+        Self::from_vault(default_vault(), endpoint_base)
+    }
+
+    /// Pure resolver seam: the ambient search-key variables are deliberately
+    /// absent, so a fake vault result plus the endpoint override decides every
+    /// credential and the environment cannot provide one.
+    #[must_use]
+    pub fn from_vault(
+        vault: &Result<WebVault, WebVaultProblem>,
+        endpoint_base: Option<String>,
+    ) -> Self {
+        match vault {
+            Ok(vault) => Self {
+                exa: Some(vault.key.clone()),
+                endpoint_base: endpoint_base.or_else(|| vault.endpoint.clone()),
+                ..Self::default()
+            },
+            Err(problem) => Self {
+                vault_problem: Some(problem.clone()),
+                endpoint_base,
+                ..Self::default()
+            },
         }
     }
 
@@ -2852,11 +2874,27 @@ fn fit_to_delivery_budget(result: Value) -> Value {
     render(&fitted, clipped)
 }
 
+/// The no-key answer for the default vault path. A malformed artifact gets its
+/// structural reason first; both paths name the same export command and normal
+/// package restart, and neither can contain a credential value.
+#[must_use]
+pub fn search_unconfigured(keys: &WebKeys) -> String {
+    match &keys.vault_problem {
+        Some(problem) => format!(
+            "Web search credentials are unavailable from {}: {}. Export it with `{}`, then restart the harness through `yarn workspace @typecrate/harness start` (a direct `cargo run` must export first).",
+            WEBSEARCH_CREDENTIAL_SOURCE,
+            problem.message(),
+            web_vault::REGENERATION_COMMAND
+        ),
+        None => WEBSEARCH_UNCONFIGURED_HINT.to_owned(),
+    }
+}
+
 /// `websearch/index.ts:487` `createWebSearchTool().execute`.
 ///
 /// # Errors
 ///
-/// The provider-key dependency instruction when no key exists, a validation refusal, or one of the
+/// The vault dependency instruction when no usable Exa key exists, a validation refusal, or one of the
 /// reference's fixed provider sentences.
 pub(crate) async fn search(
     client: &reqwest::Client,
@@ -2873,7 +2911,7 @@ pub(crate) async fn search(
         .collect();
 
     if configured.is_empty() {
-        return Err(WEBSEARCH_UNCONFIGURED_HINT.to_owned());
+        return Err(search_unconfigured(keys));
     }
 
     let invocation = read_invocation(arguments, &configured)?;
@@ -3986,6 +4024,21 @@ mod tests {
             validated_url("  https://host/x  ").expect("accepted"),
             "https://host/x".to_owned()
         );
+    }
+
+    #[test]
+    fn vault_resolution_never_asks_the_process_for_search_credentials() {
+        let vault = Ok(WebVault {
+            key: "fake-vault-exa-key".to_owned(),
+            endpoint: Some("https://vault.example/search".to_owned()),
+        });
+        let keys = WebKeys::from_vault(&vault, Some("http://stub.example".to_owned()));
+
+        assert_eq!(keys.exa.as_deref(), Some("fake-vault-exa-key"));
+        assert_eq!(keys.tavily, None);
+        assert_eq!(keys.linkup, None);
+        assert_eq!(keys.endpoint_base.as_deref(), Some("http://stub.example"));
+        assert_eq!(keys.vault_problem, None);
     }
 
     #[test]

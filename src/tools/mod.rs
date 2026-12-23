@@ -80,6 +80,7 @@ pub mod user_click;
 pub mod user_type;
 pub mod validate;
 pub mod web;
+pub mod web_vault;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -105,9 +106,9 @@ use web::WebKeys;
 /// a session-bound row.
 pub const CORE_TOOL_SESSION_HINT: &str =
     "Runs inside a session harness: send a sessionId with the call.";
-/// `harnesses/websearch.ts:33` `WEBSEARCH_ENVIRONMENT` (names, never values).
-pub const WEBSEARCH_ENVIRONMENT: [&str; 3] = web::SEARCH_ENVIRONMENT;
-/// The enabled search row's invocation-time answer when no provider key exists.
+/// The vault artifact that supplies the default Exa search credential.
+pub const WEBSEARCH_CREDENTIAL_SOURCE: &str = web::WEBSEARCH_CREDENTIAL_SOURCE;
+/// The enabled search row's invocation-time answer when no vault key exists.
 pub const WEBSEARCH_UNCONFIGURED_HINT: &str = web::WEBSEARCH_UNCONFIGURED_HINT;
 /// `harnesses/webfetch.ts:40` `WEBFETCH_ENVIRONMENT`.
 pub const WEBFETCH_ENVIRONMENT: [&str; 2] = ["EXA_API_KEY", "LINKUP_API_KEY"];
@@ -441,9 +442,10 @@ pub fn host_caveat(name: &str) -> Option<&'static str> {
     )
 }
 
-/// The knobs a deployment decides, resolved when the registry is BUILT
-/// (`harnesses/index.ts:164-218` builds the catalogue after `.env` is loaded, so a
-/// registry constructed before the environment exists would advertise the wrong state).
+/// The knobs a deployment decides, resolved when the registry is BUILT.
+/// The default Exa key/endpoint are read from the generated vault artifact
+/// at that point; `.env` and process settings supply unrelated harness
+/// configuration and the endpoint override only.
 #[derive(Clone, Debug)]
 pub struct Options {
     /// The provider credentials `search`/`fetch` may use.
@@ -486,7 +488,8 @@ pub struct Options {
 }
 
 impl Default for Options {
-    /// Reads the environment, exactly once, at construction.
+    /// Reads the vault-backed web defaults and the remaining harness environment
+    /// exactly once, at construction.
     fn default() -> Self {
         Self {
             web_keys: WebKeys::from_environment(),
@@ -914,16 +917,13 @@ pub fn availability_of(options: &Options, entry: &Entry) -> Option<ToolAvailabil
                 ),
             })
         }
-        // Search is available by default. A missing provider key is an invocation-time
-        // dependency error, not a catalogue state, so the row never advertises "unconfigured".
+        // Search is available by default. Its credential is vault data rather
+        // than an environment variable, so the row deliberately names no
+        // environment; a missing/unusable key remains an invocation-time
+        // dependency error, not a catalogue state.
         Group::WebSearch => Some(ToolAvailability {
             state: ToolAvailabilityState::Available,
-            environment: Some(
-                WEBSEARCH_ENVIRONMENT
-                    .iter()
-                    .map(|name| (*name).to_owned())
-                    .collect(),
-            ),
+            environment: None,
             hint: None,
         }),
         Group::WebFetch => Some(if options.fetch_enabled {
@@ -2359,12 +2359,8 @@ mod tests {
 
         assert_eq!(search.state, ToolAvailabilityState::Available);
         assert_eq!(
-            search.environment,
-            Some(vec![
-                "EXA_API_KEY".to_owned(),
-                "TAVILY_API_KEY".to_owned(),
-                "LINKUP_API_KEY".to_owned()
-            ])
+            search.environment, None,
+            "search credentials come from the vault artifact, so the row names no environment variable"
         );
         assert_eq!(search.hint, None);
 

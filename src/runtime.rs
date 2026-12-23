@@ -14,9 +14,11 @@
 //! arrives, and an embedder that serves several roots keeps several isolated graphs.
 //!
 //! ORDER OF CONSTRUCTION IS LOAD-BEARING and is TS's (`runtime.ts:139-221`):
-//!   1. `.env` load, before the configuration and before the tool catalogue - a search key that
-//!      lives in the file has to be visible when the catalogue resolves availability
-//!      (`knowledge.md` T4: "a host that loads `.env` later must build the registry afterwards");
+//!   1. `.env` load, before the configuration and before the tool catalogue, for
+//!      unrelated harness settings; the default Exa search key/endpoint are read
+//!      separately from the generated `services-exa` vault artifact when the
+//!      catalogue is built (`knowledge.md` T4: a host that loads settings later must
+//!      build the registry afterwards);
 //!   2. the configuration (`load_server_config`), which validates every `HARNESS_*` value, immediately
 //!      followed by the RUNTIME-SUPPORT gate (`validate_supported_execution`): an execution mode this
 //!      build cannot provide is refused there, before the document is read, because the TS server

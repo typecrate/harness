@@ -1174,12 +1174,14 @@ labels the invocation join provides.
 * The public surface is `tools::ToolRegistry::{new, with_options}`, `transport::OpenAiClient`,
   `turn::AgentExecutor::new` and `projector::TurnProjectorFactory::new` - each returns the `Arc` the
   store's `Store::open` expects, and each is `Send + Sync`.
-* A `ToolRegistry` resolves availability WHEN BUILT (`Options::default()` reads the environment), so
-  a host that loads `.env` later must build the registry afterwards, or it advertises the wrong state.
-  Browser/canvas dependency options are always constructed from their remaining `HARNESS_BROWSER_*`
-  / `HARNESS_CANVAS_*` settings (there are no family enable switches); a missing search key is an
-  invocation-time dependency error. Credential
-  VALUES never reach a wire field: `/tools` names environment variables only
+* A `ToolRegistry` resolves availability WHEN BUILT (`Options::default()` reads the generated
+  `services-exa` vault plus the remaining environment), so a host that loads settings later must
+  build the registry afterwards, or it advertises the wrong state. Browser/canvas dependency options
+  are always constructed from their remaining `HARNESS_BROWSER_*` / `HARNESS_CANVAS_*` settings
+  (there are no family enable switches); a missing or unusable vault search key is an invocation-time
+  dependency error. `src/tools/web_vault.rs` loads the JSON at runtime and `build.rs` only watches
+  its bytes for Cargo invalidation; the key is not compiled into Rust. Credential VALUES never reach
+  a wire field, and the search row names no process environment variable at all
   (`tests/tools.rs::a_keyless_host_reports_search_available_and_never_leaks_a_credential`).
 * `ToolExecCtx::cwd` is the run's working directory, and the file tools are UNSANDBOXED: relative
   paths resolve against it, absolute paths are used as given. Results are posix-styled; an absolute
@@ -3127,8 +3129,9 @@ LIVE INVENTORY (T15-F3). `tools::registration_of(options, entry)` is the three-w
   omit/refuse it with "not registered", matching a registry underload never built.
 * `Unconfigured` = `fetch` when the deployment disabled it, or a synthetic caller-owned `Options`
   with no browser/canvas posture. The row is kept in the inventory and its details row carries the
-  explicit `availability` block with `enabled: false`. `search` is always Live; no provider key is an
-  invocation-time dependency error.
+  explicit `availability` block with `enabled: false`. `search` is always Live; no usable
+  `services-exa` vault key is an invocation-time dependency error, and its availability row names no
+  process environment variable.
 * `Live` keeps the old visibility/policy rule. `ToolRuntime::is_registered` carries the same gate to
   the seed and the `toolRequest` pool, so neither can enable an absent name. The catalogue table is
   untouched: all five management entries remain.

@@ -5,9 +5,9 @@
 //!
 //! WHY the root is discovered rather than computed from a module-relative depth
 //! (`package-root.ts:3-20`): Vite's asset plugin statically rewrites
-//! `new URL('<literal neighbouring file>', import.meta.url)` at build time, and when the
-//! neighbouring path is the package `.env` that rewrite INLINES the file - with its keys - into
-//! the published bundle. A module-relative depth is also wrong after bundling, because the same
+//! `new URL('<literal neighbouring file>', import.meta.url)` at build time, and a
+//! neighbouring `.env` would be inlined into the published bundle. A module-relative
+//! depth is also wrong after bundling, because the same
 //! module evaluates from `src/server/` in the source tree but from a shared chunk in `dist/`.
 //! TS therefore walks up to the nearest `package.json`.
 //!

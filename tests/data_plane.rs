@@ -3660,8 +3660,8 @@ fn tool_rows_project_the_contract_defaults() {
         session_bound: false,
         parameters: Some(json!({ "type": "object" })),
         availability: Some(read::unconfigured_availability(
-            vec!["EXA_API_KEY".to_string()],
-            "Set EXA_API_KEY to enable search.".to_string(),
+            vec!["SERVICES_EXA_VAULT".to_string()],
+            "Export config/vault services-exa.".to_string(),
         )),
         manual: true,
     };
@@ -3684,8 +3684,8 @@ fn tool_rows_project_the_contract_defaults() {
         detail["availability"],
         json!({
             "state": "unconfigured",
-            "environment": ["EXA_API_KEY"],
-            "hint": "Set EXA_API_KEY to enable search.",
+            "environment": ["SERVICES_EXA_VAULT"],
+            "hint": "Export config/vault services-exa.",
         })
     );
 

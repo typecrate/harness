@@ -85,21 +85,25 @@ impl Drop for Fixture {
     }
 }
 
-/// A keyless registry with synthetic no-browser/canvas-options postures. The defaults are forced
-/// rather than inherited because `Options::default()` reads the process environment; the separate
-/// dependency tests construct controlled `BrowserOptions` / `CanvasOptions` values.
+/// A keyless registry with synthetic no-browser/canvas-options postures. Every
+/// `Options` field is explicit so this helper never calls `Options::default()`
+/// and therefore never reads the machine's real `services-exa` vault artifact.
+/// The separate dependency tests construct controlled `BrowserOptions` /
+/// `CanvasOptions` values.
 fn registry() -> std::sync::Arc<ToolRegistry> {
     ToolRegistry::with_options(Options {
         web_keys: Default::default(),
         fetch_enabled: true,
+        downloads_root: None,
+        tool_settings: Default::default(),
         browser: None,
         canvas: None,
-        ..Options::default()
     })
 }
 
-/// A controlled registry from one environment map: both loaders receive exactly those values,
-/// so dependency tests do not depend on the developer process environment.
+/// A controlled registry from one environment map: both loaders receive exactly
+/// those values, while the explicit keyless `WebKeys` keep the vault and process
+/// environment out of the test.
 fn registry_from_env(env: BTreeMap<String, String>) -> std::sync::Arc<ToolRegistry> {
     let browser = typecrate_harness::config::load_browser_config(&env)
         .expect("the environment parses")
@@ -111,9 +115,10 @@ fn registry_from_env(env: BTreeMap<String, String>) -> std::sync::Arc<ToolRegist
     ToolRegistry::with_options(Options {
         web_keys: Default::default(),
         fetch_enabled: true,
+        downloads_root: None,
+        tool_settings: Default::default(),
         browser: Some(browser),
         canvas: Some(canvas),
-        ..Options::default()
     })
 }
 
@@ -838,12 +843,8 @@ fn a_keyless_host_reports_search_available_and_never_leaks_a_credential() {
 
     assert_eq!(availability.state, ToolAvailabilityState::Available);
     assert_eq!(
-        availability.environment,
-        Some(vec![
-            "EXA_API_KEY".to_owned(),
-            "TAVILY_API_KEY".to_owned(),
-            "LINKUP_API_KEY".to_owned()
-        ])
+        availability.environment, None,
+        "the search row names the vault credential source, not process variables"
     );
     assert_eq!(availability.hint, None);
 
@@ -955,7 +956,7 @@ async fn the_default_environment_enables_browser_canvas_and_search() {
         &runtime,
         "search",
         json!({ "query": "Rust ownership" }),
-        &Path::new("."),
+        Path::new("."),
     )
     .await;
 
@@ -963,7 +964,7 @@ async fn the_default_environment_enables_browser_canvas_and_search() {
     assert_eq!(
         keyless.error.as_deref(),
         Some(
-            "Tool \"search\" failed: Web search has no provider key. Set EXA_API_KEY, TAVILY_API_KEY, or LINKUP_API_KEY in packages/typecrate/harness/.env (or the process environment), then restart the harness server."
+            "Tool \"search\" failed: Web search has no usable Exa key in config/vault/generated/services-exa.json. Export it with `yarn workspace @config/vault export -- --consumer services-exa`, then restart the harness through `yarn workspace @typecrate/harness start` (a direct `cargo run` must export first)."
         )
     );
 }
@@ -4590,11 +4591,11 @@ async fn a_catalogued_only_tool_fails_well_formed_and_never_panics() {
     .await;
 
     assert!(!search.ok);
-    assert!(
-        search
-            .error
-            .unwrap_or_default()
-            .starts_with("Tool \"search\" failed: Web search has no provider key."),
+    assert_eq!(
+        search.error.as_deref(),
+        Some(
+            "Tool \"search\" failed: Web search has no usable Exa key in config/vault/generated/services-exa.json. Export it with `yarn workspace @config/vault export -- --consumer services-exa`, then restart the harness through `yarn workspace @typecrate/harness start` (a direct `cargo run` must export first)."
+        ),
         "an enabled keyless search reports its invocation-time provider dependency"
     );
 }

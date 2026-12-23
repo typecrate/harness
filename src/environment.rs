@@ -14,7 +14,8 @@
 //! PRECEDENCE (`environment.ts:23-27`): dotenv's default `override: false` leaves an existing
 //! process value untouched, INCLUDING an explicitly empty one, so shell/exported values and CLI
 //! flags remain authoritative and the file only fills gaps. A missing file is harmless: every
-//! setting has a fallback and the search keys are optional.
+//! general harness setting has a fallback. Search credentials are not `.env` data;
+//! they come only from the generated `services-exa` vault artifact.
 //!
 //! LOADED VALUES ARE NEVER RETURNED in the status struct (`environment.ts:52-57`): a caller
 //! cannot accidentally log a secret alongside the result. The parsed map lives in the private
