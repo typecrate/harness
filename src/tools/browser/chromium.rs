@@ -240,6 +240,24 @@ async fn launch_chromium(options: &BrowserOptions) -> Result<Arc<ChromiumBrowser
     Ok(chromium)
 }
 
+/// Bound the complete launch/connect operation. `Browser::connect` does not apply the
+/// launch timeout used by `Browser::launch`: an HTTP endpoint can accept a connection and
+/// then never answer `/json/version`, and a WebSocket endpoint can stall during the
+/// handshake. The launch timeout must therefore wrap this future, not only the later page
+/// opening work.
+async fn launch_chromium_with_timeout(
+    options: &BrowserOptions,
+    timeout_ms: u64,
+) -> Result<Arc<ChromiumBrowser>, EngineError> {
+    tokio::time::timeout(Duration::from_millis(timeout_ms), launch_chromium(options))
+        .await
+        .map_err(|_| {
+            EngineError::new(format!(
+                "screenshot could not render the page within {timeout_ms} ms."
+            ))
+        })?
+}
+
 /// Adopt the pre-existing targets of a CONNECTED browser (chromiumoxide tracks only
 /// post-connect targets otherwise).
 pub async fn adopt_existing_targets(browser: &Arc<ChromiumBrowser>) -> Result<(), EngineError> {
@@ -997,13 +1015,15 @@ impl BrowserEngine for ChromiumEngine {
         async move {
             let key = self.launch_key();
             let options = self.options.clone();
+            let launch_timeout_ms = request.timeout_ms;
 
             let lease = self
                 .pool
                 .acquire(&key, move || {
                     let options = options.clone();
 
-                    async move { launch_chromium(&options).await }.boxed()
+                    async move { launch_chromium_with_timeout(&options, launch_timeout_ms).await }
+                        .boxed()
                 })
                 .await?;
 
@@ -2162,15 +2182,30 @@ impl InstanceLauncher for ChromiumInstanceLauncher {
         async move {
             let options = self.options.clone();
 
-            let browser = launch_chromium(&options).await?;
+            let browser = launch_chromium_with_timeout(&options, spec.timeout_ms).await?;
 
             // R1's no-leak rule: a start that failed AFTER the browser was open closes it.
-            match self.launch_inner(&browser, &spec).await {
-                Ok(handle) => Ok(Box::new(handle) as Box<dyn InstanceHandle>),
-                Err(error) => {
+            // The launch timeout covers context/page creation and listener setup as well as
+            // the initial navigation; a stalled CDP command must not leave the call pending.
+            match tokio::time::timeout(
+                Duration::from_millis(spec.timeout_ms),
+                self.launch_inner(&browser, &spec),
+            )
+            .await
+            {
+                Ok(Ok(handle)) => Ok(Box::new(handle) as Box<dyn InstanceHandle>),
+                Ok(Err(error)) => {
                     browser.close_quiet().await;
 
                     Err(error)
+                }
+                Err(_) => {
+                    browser.close_quiet().await;
+
+                    Err(EngineError::new(format!(
+                        "browser could not start an instance within {} ms.",
+                        spec.timeout_ms
+                    )))
                 }
             }
         }

@@ -27,6 +27,12 @@
 # packages/typecrate/services): per-target feature resolution.
 resolver = "3"
 
+[patch.crates-io]
+# ComfyUI enables serde_json/arbitrary_precision in the services graph. The
+# local types crate decodes chromiumoxide's outer message through Value so its
+# generated f64 event fields remain compatible with that feature unification.
+chromiumoxide_types = { path = "vendor/chromiumoxide_types" }
+
 [package]
 name = "typecrate-harness"
 # Crate name == npm name with `@` dropped and `/` replaced by `-`
@@ -156,6 +162,9 @@ chromiumoxide = "0.9"
 # tests/ drive the hub and (later) the listener on a real runtime; `full` keeps the
 # integration tests from needing per-test feature plumbing.
 tokio = { version = "1", features = ["full"] }
+# The services graph enables this through typecrate-comfy. Enable it for the
+# chromiumoxide regression tests too, so they exercise the same feature unification.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 # T5c's stream suite talks RFC 6455 over a real socket. The same version axum's `ws` feature
 # already resolves (see Cargo.lock), so this adds a dev-dependency without adding a dependency:
 # the shipped crate still carries only the list above.
