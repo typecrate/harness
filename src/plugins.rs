@@ -13,8 +13,9 @@
 //! The plugin HOST - the bus that delivers lifecycle events to registered handlers - is
 //! [`crate::plugin`]. THIS module is the half the HTTP contract touches:
 //!
-//!   * the CATALOGUE - the three built-ins this build ships, as a STATIC table (there is no scan, so
-//!     this table IS the manifest: same rows, same order, same declared metadata);
+//!   * the CATALOGUE - the three discovered built-ins plus the deployment-host chat-preload
+//!     descriptor, as a STATIC table (there is no scan, so this table IS the manifest: same rows,
+//!     same order, same declared metadata);
 //!   * the SETTINGS DESCRIPTORS - key, label, declared type, declared default, `min`/`max`/`step`,
 //!     description;
 //!   * the EFFECTIVE VALUES - the declared default unless the operator stored an override, which is
@@ -152,11 +153,11 @@ pub struct PluginMetadata {
 
 /// The shipped catalogue, in the TypeScript manifest's SCAN ORDER (path ascending from
 /// `src/plugins`): `async-ping.plugin.ts`, then `context-compaction.plugin.ts`, then
-/// `context-trimmer.plugin.ts`.
+/// `context-trimmer.plugin.ts`, followed by the deployment-host `chat-preload` descriptor.
 ///
 /// The order is contract-visible: `GET /plugins` answers in it, the Plugins pane renders it as-is,
 /// the `state.json` snapshot is written in it, and the 404 sentence joins these names with `", "`.
-pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
+pub static BUILTIN_PLUGINS: [PluginMetadata; 4] = [
     // `async-ping.plugin.ts`'s `metadata` export, verbatim - captured from the reference
     // server's own `GET /plugins` row (see the module header for the provenance).
     PluginMetadata {
@@ -500,6 +501,32 @@ pub static BUILTIN_PLUGINS: [PluginMetadata; 3] = [
                 ),
             },
         ],
+    },
+    // `chat-preload` is a HOST plugin in the TypeScript deployment, not a discovered package
+    // built-in. Its descriptor still lives here so the global and session settings stores can
+    // validate, restore and persist `source_id`; the installer applies the executable as a host
+    // entry, which keeps the catalogue's provenance and the host report honest.
+    PluginMetadata {
+        name: "chat-preload",
+        title: "Chat preload",
+        description: "Injects another conversation's system prompt and complete visible history into this conversation's next model request as hidden context. One level deep; nothing is written to either transcript.",
+        // The host descriptor has no version or tags in the TypeScript metadata; empty values
+        // project as absent on the wire rather than inventing catalogue fields.
+        version: "",
+        tags: &[],
+        hooks: &["turn.before"],
+        settings: &[PluginSettingDescriptor {
+            key: "source_id",
+            label: "Preload source conversation",
+            kind: PluginSettingType::String,
+            default: DeclaredDefault::Text(""),
+            min: None,
+            max: None,
+            step: None,
+            description: Some(
+                "Id of the conversation whose system prompt and visible history are sent before this conversation on every request. Empty disables the preload.",
+            ),
+        }],
     },
 ];
 
@@ -1125,6 +1152,9 @@ pub struct PluginSettingsStore {
     /// returns to 0 while the stored values do not (`plugins-api.test.ts`: "the revision counter is
     /// epoch-local, so it restarts at 0 while the VALUE does not").
     revision: u64,
+    /// The deployment's explicit plugin set, in manifest order. `None` is the historical built-in
+    /// catalogue; `Some([])` is an explicit request to load and list no plugins.
+    catalogue: Option<Vec<&'static PluginMetadata>>,
 }
 
 impl PluginSettingsStore {
@@ -1132,6 +1162,19 @@ impl PluginSettingsStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Builds a store over an explicit native deployment catalogue.
+    ///
+    /// The metadata references are the same static Rust descriptors used by the plugin host; the
+    /// vector only selects and orders them. An empty vector is meaningful and must not fall back to
+    /// `BUILTIN_PLUGINS`.
+    #[must_use]
+    pub fn with_catalogue(catalogue: Vec<&'static PluginMetadata>) -> Self {
+        Self {
+            catalogue: Some(catalogue),
+            ..Self::default()
+        }
     }
 
     /// The store a boot builds, seeded from the loaded `state.json` (`runtime.ts` reads the
@@ -1143,6 +1186,41 @@ impl PluginSettingsStore {
         store.restore(values);
 
         store
+    }
+
+    /// Seeds one session's overrides through an explicit deployment catalogue.
+    #[must_use]
+    pub fn seeded_with_catalogue(
+        values: Option<&HarnessPluginSettingsRecord>,
+        catalogue: &[&'static PluginMetadata],
+    ) -> Self {
+        let mut store = Self::with_catalogue(catalogue.to_vec());
+        store.restore(values);
+        store
+    }
+
+    /// The effective catalogue for this store. The allocation is tiny (four static rows at most)
+    /// and keeps the default and manifest-selected paths on one iteration order.
+    fn catalogue(&self) -> Vec<&'static PluginMetadata> {
+        self.catalogue
+            .clone()
+            .unwrap_or_else(|| BUILTIN_PLUGINS.iter().collect())
+    }
+
+    /// Catalogue-scoped metadata lookup. An unselected known plugin is unknown to this store, just
+    /// as an actually unknown plugin is unknown to the historical catalogue.
+    fn metadata_of(&self, plugin: &str) -> Option<&'static PluginMetadata> {
+        self.catalogue()
+            .into_iter()
+            .find(|entry| entry.name == plugin)
+    }
+
+    /// The selected plugin names in catalogue order, used by the 404 sentence.
+    fn catalogue_names(&self) -> Vec<&'static str> {
+        self.catalogue()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect()
     }
 
     /// Reads that mutate: one bump per accepted patch, so a page's `revision` is a staleness test.
@@ -1190,6 +1268,12 @@ impl PluginSettingsStore {
     /// stored" and the default applies rather than panicking on a mismatch.
     #[must_use]
     pub fn enabled(&self, plugin: &str) -> bool {
+        // An explicitly selected deployment never advertises or enables a plugin outside its set.
+        // The historical `None` catalogue keeps every built-in enabled by default.
+        if self.catalogue.is_some() && self.metadata_of(plugin).is_none() {
+            return false;
+        }
+
         if let Some(SettingValue::Flag(flag)) = self.get(plugin, PLUGIN_ENABLED_KEY) {
             return flag;
         }
@@ -1249,7 +1333,7 @@ impl PluginSettingsStore {
     /// (`api.ts pluginRowOf`). `None` for a plugin this build does not ship.
     #[must_use]
     pub fn row_of(&self, plugin: &str) -> Option<contract::PluginSummary> {
-        let metadata = metadata_of(plugin)?;
+        let metadata = self.metadata_of(plugin)?;
 
         Some(contract::PluginSummary {
             name: metadata.name.to_owned(),
@@ -1273,10 +1357,10 @@ impl PluginSettingsStore {
                     .map(|hook| (*hook).to_owned())
                     .collect()
             }),
-            // Every row on this route is auto-scanned in the TypeScript build and compiled in here,
-            // so `builtin` is `true`; the field stays explicit (never inferred client-side) for a
-            // plugin a later release makes configurable.
-            builtin: true,
+            // The three context policies are discovered built-ins. `chat-preload` is the
+            // deployment's HOST plugin: its descriptor is catalogued for settings persistence,
+            // while the executable installer supplies it through the host-plugin slot.
+            builtin: metadata.name != "chat-preload",
             // R2 - read live from the same store the host's gate consults, so the row and the runtime
             // answer with one voice (`api.ts:2360`). A plugin that declares no `enabled` setting still
             // has one (the reserved key), while its `values` map stays declared-only.
@@ -1292,7 +1376,7 @@ impl PluginSettingsStore {
     /// The whole catalogue, in scan order - the collection `GET /plugins` pages over.
     #[must_use]
     pub fn rows(&self) -> Vec<contract::PluginSummary> {
-        BUILTIN_PLUGINS
+        self.catalogue()
             .iter()
             .filter_map(|entry| self.row_of(entry.name))
             .collect()
@@ -1307,7 +1391,7 @@ impl PluginSettingsStore {
     pub fn snapshot(&self) -> HarnessPluginSettingsRecord {
         let mut record: HarnessPluginSettingsRecord = Map::new();
 
-        for metadata in BUILTIN_PLUGINS.iter() {
+        for metadata in self.catalogue() {
             let Some(entries) = self.overrides.get(metadata.name) else {
                 continue;
             };
@@ -1351,7 +1435,7 @@ impl PluginSettingsStore {
         for (plugin, raw) in values {
             // A plugin this build stopped shipping: drop the whole entry. The identity check is the
             // only use of the metadata here - the descriptor walk below runs off the EFFECTIVE list.
-            if metadata_of(plugin).is_none() {
+            if self.metadata_of(plugin).is_none() {
                 continue;
             }
 
@@ -1399,8 +1483,8 @@ impl PluginSettingsStore {
     pub fn update(&mut self, plugin: &str, patch: &Map<String, Value>) -> Result<(), ApiError> {
         // The plugin check comes FIRST: `requirePlugin` throws the 404 before the patch is even
         // looked at, so a wrong id with an empty body is a 404, not a 400.
-        if metadata_of(plugin).is_none() {
-            let known = plugin_names().join(", ");
+        if self.metadata_of(plugin).is_none() {
+            let known = self.catalogue_names().join(", ");
 
             return Err(ApiError::not_found(format!(
                 "Unknown plugin \"{plugin}\". This build ships: {}.",
@@ -1776,7 +1860,7 @@ mod tests {
         assert_eq!(unknown.status, 404);
         assert_eq!(
             unknown.message,
-            "Unknown plugin \"retired\". This build ships: async-ping, context-compaction, context-trimmer."
+            "Unknown plugin \"retired\". This build ships: async-ping, context-compaction, context-trimmer, chat-preload."
         );
     }
 
@@ -1931,10 +2015,15 @@ mod tests {
         );
         assert!(store.values("nobody").is_empty());
 
-        // The catalogue is the three shipped built-ins, in scan order.
+        // The catalogue is the three discovered built-ins plus the deployment-host preload row.
         assert_eq!(
             plugin_names(),
-            vec!["async-ping", "context-compaction", "context-trimmer"]
+            vec![
+                "async-ping",
+                "context-compaction",
+                "context-trimmer",
+                "chat-preload"
+            ]
         );
         assert_eq!(
             store
@@ -1942,13 +2031,22 @@ mod tests {
                 .iter()
                 .map(|row| row.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["async-ping", "context-compaction", "context-trimmer"]
+            vec![
+                "async-ping",
+                "context-compaction",
+                "context-trimmer",
+                "chat-preload"
+            ]
+        );
+        assert_eq!(
+            store.values("chat-preload"),
+            object(json!({ "source_id": "" }))
         );
 
         // Every row states `builtin` AND `enabled`, and carries its full declared descriptor beside the
         // value: the projection (`pluginSettingOf`) may not drop or respell a declared bound.
         for row in store.rows() {
-            assert!(row.builtin);
+            assert_eq!(row.builtin, row.name != "chat-preload");
             assert!(row.enabled, "an untouched deployment runs every built-in");
 
             let declared = settings_of(&row.name);

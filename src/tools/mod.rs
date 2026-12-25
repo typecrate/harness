@@ -76,7 +76,9 @@ pub mod thread_list;
 pub mod thread_read;
 pub mod thread_regex;
 pub mod thread_send;
+pub mod user_attach;
 pub mod user_click;
+pub mod user_press;
 pub mod user_type;
 pub mod validate;
 pub mod web;
@@ -134,10 +136,18 @@ pub const CANVAS_ENABLED_HINT: &str = canvas::CANVAS_ENABLED_HINT;
 pub const CANVAS_VIEW_UNCONFIGURED_HINT: &str = canvas::CANVAS_VIEW_UNCONFIGURED_HINT;
 
 /// The four catalogue rows whose registration and availability are the DEPLOYMENT's browser
-/// posture (`activation: 'browser'` in the TS registration literals): `screenshot` (W3) and
-/// the three instance rows (W4). ONE list, so the registration gate and the availability
-/// branch can never disagree about which rows the posture decides.
-pub const BROWSER_ROWS: [&str; 4] = ["screenshot", "browser", "userClick", "userType"];
+/// posture (`activation: 'browser'` in the TS registration literals): `screenshot` (W3), the
+/// original instance rows (W4), and the S3/S9 `userPress`/`userAttach` doors. ONE list, so the
+/// registration gate and the availability branch can never disagree about which rows the posture
+/// decides.
+pub const BROWSER_ROWS: [&str; 6] = [
+    "screenshot",
+    "browser",
+    "userClick",
+    "userType",
+    "userPress",
+    "userAttach",
+];
 
 /// `toolCancel.tool.ts:13` `TOOL_CANCEL_NAME` — the one spelling of the control, shared
 /// by the launch-round intercept (`src/turn.rs`) and the declaration window.
@@ -473,7 +483,7 @@ pub struct Options {
     /// `HARNESS_BROWSER_*` settings; executable/endpoint are optional. `None` is a synthetic/library
     /// posture. The tool waves consume it through
     /// [`crate::tools::browser`]: W3's `screenshot` arm reads it for the capture posture,
-    /// W4's four browser rows gate on it (`BROWSER_ROWS`), and the `ToolRegistry` builds
+    /// W4/R9's six browser rows gate on it (`BROWSER_ROWS`), and the `ToolRegistry` builds
     /// its per-session browser host map ([`crate::tools::browser::BrowserHostMap`], W4b)
     /// from it when present.
     pub browser: Option<crate::config::BrowserOptions>,
@@ -509,7 +519,7 @@ pub struct ToolRegistry {
     /// call; pooling is the Rust equivalent of the keep-alive the TS runtime gets from
     /// Node's global agent).
     client: reqwest::Client,
-    /// The browser host map the four browser rows drive (W4/W4b): `Some` exactly when
+    /// The browser host map the six browser rows drive (W4/W4b/R9): `Some` exactly when
     /// `options.browser` is present (or a caller hands a map to
     /// [`ToolRegistry::with_browser_hosts`]) — the same condition that keeps the four
     /// browser rows registered. The map owns the deployment-global one-shot pool PLUS one
@@ -555,7 +565,7 @@ impl ToolRegistry {
     /// that brings its own seams): `Some(map)` replaces the internal production build, so
     /// the dispatch's instance arms and the store-wired hosts run over scripted launcher/
     /// engine seams. The registration gate stays [`Options::browser`]'s — a map without
-    /// the posture keeps the four rows Unconfigured, exactly as before.
+    /// the posture keeps the six rows Unconfigured, exactly as before.
     #[must_use]
     pub fn with_browser_hosts(
         options: Options,
@@ -1471,12 +1481,23 @@ async fn dispatch(
             // `oneOf` exclusivity the generic gate cannot see is the BODY's check.
             validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
 
-            screenshot::capture(browser_host.as_ref(), browser, &arguments, &cwd, &signal)
-                .await
-                .map_err(ToolFailure::Failed)
+            // The live arm may select a stable page through the calling session's registry. The
+            // one-shot arm still uses only `browser_host`; no capture region/fit behavior changes.
+            let registry = hosts.map(|hosts| hosts.registry_for(ctx.session_id.as_deref()));
+
+            screenshot::capture_with_registry(
+                browser_host.as_ref(),
+                registry.as_deref(),
+                browser,
+                &arguments,
+                &cwd,
+                &signal,
+            )
+            .await
+            .map_err(ToolFailure::Failed)
         }
 
-        // THE BROWSER FAMILY (W4/W4b): the three instance rows share `screenshot`'s
+        // THE BROWSER FAMILY (W4/W4b/R9): the six browser rows share `screenshot`'s
         // registration gate — the declared-schema check runs first (the T15-F4 pattern), and
         // the body owns the per-action argument tables (`browser`) and the surface resolution
         // (`userClick`/`userType`). The registry is the CALLING SESSION'S own (TS
@@ -1542,6 +1563,54 @@ async fn dispatch(
             user_type::type_into(instances.as_ref(), &arguments, Some(&router), &signal)
                 .await
                 .map_err(ToolFailure::Failed)
+        }
+        // S3 focused key input; the schema gate runs before the shared surface/registry body.
+        "userPress" => {
+            let Some(_browser) = options.browser.as_ref() else {
+                return Err(ToolFailure::Failed(BROWSER_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            let Some(hosts) = hosts else {
+                return Err(ToolFailure::Failed(BROWSER_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            let router = surface::SurfaceRouter::new();
+            let instances = hosts.registry_for(ctx.session_id.as_deref());
+
+            user_press::press(instances.as_ref(), &arguments, Some(&router), &signal)
+                .await
+                .map_err(ToolFailure::Failed)
+        }
+        // S9 one-local-file attachment; remote CDP is refused by the door, never reinterpreted.
+        "userAttach" => {
+            let Some(browser) = options.browser.as_ref() else {
+                return Err(ToolFailure::Failed(BROWSER_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            validate::against_entry(entry, &arguments).map_err(ToolFailure::Rejected)?;
+
+            let Some(hosts) = hosts else {
+                return Err(ToolFailure::Failed(BROWSER_UNCONFIGURED_HINT.to_owned()));
+            };
+
+            let router = surface::SurfaceRouter::new();
+            let instances = hosts.registry_for(ctx.session_id.as_deref());
+            // A remote endpoint owns a different filesystem namespace; the door refuses that
+            // reinterpretation explicitly instead of uploading this process's local path.
+            let remote_cdp = browser.endpoint.is_some();
+
+            user_attach::attach(
+                instances.as_ref(),
+                &arguments,
+                Some(&router),
+                &cwd,
+                remote_cdp,
+                &signal,
+            )
+            .await
+            .map_err(ToolFailure::Failed)
         }
 
         // THE CANVAS FAMILY (W11/T22): the three rows share the registration gate — the
@@ -2198,12 +2267,12 @@ mod tests {
         });
         let summaries = registry.summaries();
 
-        // The LISTED set is the TS page: 46 rows minus the five `listed: false` rows THIS table
+        // The LISTED set is the TS page: 48 rows minus the five `listed: false` rows THIS table
         // carries (`toolCancel`, `threadDelete`, `threadSend`, `threadRead`, `threadList`). TS
         // withholds FIVE runtime names with that flag, and since W8b/T18 this build mirrors ALL
         // FIVE (`threadDelete` was ported: the row joined `ENTRIES` and `UNLISTED` together).
         assert_eq!(summaries.len(), ENTRIES.len() - UNLISTED_EXPECTED.len());
-        assert_eq!(ENTRIES.len(), 46);
+        assert_eq!(ENTRIES.len(), 48);
         assert_eq!(summaries[0].name, "toolRegistry");
         assert_eq!(summaries[0].group, "Core tools");
 

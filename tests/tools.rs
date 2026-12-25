@@ -400,18 +400,18 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
 
     assert_eq!(
         rows.len(),
-        41,
-        "every LISTED runtime, preset, harness and web row: the 46 generated rows minus the five \
+        43,
+        "every LISTED runtime, preset, harness and web row: the 48 generated rows minus the five \
          `listed: false` rows this table carries - TS withholds FIVE runtime names with that flag, \
          and W8b/T18 ported `threadDelete`, so the table now mirrors all five"
     );
-    assert_eq!(names.len(), 41);
+    assert_eq!(names.len(), 43);
     assert_eq!(rows[0].name, "toolRegistry");
     assert_eq!(names[0], "toolRegistry");
 
     // R2 (2026-12-20): the WHOLE listed table in published order - the nine re-synced rows slotted
     // at their manifest `order` (knowledge 95, sleep 145, screenshot 255, browser 256, userClick
-    // 257, userType 258, canvas 259, userDraw 260, userView 261) and the four withheld names gone.
+    // 257, userType 258), plus the R9 userPress/userAttach rows; the five withheld names are gone.
     assert_eq!(
         names,
         vec![
@@ -436,6 +436,8 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
             "browser",
             "userClick",
             "userType",
+            "userPress",
+            "userAttach",
             "canvas",
             "userDraw",
             "userView",
@@ -631,13 +633,15 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
 
     // THE POSTURE ROWS (W3/W4 + W11): the browser rows and canvas rows are Core rows whose
     // availability tracks the supplied options posture. This synthetic fixture forces both to
-    // None, so all seven are Unconfigured with their dependency-surface hints. Production always
+    // None, so all nine are Unconfigured with their dependency-surface hints. Production always
     // supplies both postures; the controlled environment tests below pin the available states.
     let posture_row = |name: &str| {
         name == "screenshot"
             || name == "browser"
             || name == "userClick"
             || name == "userType"
+            || name == "userPress"
+            || name == "userAttach"
             || name == "canvas"
             || name == "userDraw"
             || name == "userView"
@@ -661,9 +665,16 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
         );
     }
 
-    // W4: all FOUR browser rows carry the one unconfigured block — state, environment and
+    // W4/R9: all SIX browser rows carry the one unconfigured block — state, environment and
     // the verbatim hint (the string the dispatch refusal answers with).
-    for name in ["screenshot", "browser", "userClick", "userType"] {
+    for name in [
+        "screenshot",
+        "browser",
+        "userClick",
+        "userType",
+        "userPress",
+        "userAttach",
+    ] {
         let row = rows.iter().find(|row| row.name == name).expect("a row");
         let availability = row
             .availability
@@ -728,6 +739,8 @@ fn the_catalogue_lists_every_group_in_the_published_order() {
         "browser",
         "userClick",
         "userType",
+        "userPress",
+        "userAttach",
         "canvas",
         "userDraw",
         "userView",
@@ -910,6 +923,8 @@ async fn the_default_environment_enables_browser_canvas_and_search() {
         "browser",
         "userClick",
         "userType",
+        "userPress",
+        "userAttach",
         "canvas",
         "userDraw",
         "userView",
@@ -982,6 +997,8 @@ fn the_removed_browser_and_canvas_switches_do_not_disable_rows() {
         "browser",
         "userClick",
         "userType",
+        "userPress",
+        "userAttach",
         "canvas",
         "userDraw",
         "userView",
@@ -7152,10 +7169,16 @@ fn the_screenshot_row_is_live_and_searchable_when_a_browser_is_configured() {
         "the session's grant declares it"
     );
 
-    // W4: the OTHER three browser rows flip with it — Live when configured, Available with
+    // W4/R9: the OTHER five browser rows flip with it — Live when configured, Available with
     // the same enabled hint, searchable like `screenshot`, and OUT of the missing-capability
     // list (their hint is now `None`).
-    for name in ["browser", "userClick", "userType"] {
+    for name in [
+        "browser",
+        "userClick",
+        "userType",
+        "userPress",
+        "userAttach",
+    ] {
         let entry = catalogue::find(name).expect("a row");
 
         assert_eq!(

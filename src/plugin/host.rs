@@ -55,7 +55,15 @@ use super::hooks::{
     HandlerBody, HandlerCall, HandlerFailure, HandlerFuture, HandlerResult, HookBus, HookOptions,
 };
 use super::settings::{MapSettingsProvider, SettingsProvider, SettingsView};
-use crate::plugins::{PLUGIN_ENABLED_KEY, PluginMetadata, PluginSettingsStore, metadata_of};
+use crate::plugins::{
+    PLUGIN_ENABLED_KEY, PluginMetadata, PluginSettingDescriptor, PluginSettingsStore, metadata_of,
+};
+
+/// Builds the live, owner-scoped settings provider for one plugin registration. Session installers
+/// use this seam to hand every policy the same session-scoped store that the session routes write.
+pub type SettingsProviderFactory = Arc<
+    dyn Fn(&str, &'static [PluginSettingDescriptor]) -> Arc<dyn SettingsProvider> + Send + Sync,
+>;
 
 // ---------------------------------------------------------------------------
 // The plugin definition
@@ -236,6 +244,13 @@ impl PluginApi {
     #[must_use]
     pub fn settings(&self) -> Option<SettingsView<'_>> {
         self.controls.settings()
+    }
+
+    /// The live provider behind the scoped view. Preview/shape-once integrations use the same
+    /// provider as the hook bus, so their enablement and `source_id` reads cannot drift.
+    #[must_use]
+    pub fn settings_provider(&self) -> Option<Arc<dyn SettingsProvider>> {
+        self.controls.settings_provider()
     }
 
     /// The shared harness handle (`api.threads` / `api.agents` / `api.async`).
@@ -498,8 +513,49 @@ impl PluginHost {
         reporter: Arc<dyn DiagnosticReporter>,
         runtime: Arc<dyn PluginRuntime>,
     ) -> Result<PluginHostReport, HostError> {
+        // The process/global installer keeps its original API: one shared settings store feeds
+        // every owner. Session installers call `run_with_provider_factory` instead, so they never
+        // accidentally capture the global handle.
+        let provider_factory: SettingsProviderFactory =
+            Arc::new(move |name, declared| -> Arc<dyn SettingsProvider> {
+                Arc::new(MapSettingsProvider::with_declared(
+                    Arc::clone(&store),
+                    name,
+                    declared,
+                ))
+            });
+
+        Self::run_with_provider_factory(builtins, plugins, bus, provider_factory, reporter, runtime)
+    }
+
+    /// The provider-factory form of [`Self::run`]. The factory is called once per resolved plugin,
+    /// with that plugin's own declared descriptors, and its provider backs both the scoped reads
+    /// and the framework enablement gate.
+    pub fn run_with_provider_factory(
+        builtins: &[&dyn Plugin],
+        plugins: &[&dyn Plugin],
+        bus: &Arc<HookBus>,
+        provider_factory: SettingsProviderFactory,
+        reporter: Arc<dyn DiagnosticReporter>,
+        runtime: Arc<dyn PluginRuntime>,
+    ) -> Result<PluginHostReport, HostError> {
         let resolved = resolve_plugin_list(builtins, plugins)?;
 
+        Self::run_ordered_with_provider_factory(resolved, bus, provider_factory, reporter, runtime)
+    }
+
+    /// Applies an already resolved plugin sequence without changing its order or provenance.
+    ///
+    /// The native deployment manifest is an explicit ordered set, so it cannot be represented by
+    /// the historical built-ins-first/host-entries-second resolver. This crate-private entry point
+    /// shares the exact setup/settings/report path while accepting that sequence directly.
+    pub(crate) fn run_ordered_with_provider_factory(
+        resolved: Vec<ResolvedPlugin<'_>>,
+        bus: &Arc<HookBus>,
+        provider_factory: SettingsProviderFactory,
+        reporter: Arc<dyn DiagnosticReporter>,
+        runtime: Arc<dyn PluginRuntime>,
+    ) -> Result<PluginHostReport, HostError> {
         let mut names = Vec::with_capacity(resolved.len());
         let mut metadata = Vec::with_capacity(resolved.len());
         let mut builtin = Vec::with_capacity(resolved.len());
@@ -520,11 +576,7 @@ impl PluginHost {
             // The descriptors come from the PLUGIN, not from the build-time catalogue: a host-supplied
             // plugin is not in that table, and TS resolves its declared defaults from the loaded
             // plugin. For a built-in the two are the same list, so this changes nothing there.
-            let provider: Arc<dyn SettingsProvider> = Arc::new(MapSettingsProvider::with_declared(
-                Arc::clone(&store),
-                name,
-                declared.settings,
-            ));
+            let provider: Arc<dyn SettingsProvider> = provider_factory(name, declared.settings);
 
             // THE ATTRIBUTED REPORT CHANNEL (`host.ts:202-209`): the base reporter is shared by
             // every plugin and reports as the framework; a policy report has to name the plugin that

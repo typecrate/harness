@@ -38,7 +38,7 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::contract::{self, WsStreamLimits};
 
@@ -651,7 +651,7 @@ pub enum ParseOutcome {
 /// `CLIENT_FRAME_FIELDS` (`protocol.ts:344-354`): `required` must be present, and nothing outside
 /// the two lists may be (`additionalProperties: false` on every frame schema).
 #[must_use]
-fn client_frame_fields(
+pub fn client_frame_fields(
     frame_type: &str,
 ) -> Option<(&'static [&'static str], &'static [&'static str])> {
     match frame_type {
@@ -673,6 +673,153 @@ fn client_frame_fields(
         "bye" => Some((&[], &["reason"])),
         _ => None,
     }
+}
+
+/// The close-code vocabulary in stable manifest order.
+#[must_use]
+pub fn close_code_vocabulary() -> [(&'static str, u16); 12] {
+    [
+        ("normal", close_codes::NORMAL),
+        ("going_away", close_codes::GOING_AWAY),
+        ("protocol_error", close_codes::PROTOCOL_ERROR),
+        ("unsupported_data", close_codes::UNSUPPORTED_DATA),
+        ("invalid_payload", close_codes::INVALID_PAYLOAD),
+        ("policy", close_codes::POLICY),
+        ("message_too_big", close_codes::MESSAGE_TOO_BIG),
+        ("restart", close_codes::RESTART),
+        ("try_again_later", close_codes::TRY_AGAIN_LATER),
+        (
+            "too_many_subscriptions",
+            close_codes::TOO_MANY_SUBSCRIPTIONS,
+        ),
+        ("heartbeat_timeout", close_codes::HEARTBEAT_TIMEOUT),
+        ("rate_limited", close_codes::RATE_LIMITED),
+    ]
+}
+
+/// Required and optional payload fields for one `update.kind`.
+///
+/// The envelope fields are shared by every kind and are added by `stream_update_envelope`; this
+/// table describes only the payload half that `update_frame` merges into that envelope.
+#[must_use]
+pub fn update_payload_fields(kind: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match kind {
+        "session.updated" => (&["session"], &[]),
+        "turn.upsert" => (&["turn"], &[]),
+        "turn.removed" => (&["turn_id"], &[]),
+        "display.ops" => (&["turn_id", "ops"], &[]),
+        "usage.updated" => (&["usage_patch"], &["turn_id"]),
+        "action.opened" => (&["action"], &[]),
+        "action.closed" => (&["action_closed"], &[]),
+        "thread.upsert" => (&["thread"], &[]),
+        "thread.removed" => (&["thread_id"], &[]),
+        "transcript.updated" => (&["transcript"], &[]),
+        "records.updated" => (&["records"], &[]),
+        "tool.registry_updated" | "agent.registry_updated" => (&["ids"], &[]),
+        "run.event" => (&["turn_id", "events"], &[]),
+        "catalogue.updated" => (&["catalogue", "ids"], &[]),
+        "config.updated" => (&[], &[]),
+        _ => (&[], &[]),
+    }
+}
+
+/// Machine-readable client/server frame schemas used by the Rust-owned TypeScript parity manifest.
+///
+/// These tables are derived from the same scope functions and field lists used by the validators
+/// and frame builders; they are not a second hand-maintained TypeScript contract.
+#[must_use]
+pub fn stream_frame_schema() -> Value {
+    let client_frames: Vec<Value> = contract::HARNESS_WS_CLIENT_MESSAGE_TYPES
+        .iter()
+        .map(|frame_type| {
+            let (required, optional) = client_frame_fields(frame_type).unwrap_or((&[], &[]));
+            json!({
+                "type": frame_type,
+                "required": required,
+                "optional": optional,
+            })
+        })
+        .collect();
+
+    let scopes: Vec<Value> = contract::HARNESS_WS_SCOPES
+        .iter()
+        .map(|scope| {
+            json!({
+                "scope": scope,
+                "required_ids": scope_ids_required(scope),
+                "forbidden_ids": scope_ids_forbidden(scope),
+                "filters": scope_filters(scope),
+                "publishes": scope_publishes(scope),
+                "baselines": scope_baselines(scope),
+            })
+        })
+        .collect();
+
+    let update_payloads: Vec<Value> = contract::HARNESS_WS_UPDATE_KINDS
+        .iter()
+        .map(|kind| {
+            let (required, optional) = update_payload_fields(kind);
+            json!({
+                "kind": kind,
+                "required": required,
+                "optional": optional,
+            })
+        })
+        .collect();
+
+    let server_frames = json!([
+        {
+            "type": "welcome",
+            "required": ["type", "protocol", "epoch", "at", "limits"],
+            "optional": [],
+        },
+        {
+            "type": "subscription_state",
+            "required": ["type", "subscription_id", "scope", "epoch", "sequence", "cursor", "revisions", "publishes"],
+            "optional": ["filters_applied", "replayed_frames"],
+        },
+        {
+            "type": "update",
+            "required": ["type", "subscription_id", "sequence", "cursor", "kind", "at"],
+            "optional": [],
+        },
+        {
+            "type": "resync_required",
+            "required": ["type", "subscription_id", "reason", "epoch", "cursor", "resources"],
+            "optional": ["lost_frames"],
+        },
+        {
+            "type": "error",
+            "required": ["type", "code", "message", "retryable"],
+            "optional": ["subscription_id", "close_code"],
+        },
+        { "type": "heartbeat", "required": ["type", "at"], "optional": [] },
+        { "type": "pong", "required": ["type", "at"], "optional": [] },
+    ]);
+
+    json!({
+        "client_frames": client_frames,
+        "server_frames": server_frames,
+        "update_envelope": {
+            "required": ["type", "subscription_id", "sequence", "cursor", "kind", "at"],
+            "optional": [],
+        },
+        "update_payloads": update_payloads,
+        "scopes": scopes,
+        "filter_keys": FILTER_KEYS,
+        "cursor": {
+            "encoding": "base64url",
+            "body": "epoch:sequence",
+            "padding": "none",
+            "separator": "last-colon",
+            "sequence": "unsigned-integer",
+            "opaque_to_clients": true,
+        },
+        "close_codes": close_code_vocabulary()
+            .iter()
+            .map(|(name, code)| json!({ "name": name, "code": code }))
+            .collect::<Vec<Value>>(),
+    })
 }
 
 /// `isNonEmptyString` (`protocol.ts:359`).
@@ -1716,5 +1863,40 @@ mod tests {
         );
 
         assert_eq!(dropped["lost_frames"], serde_json::json!(4));
+    }
+
+    #[test]
+    fn the_manifest_schema_describes_the_upgrade_and_update_payloads() {
+        let schema = stream_frame_schema();
+
+        assert_eq!(
+            schema["client_frames"]
+                .as_array()
+                .expect("client frames")
+                .len(),
+            6
+        );
+        assert_eq!(
+            schema["server_frames"]
+                .as_array()
+                .expect("server frames")
+                .len(),
+            7
+        );
+        assert_eq!(
+            schema["update_payloads"]
+                .as_array()
+                .expect("update payloads")
+                .len(),
+            16
+        );
+        assert_eq!(schema["scopes"].as_array().expect("scopes").len(), 4);
+        assert_eq!(schema["cursor"]["encoding"], serde_json::json!("base64url"));
+        assert_eq!(
+            schema["cursor"]["body"],
+            serde_json::json!("epoch:sequence")
+        );
+        assert_eq!(update_payload_fields("display.ops").0, ["turn_id", "ops"]);
+        assert_eq!(update_payload_fields("config.updated").0, &[] as &[&str]);
     }
 }

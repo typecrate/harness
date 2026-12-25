@@ -48,6 +48,7 @@ use typecrate_harness::api;
 use typecrate_harness::contract;
 use typecrate_harness::listen;
 use typecrate_harness::manifest;
+use typecrate_harness::runtime::RuntimeRoot;
 use typecrate_harness::server;
 
 /// Seconds a graceful shutdown or a child-process handshake may take before the test calls it hung.
@@ -186,7 +187,20 @@ impl Served {
         Self::spawn(database, delivery).await
     }
 
+    /// The chat profile uses the same mirror and shutdown path.
+    async fn with_chat_delivery(database: &Path, delivery: server::Delivery) -> Self {
+        Self::spawn_profile(database, delivery, true).await
+    }
+
     async fn spawn(database: &Path, delivery: server::Delivery) -> Self {
+        Self::spawn_profile(database, delivery, false).await
+    }
+
+    async fn spawn_profile(database: &Path, delivery: server::Delivery, chat: bool) -> Self {
+        Self::spawn_profile_root(RuntimeRoot::Durable(database.to_path_buf()), delivery, chat).await
+    }
+
+    async fn spawn_profile_root(root: RuntimeRoot, delivery: server::Delivery, chat: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("an ephemeral loopback port is available");
@@ -195,14 +209,21 @@ impl Served {
             .expect("the bound listener reports its address");
 
         let (sender, receiver) = oneshot::channel::<()>();
-        let path = database.to_path_buf();
+        let path = root;
 
         let task = tokio::spawn(async move {
-            server::serve_on_with(listener, path, delivery, async move {
+            let shutdown = async move {
                 let _ = receiver.await;
-            })
-            .await
-            .expect("the listener serves until it is told to stop");
+            };
+            if chat {
+                server::serve_chat_on_with(listener, path, delivery, shutdown)
+                    .await
+                    .expect("the chat listener serves until it is told to stop");
+            } else {
+                server::serve_on_with(listener, path, delivery, shutdown)
+                    .await
+                    .expect("the listener serves until it is told to stop");
+            }
         });
 
         let base = format!("http://{local}");
@@ -335,7 +356,38 @@ impl Raw {
 /// environment: the tests assert the built-in defaults, and an ambient `HARNESS_PORT` on the machine
 /// running them must not move a single one.
 fn child(database: &Path, args: &[&str]) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_typecrate-harness-server"));
+    child_with(
+        env!("CARGO_BIN_EXE_typecrate-harness-server"),
+        database,
+        args,
+    )
+}
+
+/// The dedicated chat profile uses the same process wrapper with its own binary name.
+fn chat_child(database: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut command = child_with(env!("CARGO_BIN_EXE_chat-server"), database, args);
+    for key in [
+        listen::CHAT_PORT_ENV,
+        listen::CHAT_HOST_ENV,
+        listen::CHAT_DATABASE_ROOT_ENV,
+        listen::CHAT_STATIC_ROOT_ENV,
+        listen::DATABASE_ROOT_ENV,
+        listen::CHAT_PROVIDER_URL_ENV,
+        listen::CHAT_API_KEY_ENV,
+        listen::CHAT_MODEL_ENV,
+        "CHAT_ASSISTANT_DEPLOYMENT_MANIFEST",
+        "HARNESS_BASE_URL",
+        "HARNESS_API_KEY",
+        "HARNESS_MODEL",
+        "OPENAI_API_KEY",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
+
+fn child_with(binary: &str, database: &Path, args: &[&str]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(binary);
 
     command
         .arg(args.first().copied().unwrap_or("serve"))
@@ -380,6 +432,47 @@ async fn listen_line(
     assert_eq!(marker, listen::LISTENING, "the probe marker is one literal");
 
     serde_json::from_str(payload).unwrap_or_else(|error| panic!("the payload is JSON: {error}"))
+}
+
+/// Creates one session through a real chat listener and returns its generated identity.
+async fn create_session_on(client: &reqwest::Client, port: u16) -> String {
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/harness/sessions"))
+        .header("content-type", "application/json")
+        .body(r#"{"harness":"instruct"}"#)
+        .send()
+        .await
+        .expect("the session create request completes");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body: Value = response.json().await.expect("the create receipt is JSON");
+
+    body.pointer("/session/id")
+        .and_then(Value::as_str)
+        .expect("the create receipt contains a session id")
+        .to_owned()
+}
+
+/// Reads the exact session ids currently visible through one listener.
+async fn session_ids_on(client: &reqwest::Client, port: u16) -> Vec<String> {
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/v1/harness/sessions"))
+        .send()
+        .await
+        .expect("the session list request completes");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.expect("the session page is JSON");
+
+    body["items"]
+        .as_array()
+        .expect("the session page contains an items array")
+        .iter()
+        .map(|row| {
+            row["id"]
+                .as_str()
+                .expect("each session row contains an id")
+                .to_owned()
+        })
+        .collect()
 }
 
 /// Sends SIGTERM, the signal a supervisor and a plain `kill <pid>` send, and returns the exit status
@@ -703,7 +796,7 @@ async fn every_delivery_response_carries_the_wildcard_cors_policy() {
         );
         assert_eq!(
             reply.header("access-control-expose-headers").as_deref(),
-            Some("*"),
+            Some(server::HARNESS_EXPOSE_HEADERS),
             "{path} exposes the epoch/revision headers"
         );
         assert_eq!(
@@ -738,6 +831,50 @@ async fn every_delivery_response_carries_the_wildcard_cors_policy() {
     assert_eq!(
         preflight.header("access-control-allow-origin").as_deref(),
         Some("*")
+    );
+    assert_eq!(
+        preflight.header("access-control-expose-headers").as_deref(),
+        Some(server::HARNESS_EXPOSE_HEADERS)
+    );
+
+    served.stop().await;
+}
+
+/// Chat uses the existing mirror and the explicit epoch/revision expose list on files and preflights.
+#[tokio::test]
+async fn chat_delivery_reuses_the_static_mirror_and_explicit_expose_headers() {
+    let fixture = Fixture::new("chat-delivery");
+    let served = Served::with_chat_delivery(
+        &fixture.database,
+        server::Delivery::with_static_root(&fixture.dist),
+    )
+    .await;
+
+    let reply = Raw::send(client().get(served.url("/index.html"))).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.text, INDEX_HTML);
+    assert_eq!(
+        reply.header("access-control-expose-headers").as_deref(),
+        Some(server::HARNESS_EXPOSE_HEADERS)
+    );
+    assert_eq!(
+        reply
+            .header("access-control-allow-private-network")
+            .as_deref(),
+        Some("true")
+    );
+
+    let preflight = Raw::send(
+        client()
+            .request(reqwest::Method::OPTIONS, served.url("/index.html"))
+            .header("access-control-request-method", "GET"),
+    )
+    .await;
+    assert_eq!(preflight.status, StatusCode::NO_CONTENT);
+    assert_eq!(preflight.text, "");
+    assert_eq!(
+        preflight.header("access-control-expose-headers").as_deref(),
+        Some(server::HARNESS_EXPOSE_HEADERS)
     );
 
     served.stop().await;
@@ -900,6 +1037,336 @@ async fn the_mount_outranks_the_mirror_and_keeps_its_own_404() {
 // ---------------------------------------------------------------------------
 // A3 + A5 - the executable's bind, probe line, and shutdown
 // ---------------------------------------------------------------------------
+
+/// The standalone facade mounts beside Harness on an ephemeral chat listener. Health and preflight
+/// do not open the store, report the actual bound port, and retain the public CORS/404 contract.
+#[cfg(unix)]
+#[tokio::test]
+async fn chat_facade_health_is_early_and_uses_the_actual_bound_port() {
+    let fixture = Fixture::new("chat-facade-early-health");
+    let args = ["parity", "--port", "0", "--no-static"];
+    let mut process = chat_child(&fixture.database, &args)
+        .spawn()
+        .expect("chat-server spawns");
+    let mut lines = BufReader::new(process.stdout.take().expect("stdout is piped")).lines();
+    let reported = listen_line(&mut lines).await;
+    let port = reported["port"].as_u64().expect("the bound port") as u16;
+    let epoch = reported["runtime_id"]
+        .as_str()
+        .expect("the process epoch")
+        .to_owned();
+    let base = format!("http://127.0.0.1:{port}");
+    let client = client();
+
+    let health = Raw::send(
+        client
+            .get(format!("{base}/v1/chat-assistant/health"))
+            .header("origin", "null"),
+    )
+    .await;
+    assert_eq!(health.status, StatusCode::OK, "{}", health.text);
+    assert_eq!(
+        serde_json::from_str::<Value>(&health.text).expect("facade health is JSON"),
+        serde_json::json!({
+            "ok": true,
+            "service": "noobscript-chat-assistant",
+            "api_version": "v1",
+            "api_root": "/v1/chat-assistant",
+            "port": port,
+            "epoch": epoch.clone(),
+        })
+    );
+    assert_eq!(
+        health.header("x-harness-epoch").as_deref(),
+        Some(epoch.as_str())
+    );
+    assert_eq!(
+        health.header("access-control-expose-headers").as_deref(),
+        Some(server::HARNESS_EXPOSE_HEADERS)
+    );
+    assert_eq!(
+        health
+            .header("access-control-allow-private-network")
+            .as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        health.header("access-control-allow-origin").as_deref(),
+        Some("*")
+    );
+    assert_eq!(
+        health.header("access-control-allow-credentials").as_deref(),
+        None
+    );
+    assert!(
+        !fixture.database.join("harness").exists(),
+        "early health must not open or create the chat store"
+    );
+
+    let preflight = Raw::send(
+        client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{base}/v1/chat-assistant/health"),
+            )
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-headers", "content-type, x-a71"),
+    )
+    .await;
+    assert_eq!(preflight.status, StatusCode::NO_CONTENT);
+    assert_eq!(preflight.text, "");
+    assert_eq!(
+        preflight.header("access-control-allow-origin").as_deref(),
+        Some("*")
+    );
+    assert_eq!(
+        preflight.header("access-control-allow-methods").as_deref(),
+        Some("GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS")
+    );
+    assert_eq!(
+        preflight.header("access-control-allow-headers").as_deref(),
+        Some("content-type, x-a71")
+    );
+    assert_eq!(
+        preflight.header("access-control-expose-headers").as_deref(),
+        Some(server::HARNESS_EXPOSE_HEADERS)
+    );
+    assert_eq!(
+        preflight
+            .header("access-control-allow-private-network")
+            .as_deref(),
+        Some("true")
+    );
+    assert!(!fixture.database.join("harness").exists());
+
+    let missing = Raw::send(client.get(format!("{base}/v1/chat-assistant/nope"))).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND, "{}", missing.text);
+    assert_eq!(
+        serde_json::from_str::<Value>(&missing.text).expect("facade error is JSON"),
+        serde_json::json!({
+            "error": {
+                "message": "Unknown chat-assistant route: GET /v1/chat-assistant/nope. This server serves the chat-assistant API at /v1/chat-assistant/conversations (the generic harness is /v1/harness)."
+            }
+        })
+    );
+
+    let (_status, drained) = terminate(&mut process).await;
+    assert_eq!(
+        drained.lines().last(),
+        Some("chat-server: shutdown complete")
+    );
+}
+
+/// Blank standalone roots are independent memory servers. They accept create/use/delete, never
+/// restore the ephemeral session after a fresh process starts, and leave the durable fixture empty.
+#[cfg(unix)]
+#[tokio::test]
+async fn chat_blank_roots_are_independent_memory_servers() {
+    let fixture = Fixture::new("chat-blank-memory-process");
+    let args = ["parity", "--port", "0", "--no-static"];
+    let mut first = chat_child(Path::new(""), &args)
+        .spawn()
+        .expect("the first memory chat server spawns");
+    let mut second = chat_child(Path::new(""), &args)
+        .spawn()
+        .expect("the second memory chat server spawns");
+    let mut first_lines =
+        BufReader::new(first.stdout.take().expect("first stdout is piped")).lines();
+    let mut second_lines =
+        BufReader::new(second.stdout.take().expect("second stdout is piped")).lines();
+    let first_report = listen_line(&mut first_lines).await;
+    let second_report = listen_line(&mut second_lines).await;
+    let first_port = first_report["port"].as_u64().expect("the first bound port") as u16;
+    let second_port = second_report["port"]
+        .as_u64()
+        .expect("the second bound port") as u16;
+    assert_ne!(first_port, second_port);
+    let client = client();
+
+    // Facade health is still early and store-independent when the root is memory-only.
+    let health = client
+        .get(format!(
+            "http://127.0.0.1:{first_port}/v1/chat-assistant/health"
+        ))
+        .send()
+        .await
+        .expect("the memory facade health request completes");
+    assert_eq!(health.status(), StatusCode::OK);
+    let health: Value = health.json().await.expect("facade health is JSON");
+    assert_eq!(health["service"], "noobscript-chat-assistant");
+    assert_eq!(health["port"].as_u64(), Some(u64::from(first_port)));
+
+    let first_id = create_session_on(&client, first_port).await;
+    let second_id = create_session_on(&client, second_port).await;
+    assert_ne!(first_id, second_id);
+    assert_eq!(
+        session_ids_on(&client, first_port).await,
+        vec![first_id.clone()]
+    );
+    assert_eq!(
+        session_ids_on(&client, second_port).await,
+        vec![second_id.clone()]
+    );
+
+    let deleted = client
+        .delete(format!(
+            "http://127.0.0.1:{first_port}/v1/harness/sessions/{first_id}"
+        ))
+        .send()
+        .await
+        .expect("the memory session delete completes");
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(
+        session_ids_on(&client, first_port).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(session_ids_on(&client, second_port).await, vec![second_id]);
+
+    // This session exists only in the first process and must not survive the restart.
+    let ephemeral_id = create_session_on(&client, first_port).await;
+    assert_eq!(
+        session_ids_on(&client, first_port).await,
+        vec![ephemeral_id]
+    );
+    let (_status, first_drained) = terminate(&mut first).await;
+    assert_eq!(
+        first_drained.lines().last(),
+        Some("chat-server: shutdown complete")
+    );
+    let (_status, second_drained) = terminate(&mut second).await;
+    assert_eq!(
+        second_drained.lines().last(),
+        Some("chat-server: shutdown complete")
+    );
+
+    let mut restarted = chat_child(Path::new(""), &args)
+        .spawn()
+        .expect("the restarted memory chat server spawns");
+    let mut restarted_lines =
+        BufReader::new(restarted.stdout.take().expect("restarted stdout is piped")).lines();
+    let restarted_report = listen_line(&mut restarted_lines).await;
+    let restarted_port = restarted_report["port"]
+        .as_u64()
+        .expect("the restarted bound port") as u16;
+    assert_eq!(
+        session_ids_on(&client, restarted_port).await,
+        Vec::<String>::new()
+    );
+    let (_status, restarted_drained) = terminate(&mut restarted).await;
+    assert_eq!(
+        restarted_drained.lines().last(),
+        Some("chat-server: shutdown complete")
+    );
+
+    assert_eq!(
+        fs::read_dir(&fixture.database)
+            .expect("the durable fixture remains readable")
+            .count(),
+        0,
+        "blank roots never substitute the durable fixture or create persistence artifacts"
+    );
+}
+
+/// The dedicated binary checkpoints its chat root on SIGTERM and restores the same session after a
+/// fresh process starts, proving the final flush rather than only the socket close.
+#[cfg(unix)]
+#[tokio::test]
+async fn chat_binary_checkpoints_and_restores_its_isolated_root() {
+    let fixture = Fixture::new("chat-binary-shutdown");
+    let args = ["parity", "--port", "0", "--no-static"];
+    let mut process = chat_child(&fixture.database, &args)
+        .spawn()
+        .expect("chat-server spawns");
+    let mut lines = BufReader::new(process.stdout.take().expect("stdout is piped")).lines();
+    let reported = listen_line(&mut lines).await;
+    let port = reported["port"].as_u64().expect("the bound port") as u16;
+    let base = format!("http://127.0.0.1:{port}");
+    let client = client();
+
+    let created = client
+        .post(format!("{base}/v1/harness/sessions"))
+        .header("content-type", "application/json")
+        .body(r#"{"harness":"instruct"}"#)
+        .send()
+        .await
+        .expect("the chat listener creates a session");
+    assert_eq!(created.status(), StatusCode::CREATED);
+
+    #[cfg(unix)]
+    {
+        let (_status, drained) = terminate(&mut process).await;
+        assert_eq!(
+            drained.lines().last(),
+            Some("chat-server: shutdown complete")
+        );
+    }
+    #[cfg(not(unix))]
+    process.start_kill().expect("the chat child is stopped");
+
+    // A fresh process restores the session from the same chat root, proving the final checkpoint
+    // ran rather than merely closing the socket.
+    let mut restarted = chat_child(&fixture.database, &args)
+        .spawn()
+        .expect("chat-server restarts");
+    let mut restarted_lines =
+        BufReader::new(restarted.stdout.take().expect("stdout is piped")).lines();
+    let restarted_report = listen_line(&mut restarted_lines).await;
+    let restarted_port = restarted_report["port"]
+        .as_u64()
+        .expect("the restarted port") as u16;
+    let sessions = client
+        .get(format!(
+            "http://127.0.0.1:{restarted_port}/v1/harness/sessions"
+        ))
+        .send()
+        .await
+        .expect("the restored chat root answers");
+    assert_eq!(sessions.status(), StatusCode::OK);
+    let body: Value = sessions.json().await.expect("the session page is JSON");
+    assert_eq!(body["items"].as_array().map(Vec::len), Some(1));
+    let session_id = body["items"][0]["id"]
+        .as_str()
+        .expect("the restored session has an id")
+        .to_owned();
+
+    // Deletion is durable too: a third process must not resurrect the deleted session, and the
+    // shared durable root itself must remain in place.
+    let deleted = client
+        .delete(format!(
+            "http://127.0.0.1:{restarted_port}/v1/harness/sessions/{session_id}"
+        ))
+        .send()
+        .await
+        .expect("the durable session delete completes");
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert_eq!(
+        session_ids_on(&client, restarted_port).await,
+        Vec::<String>::new()
+    );
+
+    #[cfg(unix)]
+    {
+        let (_status, _drained) = terminate(&mut restarted).await;
+    }
+    #[cfg(not(unix))]
+    restarted
+        .start_kill()
+        .expect("the restarted child is stopped");
+
+    let mut final_process = chat_child(&fixture.database, &args)
+        .spawn()
+        .expect("the post-delete chat server restarts");
+    let mut final_lines =
+        BufReader::new(final_process.stdout.take().expect("final stdout is piped")).lines();
+    let final_report = listen_line(&mut final_lines).await;
+    let final_port = final_report["port"].as_u64().expect("the final bound port") as u16;
+    assert_eq!(
+        session_ids_on(&client, final_port).await,
+        Vec::<String>::new()
+    );
+    assert!(fixture.database.join("harness/index.json").is_file());
+    let (_status, _drained) = terminate(&mut final_process).await;
+}
 
 #[tokio::test]
 async fn a_parity_listener_reports_the_port_it_actually_bound() {
@@ -1426,4 +1893,256 @@ async fn a_bad_port_or_a_relative_mirror_root_refuses_naming_the_value() {
             "`--help` still advertises the removed `{absent}`"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn chat_manifest_refusals_happen_before_parity_listen() {
+    const DEFAULT_A9: &str = include_str!("fixtures/deployment/default-a9.json");
+
+    let fixture = Fixture::new("chat-native-manifest-refusals");
+    let malformed = "{not-json";
+    let wrong_version = DEFAULT_A9.replacen("\"version\": 1", "\"version\": 2", 1);
+    let unknown_callback = DEFAULT_A9.replacen(
+        "\"native\": true",
+        "\"native\": true, \"setup\": \"() => {}\"",
+        1,
+    );
+
+    for raw in [malformed, wrong_version.as_str(), unknown_callback.as_str()] {
+        let expected = typecrate_harness::deployment::NativeDeploymentManifest::parse(raw)
+            .expect_err("the invalid native input is refused by the accepted parser")
+            .message()
+            .to_owned();
+        let output = chat_child(&fixture.database, &["parity", "--port", "0", "--no-static"])
+            .env("CHAT_ASSISTANT_DEPLOYMENT_MANIFEST", raw)
+            .output()
+            .await
+            .expect("the refusing chat process exits");
+
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, Vec::<u8>::new());
+        assert_eq!(
+            String::from_utf8(output.stderr).expect("startup diagnostic is UTF-8"),
+            format!("chat-server: {expected}\n")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_manifest_replaces_chat_registry_and_creates_custom_sessions() {
+    const DEFAULT_A9: &str = include_str!("fixtures/deployment/default-a9.json");
+
+    let fixture = Fixture::new("chat-native-manifest-registry");
+    let mut process = chat_child(&fixture.database, &["parity", "--port", "0", "--no-static"])
+        .env("CHAT_ASSISTANT_DEPLOYMENT_MANIFEST", DEFAULT_A9)
+        .spawn()
+        .expect("the native chat process spawns");
+    let mut lines = BufReader::new(process.stdout.take().expect("stdout is piped")).lines();
+    let reported = listen_line(&mut lines).await;
+    let port = reported["port"].as_u64().expect("the bound port") as u16;
+    let base = format!("http://127.0.0.1:{port}");
+    let client = client();
+
+    // Composition happens before readiness, but the facade still answers without opening a store.
+    let health = Raw::send(client.get(format!("{base}/v1/chat-assistant/health"))).await;
+    assert_eq!(health.status, StatusCode::OK, "{}", health.text);
+    assert!(!fixture.database.join("harness").exists());
+
+    let harnesses = client
+        .get(format!("{base}/v1/harness/harnesses"))
+        .send()
+        .await
+        .expect("the native registry page answers");
+    assert_eq!(harnesses.status(), StatusCode::OK);
+    let page: Value = harnesses.json().await.expect("the registry page is JSON");
+    let names: Vec<String> = page["items"]
+        .as_array()
+        .expect("the registry page has items")
+        .iter()
+        .map(|row| {
+            row["name"]
+                .as_str()
+                .expect("each card has a name")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec!["chat".to_owned(), "pure".to_owned(), "extra".to_owned()]
+    );
+
+    let created = client
+        .post(format!("{base}/v1/harness/sessions"))
+        .json(&serde_json::json!({ "harness": "pure" }))
+        .send()
+        .await
+        .expect("the custom preset session request completes");
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let receipt: Value = created.json().await.expect("the create receipt is JSON");
+    assert_eq!(receipt["session"]["harness"], "pure");
+
+    let (_status, drained) = terminate(&mut process).await;
+    assert_eq!(
+        drained.lines().last(),
+        Some("chat-server: shutdown complete")
+    );
+}
+
+/// A native restart merges the durable document instead of replacing its sessions or unrelated
+/// tombstones. The first process creates the state with the historical catalogue; the second and
+/// third consume the native manifest against that same document.
+#[cfg(unix)]
+#[tokio::test]
+async fn native_manifest_restart_preserves_sessions_and_unrelated_tombstones() {
+    const DEFAULT_A9: &str = include_str!("fixtures/deployment/default-a9.json");
+
+    let fixture = Fixture::new("chat-native-restart-durable-state");
+    let args = ["parity", "--port", "0", "--no-static"];
+    let client = client();
+
+    let mut initial = chat_child(&fixture.database, &args)
+        .spawn()
+        .expect("the historical chat process spawns");
+    let mut initial_lines = BufReader::new(initial.stdout.take().expect("stdout is piped")).lines();
+    let initial_report = listen_line(&mut initial_lines).await;
+    let initial_port = initial_report["port"].as_u64().expect("the initial port") as u16;
+    let session_id = create_session_on(&client, initial_port).await;
+    let deleted_general = client
+        .delete(format!(
+            "http://127.0.0.1:{initial_port}/v1/harness/harnesses/general"
+        ))
+        .send()
+        .await
+        .expect("the unrelated shipped deletion completes");
+    assert_eq!(deleted_general.status(), StatusCode::OK);
+    let (_status, initial_drained) = terminate(&mut initial).await;
+    assert_eq!(
+        initial_drained.lines().last(),
+        Some("chat-server: shutdown complete")
+    );
+
+    let mut native = chat_child(&fixture.database, &args)
+        .env("CHAT_ASSISTANT_DEPLOYMENT_MANIFEST", DEFAULT_A9)
+        .spawn()
+        .expect("the native chat process spawns");
+    let mut native_lines = BufReader::new(native.stdout.take().expect("stdout is piped")).lines();
+    let native_report = listen_line(&mut native_lines).await;
+    let native_port = native_report["port"].as_u64().expect("the native port") as u16;
+    let base = format!("http://127.0.0.1:{native_port}");
+
+    assert_eq!(
+        session_ids_on(&client, native_port).await,
+        vec![session_id.clone()]
+    );
+    let harnesses = client
+        .get(format!("{base}/v1/harness/harnesses"))
+        .send()
+        .await
+        .expect("the native registry page answers");
+    assert_eq!(harnesses.status(), StatusCode::OK);
+    let page: Value = harnesses.json().await.expect("the registry page is JSON");
+    let names: Vec<String> = page["items"]
+        .as_array()
+        .expect("the registry page has items")
+        .iter()
+        .map(|row| {
+            row["name"]
+                .as_str()
+                .expect("each card has a name")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec!["chat".to_owned(), "pure".to_owned(), "extra".to_owned()]
+    );
+
+    let required = client
+        .delete(format!("{base}/v1/harness/harnesses/chat"))
+        .send()
+        .await
+        .expect("the required deletion refusal completes");
+    assert_eq!(required.status(), StatusCode::CONFLICT);
+    let required: Value = required.json().await.expect("the refusal is JSON");
+    assert_eq!(
+        required,
+        serde_json::json!({
+            "error": {
+                "message": "Harness \"chat\" is required by this deployment and cannot be deleted."
+            }
+        })
+    );
+    let (_status, native_drained) = terminate(&mut native).await;
+    assert_eq!(
+        native_drained.lines().last(),
+        Some("chat-server: shutdown complete")
+    );
+
+    let document: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture.database.join("harness/index.json"))
+            .expect("the native checkpoint is readable"),
+    )
+    .expect("the native checkpoint is JSON");
+    assert_eq!(document["deleted"], serde_json::json!(["general"]));
+    let registry_names: Vec<String> = document["registry"]
+        .as_array()
+        .expect("the checkpoint has registry rows")
+        .iter()
+        .map(|row| {
+            row["name"]
+                .as_str()
+                .expect("each saved card has a name")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        registry_names,
+        vec!["chat".to_owned(), "pure".to_owned(), "extra".to_owned()]
+    );
+
+    let mut restarted = chat_child(&fixture.database, &args)
+        .env("CHAT_ASSISTANT_DEPLOYMENT_MANIFEST", DEFAULT_A9)
+        .spawn()
+        .expect("the restarted native process spawns");
+    let mut restarted_lines =
+        BufReader::new(restarted.stdout.take().expect("stdout is piped")).lines();
+    let restarted_report = listen_line(&mut restarted_lines).await;
+    let restarted_port = restarted_report["port"]
+        .as_u64()
+        .expect("the restarted port") as u16;
+    assert_eq!(
+        session_ids_on(&client, restarted_port).await,
+        vec![session_id]
+    );
+    let restarted_cards = client
+        .get(format!(
+            "http://127.0.0.1:{restarted_port}/v1/harness/harnesses"
+        ))
+        .send()
+        .await
+        .expect("the restarted registry answers");
+    assert_eq!(restarted_cards.status(), StatusCode::OK);
+    let restarted_page: Value = restarted_cards.json().await.expect("the registry is JSON");
+    let restarted_names: Vec<String> = restarted_page["items"]
+        .as_array()
+        .expect("the restarted registry has items")
+        .iter()
+        .map(|row| {
+            row["name"]
+                .as_str()
+                .expect("each card has a name")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        restarted_names,
+        vec!["chat".to_owned(), "pure".to_owned(), "extra".to_owned()]
+    );
+    let (_status, restarted_drained) = terminate(&mut restarted).await;
+    assert_eq!(
+        restarted_drained.lines().last(),
+        Some("chat-server: shutdown complete")
+    );
 }

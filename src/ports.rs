@@ -818,6 +818,13 @@ pub struct TurnInput {
 /// future must outlive the call (a cancelled turn is still draining).
 pub trait TurnExecutor: Send + Sync {
     fn run(&self, input: TurnInput) -> BoxFuture<'static, contract::TurnOutcome>;
+
+    /// Whether this executor dispatches `turn.before` and emits `turn.after` at each actual model
+    /// round. The default preserves custom executors' existing pump-level boundaries; AgentExecutor
+    /// overrides it and drives both events from its own tool loop.
+    fn supports_model_round_hooks(&self) -> bool {
+        false
+    }
 }
 
 /// Which door a tool call came through.
@@ -1225,7 +1232,10 @@ pub type Query = std::collections::BTreeMap<String, String>;
 /// the live run (`live == replay`, the invariant `turn-projector.ts` is built on). The store
 /// therefore rebuilds a projector at restore by folding every recorded event, and never folds
 /// an event twice (see `TurnState::folded`).
-pub trait Projector: Send + Sync {
+///
+/// `Any` lets the store's normal-turn settlement downcast to the concrete projector when it needs
+/// the op-returning terminal fold; scripted `Projector` doubles keep the legacy unit-returning seam.
+pub trait Projector: Send + Sync + std::any::Any {
     /// Folds one recorded event and returns the bounded display ops it produced
     /// (`projector.apply(event, at, index)`, `sessions.ts:7150`). `index` is the event's
     /// ordinal WITHIN the turn, because a display step's id IS that ordinal as a decimal

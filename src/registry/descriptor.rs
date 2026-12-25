@@ -88,9 +88,9 @@ pub struct HarnessDescriptor {
     /// member runs, and a session freezes the value it was created with, so a later patch moves
     /// FUTURE sessions only.
     pub default_model: Option<String>,
-    /// Per-agent INSTRUCTION overrides: agent id -> instruction text. The override replaces only
-    /// the identity sentence - a member's trusted guidelines still apply - and it never rewrites
-    /// the shipped profile (`protocol.ts:284-291`).
+    /// Per-agent INSTRUCTION overrides: agent id -> complete prompt text. A nonblank override is
+    /// returned verbatim after outer trim and suppresses the profile's guideline block; it never
+    /// rewrites the shipped profile (`protocol.ts:284-291`).
     pub agent_instructions: BTreeMap<String, String>,
     /// Per-agent display COLOR overrides: agent id -> CSS hex color (`protocol.ts:292-301`,
     /// `registry.ts:604-629`). Display-only, but still EXECUTABLE state: the map reaches the frozen

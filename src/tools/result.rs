@@ -1028,6 +1028,9 @@ pub struct Extracted {
     pub panels: Option<Vec<ToolUiPanel>>,
     /// Present (possibly empty) only when a `__toolMedia` envelope was peeled.
     pub media: Option<Vec<HarnessAttachment>>,
+    /// The media envelope's `qualityReduced` sibling. It is metadata about the encoding, not an
+    /// attachment field, so it is captured before the envelope is discarded.
+    pub quality_reduced: bool,
 }
 
 /// True when `value` is an object carrying `brand` AND `content` - the two own-property
@@ -1132,11 +1135,18 @@ pub fn unwrap_tool_result(value: Value) -> Result<Extracted, String> {
     let mut content = value;
     let mut panels: Option<Vec<ToolUiPanel>> = None;
     let mut media: Option<Vec<HarnessAttachment>> = None;
+    let mut quality_reduced = false;
 
     loop {
         if media.is_none()
             && let Some(envelope) = branded(&content, TOOL_MEDIA_BRAND)
         {
+            // Sibling envelope fields are not attachments. Preserve the reduction bit before
+            // replacing `content` with the envelope's ordinary payload.
+            quality_reduced |= envelope
+                .get("qualityReduced")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             media = Some(
                 normalize_media(envelope.get(TOOL_MEDIA_BRAND).unwrap_or(&Value::Null))
                     .map_err(|detail| format!("Cannot attach tool media: {detail}"))?,
@@ -1162,6 +1172,7 @@ pub fn unwrap_tool_result(value: Value) -> Result<Extracted, String> {
         content,
         panels,
         media,
+        quality_reduced,
     })
 }
 
@@ -1177,6 +1188,9 @@ pub fn tool_media_descriptors(media: &[HarnessAttachment]) -> Vec<ToolMediaDescr
             name: attachment.name.clone(),
             mime: attachment.mime.clone(),
             size: attachment.size,
+            // Ordinary attachments are not reduced; the envelope marker is applied only by
+            // `media_value_with_quality` when the screenshot ladder actually degraded them.
+            quality_reduced: false,
         })
         .collect()
 }
@@ -1188,6 +1202,26 @@ pub fn media_value(media: &[HarnessAttachment]) -> Value {
     Value::Array(
         tool_media_descriptors(media)
             .into_iter()
+            .filter_map(|descriptor| serde_json::to_value(descriptor).ok())
+            .collect(),
+    )
+}
+
+/// Project media without losing the envelope's reduction marker. The ports seam is untyped, so
+/// each descriptor carries the sibling bit when it is present; ordinary media projection stays
+/// byte-for-byte unchanged when `qualityReduced` is absent or false. The typed field is the
+/// handoff consumed by `turn.rs::value_to_media`, so the JSON→turn→projector path cannot drop it.
+#[must_use]
+pub fn media_value_with_quality(media: &[HarnessAttachment], quality_reduced: bool) -> Value {
+    // Stamp the typed descriptor before serializing it. Serde omits `false` and emits the
+    // camelCase `qualityReduced: true` marker only for a degraded capture.
+    Value::Array(
+        tool_media_descriptors(media)
+            .into_iter()
+            .map(|mut descriptor| {
+                descriptor.quality_reduced = quality_reduced;
+                descriptor
+            })
             .filter_map(|descriptor| serde_json::to_value(descriptor).ok())
             .collect(),
     )
@@ -1340,6 +1374,7 @@ pub fn completed_outcome_with_budget(
         }
     };
     let bounded = bound_tool_result(&serialize_value(&extracted.content), budget_bytes);
+    let quality_reduced = extracted.quality_reduced;
     let media = extracted.media.unwrap_or_default();
     let panels = extracted.panels;
 
@@ -1363,7 +1398,7 @@ pub fn completed_outcome_with_budget(
         media: if media.is_empty() {
             None
         } else {
-            Some(media_value(&media))
+            Some(media_value_with_quality(&media, quality_reduced))
         },
         // P0 delivery fix (spec §2): the BYTES ride the outcome, not only the descriptor
         // projection above. `turn.rs` commits these on `HarnessMessage::Tool`; the event and the
@@ -2708,6 +2743,7 @@ mod tests {
                 name: "shot.png".to_owned(),
                 mime: "image/png".to_owned(),
                 size: 4,
+                quality_reduced: false,
             }
         );
     }

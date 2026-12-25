@@ -169,7 +169,7 @@ impl TurnExecutor for Executor {
                     stop_reason: typecrate_harness::contract::HarnessStopReason::Stop,
                     usage: Some(answer.billed.clone()),
                 },
-                pending: Vec::new(),
+                pending: None,
                 thread: None,
             });
 
@@ -324,6 +324,34 @@ impl Fixture {
     /// Opens a store over this fixture's root. `api_key` is the DEPLOYMENT credential, which is the
     /// only place a key ever comes from (`sessions.ts:1618-1634`).
     fn open(&self, answers: Vec<Scripted>, api_key: &str) -> Store {
+        self.open_config(StoreConfig::at(&self.directory), answers, api_key)
+    }
+
+    /// Opens an independent memory store over the same naming hint, without restoring its durable
+    /// sibling's document or journals.
+    fn open_memory(&self, answers: Vec<Scripted>, api_key: &str) -> Store {
+        let mut config = StoreConfig::at(&self.directory);
+        config.persist = false;
+        let deployment = HarnessRuntimeSettings {
+            base_url: "http://localhost:8800/providers/private/v1".to_owned(),
+            api_key: api_key.to_owned(),
+            model: "merge/ds4-flash".to_owned(),
+        };
+
+        Store::open_memory(
+            config,
+            deployment.clone(),
+            Arc::new(AgentCatalogue::builtin()),
+            Arc::new(Runtime),
+            Arc::new(Executor::new(answers)),
+            Arc::new(FoldFactory),
+            Arc::new(HarnessRegistry::shipped(&deployment, Vec::new())),
+            Arc::new(EventHub::new()),
+            Some(Arc::new(StoreTaskHost::new())),
+        )
+    }
+
+    fn open_config(&self, config: StoreConfig, answers: Vec<Scripted>, api_key: &str) -> Store {
         let deployment = HarnessRuntimeSettings {
             base_url: "http://localhost:8800/providers/private/v1".to_owned(),
             api_key: api_key.to_owned(),
@@ -331,7 +359,7 @@ impl Fixture {
         };
 
         Store::open(
-            StoreConfig::at(&self.directory),
+            config,
             deployment,
             Arc::new(AgentCatalogue::builtin()),
             Arc::new(Runtime),
@@ -1673,5 +1701,89 @@ async fn a_harness_default_model_is_frozen_into_the_session_and_survives_a_resta
     assert_eq!(
         plain["session"]["model"], "merge/ds4-flash",
         "a definition with no default keeps the historical `settings.model` fallback"
+    );
+}
+
+#[tokio::test]
+async fn memory_stores_are_independent_and_skip_durable_restoration() {
+    let fixture = Fixture::new("memory-independent");
+    let durable = fixture.open(Vec::new(), "");
+    let durable_id = session(&durable, Some("Durable only")).await;
+    drop(durable);
+
+    let first = fixture.open_memory(Vec::new(), "");
+    let second = fixture.open_memory(Vec::new(), "");
+
+    assert!(first.is_memory());
+    assert!(second.is_memory());
+    assert!(
+        first.lock().session(&durable_id).is_none(),
+        "memory mode does not restore the durable session"
+    );
+
+    let first_id = session(&first, Some("First memory")).await;
+    assert!(
+        second.lock().session(&first_id).is_none(),
+        "one memory store never sees another store's session"
+    );
+
+    let second_id = session(&second, Some("Second memory")).await;
+    assert!(first.lock().session(&second_id).is_none());
+    assert!(first.lock().session(&first_id).is_some());
+    assert!(second.lock().session(&second_id).is_some());
+
+    // `Store::open` itself honors `persist:false`, not only the convenience constructor.
+    let mut config = StoreConfig::at(&fixture.directory);
+    config.persist = false;
+    let opened = fixture.open_config(config, Vec::new(), "");
+    assert!(opened.is_memory());
+    assert!(opened.lock().session(&first_id).is_none());
+}
+
+#[tokio::test]
+async fn memory_store_never_creates_or_removes_journal_artifacts() {
+    let fixture = Fixture::new("memory-artifacts");
+    let root = fixture.directory.clone();
+    std::fs::remove_dir_all(&root).expect("the fixture starts absent");
+
+    let store = fixture.open_memory(vec![Scripted::new("memory answer", 1, 1)], "");
+    let id = session(&store, Some("Memory only")).await;
+    let thread = host_thread(&store, &id).await;
+    let receipt = task(&store, &id, "run in memory", Some(&thread)).await;
+    wait_done(&store, &id, &receipt.turn_id).await;
+    store
+        .knowledge_call(&json!({
+            "verb": "create",
+            "title": "Memory article",
+            "content": ["one"]
+        }))
+        .expect("the memory knowledge engine accepts a commit");
+    let listed = store
+        .knowledge_call(&json!({ "verb": "list" }))
+        .expect("the memory knowledge engine reads its own commit");
+    assert_eq!(listed["counts"]["total"], json!(1));
+
+    assert!(
+        !root.exists(),
+        "session, thread, turn and journal activity create no filesystem artifact"
+    );
+
+    // A durable generic/chat store may own this exact journal path under the same naming hint.
+    // Deleting the memory session must leave that foreign directory and its bytes untouched.
+    let journal = persistence::sessions_dir(&root).join(&id);
+    std::fs::create_dir_all(&journal).expect("the foreign journal directory");
+    let marker = journal.join("events.jsonl");
+    std::fs::write(&marker, "foreign durable journal").expect("the marker");
+
+    store.delete_session(&id).await.expect("the memory delete");
+
+    assert!(journal.is_dir());
+    assert_eq!(
+        std::fs::read_to_string(&marker).expect("the foreign journal survives"),
+        "foreign durable journal"
+    );
+    assert!(
+        !persistence::index_file_path(&root).exists(),
+        "memory deletion does not write a database document"
     );
 }

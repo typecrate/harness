@@ -18,7 +18,7 @@
 //!   host.rs         the host - resolve/replace-in-place, scoped api, the enablement gate
 //!      ^
 //!   *.rs (plugins)  the shipped policies this build has PORTED - async-ping,
-//!                   context-compaction and context-trimmer.
+//!                   context-compaction, context-trimmer and the host chat-preload policy.
 //! ```
 //!
 //! `diagnostics.rs` and `settings.rs` sit beside that stack: they are the two planes the host wires
@@ -56,6 +56,7 @@ pub mod context;
 // ONLY trimmer this build ships - guards, the 17-key settings read, the five-axis plan over
 // `crate::core_trimming`, and the withhold-only writer over the real inclusion writes.
 pub mod async_ping;
+pub mod chat_preload;
 pub mod context_compaction;
 // context-trimmer is the third shipped policy (W12c): its pure plan half lives in
 // `crate::core_trimming` beside `core_pruning`, and this layer's module owns the guards, the
@@ -67,6 +68,13 @@ pub mod hooks;
 pub mod host;
 pub mod settings;
 
+pub use chat_preload::{
+    CHAT_PRELOAD_HOOK_PRIORITY, CHAT_PRELOAD_PLUGIN_NAME, CHAT_PRELOAD_RESERVE_PRIORITY,
+    CHAT_PRELOAD_SOURCE_KEY, ChatPreloadFailureCode, ChatPreloadPlugin, ChatPreloadPreviewResult,
+    ChatPreloadResolution, ChatPreloadRuntime, ChatPreloadThread, chat_preload_enabled,
+    inject_chat_preload, resolve_chat_preload, shape_chat_preload_preview,
+    shape_unsupported_chat_preload_preview, visible_chat_history_of,
+};
 pub use context::{
     ContextEntry, ControlError, EditPatch, EntryTarget, FallbackControls, NullRuntime,
     PluginControls, PluginRuntime, SendFuture, TurnControls, declared_keys, fallback_controls,
@@ -95,6 +103,10 @@ pub use hooks::{
     HookBus,
     HookOptions,
     MaybeSync,
+    ModelRound,
+    ModelRoundHook,
+    ModelRoundOutcome,
+    ModelRoundProjector,
     // The bus's own registration type, aliased so `plugin::Registration` never shadows
     // `plugins::Registration`-style names in a caller that globs both.
     Registration as HookRegistration,
@@ -105,6 +117,7 @@ pub use hooks::{
     decision_error_of,
 };
 pub use host::{
-    HostError, Plugin, PluginApi, PluginHost, PluginHostReport, ResolvedPlugin, resolve_plugin_list,
+    HostError, Plugin, PluginApi, PluginHost, PluginHostReport, ResolvedPlugin,
+    SettingsProviderFactory, resolve_plugin_list,
 };
 pub use settings::{MapSettingsProvider, SettingsProvider, SettingsView};

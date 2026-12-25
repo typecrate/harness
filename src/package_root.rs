@@ -104,6 +104,36 @@ pub fn default_database_root() -> PathBuf {
     normalize_lexically(&candidate)
 }
 
+/// The `@underload/chat` package directory in this monorepo.
+///
+/// The Rust crate lives beside `packages/underload/chat`, so deriving the chat root from the
+/// workspace manifest keeps the standalone default at the same package-local `temporary/harness`
+/// boundary as the TypeScript host instead of accidentally reusing the generic `temporary/dump`.
+#[must_use]
+pub fn underload_chat_root() -> PathBuf {
+    normalize_lexically(&repo_root().join("packages/underload/chat"))
+}
+
+/// The default durable chat root: `@underload/chat/temporary/harness`.
+#[must_use]
+pub fn default_chat_database_root() -> PathBuf {
+    normalize_lexically(&underload_chat_root().join("temporary/harness"))
+}
+
+/// The built Loadscript chat UI directory. The directory is deliberately not created here; the
+/// chat launcher enables the existing static mirror only when this build output is present.
+#[must_use]
+pub fn default_chat_static_root() -> PathBuf {
+    normalize_lexically(&repo_root().join("packages/loadscript/chat/dist"))
+}
+
+/// The built chat UI when it exists, or `None` for an API-only source checkout.
+pub fn default_chat_static_root_if_present() -> Option<PathBuf> {
+    let root = default_chat_static_root();
+
+    root.is_dir().then_some(root)
+}
+
 /// Lexical `.`/`..` resolution with NO filesystem access.
 ///
 /// `Path::canonicalize` would require the target to exist (the dump directory is created
@@ -173,5 +203,20 @@ mod tests {
             default_database_root(),
             normalize_lexically(&package_root().join("../../../../temporary/dump"))
         );
+    }
+
+    #[test]
+    fn chat_roots_keep_the_underload_and_loadscript_package_layout() {
+        // These paths are derived from the workspace root, not from the Harness crate's generic
+        // `temporary/dump` sibling. The two defaults must never collapse onto one runtime cache key.
+        assert_eq!(
+            default_chat_database_root(),
+            normalize_lexically(&repo_root().join("packages/underload/chat/temporary/harness"))
+        );
+        assert_eq!(
+            default_chat_static_root(),
+            normalize_lexically(&repo_root().join("packages/loadscript/chat/dist"))
+        );
+        assert_ne!(default_chat_database_root(), default_database_root());
     }
 }

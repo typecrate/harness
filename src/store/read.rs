@@ -368,10 +368,13 @@ impl SessionState {
             let trimmed = instruction.trim();
 
             if !trimmed.is_empty() {
+                // A session override is the complete prompt: outer trim only, with no guideline
+                // block (`agents/index.ts` T6). The empty guideline list also keeps roster counts
+                // and the instruction subresource honest about what this override actually runs.
                 return (
-                    compose_instruction(Some(trimmed), &guidelines),
+                    trimmed.to_string(),
                     SessionInstructionSource::Session,
-                    guidelines,
+                    Vec::new(),
                 );
             }
         }
@@ -382,10 +385,12 @@ impl SessionState {
             let trimmed = instruction.trim();
 
             if !trimmed.is_empty() {
+                // The harness layer has the same complete-prompt rule as the session layer. Do not
+                // compose the frozen profile's guidelines underneath an operator-authored override.
                 return (
-                    compose_instruction(Some(trimmed), &guidelines),
+                    trimmed.to_string(),
                     SessionInstructionSource::Harness,
-                    guidelines,
+                    Vec::new(),
                 );
             }
         }
@@ -413,8 +418,9 @@ impl SessionState {
     }
 }
 
-/// `agentInstruction` (`agents/index.ts:113-126`): ONE message, identity sentence plus the trusted
-/// guideline bullets, so a saved override can retune a role without dropping the shared rules.
+/// `agentInstruction` (`agents/index.ts:113-126`): ONE message for the DEFAULT/GLOBAL profile path.
+/// Session and harness overrides return earlier as complete prompts and never call this composer,
+/// so their guidelines are not appended a second time.
 #[must_use]
 pub fn compose_instruction(instruction: Option<&str>, guidelines: &[String]) -> String {
     let identity = instruction.map(str::trim).unwrap_or_default().to_string();
@@ -560,34 +566,41 @@ pub fn session_definition_of(
     // `instruction_summary` is emitted only when the frozen copy declares overrides
     // (`:1247`), and its `chars` is the length of the text the NEXT session on this definition runs
     // (`:1250-1277`).
-    let summary = (!definition.agent_instructions.is_empty()).then(|| {
-        definition
-            .agents
-            .iter()
-            .map(|agent| {
-                let harness_override = definition.agent_instructions.contains_key(agent);
-                let global_instruction = catalogue.overrides_of(agent).instruction;
-                let effective = crate::registry::instruction_summary_of(&definition, catalogue)
-                    .into_iter()
-                    .find(|entry| entry.agent == *agent)
-                    .map(|entry| entry.chars)
-                    .unwrap_or(0);
+    let summary = definition
+        .agent_instructions
+        .values()
+        .any(|text| !text.trim().is_empty())
+        .then(|| {
+            definition
+                .agents
+                .iter()
+                .map(|agent| {
+                    let harness_override = definition
+                        .agent_instructions
+                        .get(agent)
+                        .is_some_and(|text| !text.trim().is_empty());
+                    let global_instruction = catalogue.overrides_of(agent).instruction;
+                    let effective = crate::registry::instruction_summary_of(&definition, catalogue)
+                        .into_iter()
+                        .find(|entry| entry.agent == *agent)
+                        .map(|entry| entry.chars)
+                        .unwrap_or(0);
 
-                contract::HarnessInstructionSummaryEntry {
-                    agent: agent.clone(),
-                    source: if harness_override {
-                        InstructionSource::Harness
-                    } else if global_instruction.is_some() {
-                        InstructionSource::Global
-                    } else {
-                        InstructionSource::Catalogue
-                    },
-                    overridden: harness_override,
-                    chars: effective,
-                }
-            })
-            .collect()
-    });
+                    contract::HarnessInstructionSummaryEntry {
+                        agent: agent.clone(),
+                        source: if harness_override {
+                            InstructionSource::Harness
+                        } else if global_instruction.is_some() {
+                            InstructionSource::Global
+                        } else {
+                            InstructionSource::Catalogue
+                        },
+                        overridden: harness_override,
+                        chars: effective,
+                    }
+                })
+                .collect()
+        });
 
     let core_tools = definition.core_tools();
 
@@ -647,8 +660,13 @@ impl TurnState {
     /// borrowed here, so the fold stays pure and the WIRE row is the contract's `TurnSummary`.
     #[must_use]
     pub fn row(&self) -> Value {
-        let mut row = self.projector.summary();
+        self.row_from_summary(self.projector.summary())
+    }
 
+    /// Stamps the record-only row members onto ANY projector summary, including a cold replay used
+    /// by the terminal compatibility projection. Keeping this separate from `row()` lets live and
+    /// replay produce the same id/index/prompt fields without borrowing a second live fold.
+    fn row_from_summary(&self, mut row: Value) -> Value {
         let Some(map) = row.as_object_mut() else {
             return row;
         };
@@ -744,6 +762,49 @@ impl TurnState {
         row
     }
 
+    /// A nonterminal `{ op: 'turn' }` compatibility op with the turn's ACTUAL identity and the
+    /// record-enriched row. Lifecycle transitions such as queued/running have no `HarnessEvent`
+    /// source, so the store can use this instead of dropping the row update from `display.ops`.
+    #[must_use]
+    pub fn turn_op(&self) -> Value {
+        let mut op = crate::projector::turn_summary_op(self.row());
+
+        crate::projector::stamp_turn_identity(&self.record.id, &mut op);
+
+        op
+    }
+
+    /// Cold-replays this turn and returns the complete terminal op list with wire identity and the
+    /// record-enriched final row. This is the compatibility projection for the legacy
+    /// `Projector::settle() -> ()` seam: callers publish these ops AFTER bumping `turn`,
+    /// `turn_display`, and `turn_events` once each, so the frame and every REST read report one
+    /// revision. The final `turn` op remains last.
+    #[must_use]
+    pub fn settle_ops(&self, status: &str, at: u64) -> Vec<Value> {
+        use crate::ports::Projector as _;
+
+        let mut projector = crate::projector::TurnProjector::seeded(self.seed.clone());
+        let times = self.record.event_times.clone().unwrap_or_default();
+
+        for (index, entry) in self.record.events.iter().enumerate() {
+            let at = times.get(index).copied().unwrap_or(self.record.updated_at);
+            let ordinal = u64::try_from(index).unwrap_or(u64::MAX);
+
+            projector.apply(&entry.event, entry.lane, at, ordinal);
+        }
+
+        let mut ops = projector.settle_with_ops(status, at);
+        let summary = self.row_from_summary(projector.summary());
+
+        for op in &mut ops {
+            if op.get("op").and_then(Value::as_str) == Some("turn") {
+                op["summary"] = summary.clone();
+            }
+        }
+
+        crate::projector::stamp_display_ops(&self.record.id, ops)
+    }
+
     /// The turn's display document (`projector.display()`), with the record-only identity the seam
     /// cannot see stamped in: `turnId`, and every section id rewritten to the store's mint
     /// (`${turnId}:${ordinal}`, `turn-projector.ts:698`) along with the references to it.
@@ -755,67 +816,12 @@ impl TurnState {
     #[must_use]
     pub fn display(&self) -> Value {
         let mut display = self.projector.display();
-        let turn_id = self.record.id.clone();
 
-        let Some(map) = display.as_object_mut() else {
-            return display;
-        };
-
-        map.insert("turnId".to_owned(), Value::String(turn_id.clone()));
-
-        // Old id -> wire id, by MINT POSITION: `mint_section` allocates the ordinal and appends the
-        // section in the same step, so the array order IS the ordinal order.
-        let Some(sections) = map.get_mut("sections").and_then(Value::as_array_mut) else {
-            return display;
-        };
-
-        // Old id -> wire id through the ONE rule the live `display.ops` frames use
-        // (`projector::section_wire_id` / `projector::stamp_display_ops`). The projector mints
-        // `s{ordinal}` in the same step that appends the section to this array (`projector.rs:418-434`),
-        // so the ordinal embedded in the key and the array position state the same fact, and a listener
-        // that applied the ops it streamed reads the SAME section ids this snapshot prints.
-        let lookup = |id: &str| -> String { crate::projector::section_wire_id(&turn_id, id) };
-
-        for section in sections.iter_mut() {
-            let Some(entry) = section.as_object_mut() else {
-                continue;
-            };
-
-            if let Some(id) = entry.get("id").and_then(Value::as_str) {
-                let id = id.to_owned();
-                entry.insert("id".to_owned(), Value::String(lookup(&id)));
-            }
-
-            // The parent reference is rewritten in a SECOND pass per section, so a parent minted
-            // later than its child still resolves (`parentSectionId` is a mint-time id).
-            if let Some(parent) = entry
-                .get("parentSectionId")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-            {
-                entry.insert("parentSectionId".to_owned(), Value::String(lookup(&parent)));
-            }
-
-            // A step NODE is a full `DisplayStep` copy, and TS's copy names its turn and its
-            // section (`turn-projector.ts:1982-1990`); a prose/notice node names neither.
-            if let Some(nodes) = entry.get_mut("nodes").and_then(Value::as_array_mut) {
-                for node in nodes.iter_mut() {
-                    let Some(step) = node.as_object_mut() else {
-                        continue;
-                    };
-
-                    step.insert("turnId".to_owned(), Value::String(turn_id.clone()));
-
-                    if let Some(section_id) = step
-                        .get("sectionId")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                    {
-                        step.insert("sectionId".to_owned(), Value::String(lookup(&section_id)));
-                    }
-                }
-            }
-        }
+        // Use the same identity pass as live ops. Full section payloads supply `role`/`agent`/
+        // `state`, so their ids and parent links are rewritten; context blocks and step copies get
+        // their existing turn/section references stamped too. Prose and notice nodes have no such
+        // fields and deliberately remain without turn identity (`turn-projector.ts` `wireNodeOf`).
+        crate::projector::stamp_turn_identity(&self.record.id, &mut display);
 
         display
     }
@@ -1008,6 +1014,7 @@ pub fn event_type_name(event: &HarnessEvent) -> &'static str {
         HarnessEvent::Retry { .. } => "retry",
         HarnessEvent::AttemptCommit { .. } => "attempt_commit",
         HarnessEvent::Wakeup { .. } => "wakeup",
+        HarnessEvent::Progress { .. } => "progress",
         HarnessEvent::ActionRequest { .. } => "action_request",
         HarnessEvent::ActionAnswer { .. } => "action_answer",
         HarnessEvent::BranchStart { .. } => "branch_start",

@@ -251,6 +251,31 @@ pub trait TurnControls: Send + Sync {
     /// agree whenever nothing has been written.
     fn current_estimated_tokens(&self) -> f64;
 
+    /// The roster status observed by this control surface, when the run owns a conversation.
+    /// The default is the threadless/absent shape; store-backed rounds override it with a live
+    /// read so a park raised by an earlier priority handler is visible to the next one.
+    fn thread_status(&self) -> Option<String> {
+        None
+    }
+
+    /// Add a request-only token weight to the estimates seen by later budget writers. The default
+    /// preserves the validation contract for hosts that do not maintain an estimate addend; the
+    /// production controls override it with round-scoped accounting.
+    fn reserve_request_tokens(&self, tokens: f64) -> Result<(), ControlError> {
+        if !tokens.is_finite() || tokens < 0.0 {
+            return Err(ControlError::new(format!(
+                "turn.before reserveRequestTokens needs a finite, non-negative token count; received {tokens}."
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Records the character weight of a request-only overlay just written. The model-round
+    /// bridge uses it to keep the provider anchor on the request base, so an unchanged overlay is
+    /// not counted again on the next anchored round. Read-only controls may ignore it.
+    fn mark_request_overlay_chars(&self, _chars: f64) {}
+
     /// Switch one transcript entry off or on for the model (`types/index.ts:4480-4538`). The
     /// write is PER ENTRY (R8, W12a): a tool-call block's members are switched one at a time —
     /// no unit cascade — and the request projection is what keeps the pairing honest (a
@@ -400,8 +425,12 @@ pub trait PluginControls: Send + Sync {
     /// This plugin's settings, scoped to its own name and declared defaults (`api.settings`).
     fn settings(&self) -> Option<SettingsView<'_>>;
 
-    /// The provider behind [`Self::settings`] - what the enablement gate closes over.
-    fn settings_provider(&self) -> Option<Arc<dyn SettingsProvider>>;
+    /// The provider behind [`Self::settings`] - what the enablement gate closes over. The default
+    /// keeps third-party read-only controls source-compatible; plugin hosts override it with their
+    /// live scoped provider.
+    fn settings_provider(&self) -> Option<Arc<dyn SettingsProvider>> {
+        None
+    }
 
     /// `api.report.diagnostic`, ATTRIBUTED: the host stamps the owner with the plugin's own name
     /// (`host.ts:207-209`), so a plugin cannot forge a report about another plugin.

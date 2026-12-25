@@ -23,8 +23,9 @@
 use serde_json::{Value, json};
 
 use typecrate_harness::contract::{
-    HarnessAssistantMessage, HarnessErrorInfo, HarnessEvent, HarnessStopReason, HarnessThread,
-    HarnessToolCall, HarnessToolOutcome, HarnessUsage, MessageRole,
+    AttachmentKind, HarnessAssistantMessage, HarnessAttachment, HarnessErrorInfo, HarnessEvent,
+    HarnessPendingTool, HarnessStopReason, HarnessThread, HarnessToolCall, HarnessToolOutcome,
+    HarnessUsage, MessageRole, ToolMediaDescriptor,
 };
 use typecrate_harness::ports::{Projector, ProjectorFactory};
 use typecrate_harness::projector::{
@@ -41,6 +42,18 @@ fn root_thread() -> Option<HarnessThread> {
         call_id: None,
         input: None,
         kind: None,
+        branch_id: None,
+    })
+}
+
+/// One delegated invocation's identity, joined to the spawning delegate call.
+fn child_thread(call_id: &str) -> Option<HarnessThread> {
+    Some(HarnessThread {
+        id: "inv-child".to_owned(),
+        parent_id: Some("inv-root".to_owned()),
+        call_id: Some(call_id.to_owned()),
+        input: None,
+        kind: Some(typecrate_harness::contract::InvocationKind::Delegation),
         branch_id: None,
     })
 }
@@ -311,7 +324,7 @@ fn a_root_flow_opens_one_section_and_streams_its_answer() {
         HarnessEvent::Done {
             agent: "primary".to_owned(),
             message: assistant("Two plus two", "", "model-of-the-hour", None),
-            pending: vec![],
+            pending: None,
             thread: root_thread(),
         },
     ];
@@ -461,7 +474,7 @@ fn a_retry_discards_the_failed_attempt_and_a_commit_keeps_it() {
         HarnessEvent::Done {
             agent: "primary".to_owned(),
             message: assistant("the real answer", "", "model-a", None),
-            pending: vec![],
+            pending: None,
             thread: root_thread(),
         },
     ];
@@ -532,7 +545,7 @@ fn a_tool_round_becomes_one_step_row_with_its_result() {
             ui: vec![],
             media: vec![],
             duration_ms: Some(4),
-            pending: vec![],
+            pending: None,
             thread: root_thread(),
         },
         HarnessEvent::AttemptCommit {
@@ -710,7 +723,7 @@ fn a_failed_call_renders_as_an_error_step_not_a_missing_one() {
             ui: vec![],
             media: vec![],
             duration_ms: Some(11),
-            pending: vec![],
+            pending: None,
             thread: root_thread(),
         },
     ];
@@ -753,7 +766,7 @@ fn a_long_result_is_previewed_and_says_so() {
             ui: vec![],
             media: vec![],
             duration_ms: Some(1),
-            pending: vec![],
+            pending: None,
             thread: root_thread(),
         },
     ];
@@ -999,7 +1012,7 @@ fn live_folding_equals_a_cold_replay_of_the_same_events() {
             ui: vec![],
             media: vec![],
             duration_ms: Some(2),
-            pending: vec![],
+            pending: None,
             thread: root_thread(),
         },
         HarnessEvent::AttemptCommit {
@@ -1031,7 +1044,7 @@ fn live_folding_equals_a_cold_replay_of_the_same_events() {
                     cached: None,
                 }),
             ),
-            pending: vec![],
+            pending: None,
             thread: root_thread(),
         },
     ];
@@ -1102,7 +1115,7 @@ fn a_result_only_frame_renders_instead_of_being_dropped() {
             ui: vec![],
             media: vec![],
             duration_ms: Some(3),
-            pending: vec![],
+            pending: None,
             thread: root_thread(),
         },
     ];
@@ -1196,4 +1209,655 @@ fn a_zero_length_delta_is_recorded_and_renders_nothing() {
         None,
         "an empty delta leaves no block behind, so the flow has no body to designate"
     );
+}
+
+#[test]
+fn media_quality_survives_the_typed_event_and_display_projection() {
+    let attachment = HarnessAttachment {
+        id: "shot-1".to_owned(),
+        kind: AttachmentKind::Image,
+        marker: "[Image 1]".to_owned(),
+        name: "screenshot.png".to_owned(),
+        mime: "image/png".to_owned(),
+        size: 5,
+        data: "aGVsbG8=".to_owned(),
+    };
+
+    // The ports seam carries JSON; decode it into the typed descriptor exactly as turn.rs does,
+    // then fold the resulting event so the display assertion covers the whole propagation path.
+    let project = |quality_reduced: bool| {
+        let media = typecrate_harness::tools::result::media_value_with_quality(
+            std::slice::from_ref(&attachment),
+            quality_reduced,
+        );
+        let media: Vec<ToolMediaDescriptor> =
+            serde_json::from_value(media).expect("the typed media descriptor decodes");
+        let events = vec![
+            HarnessEvent::Start {
+                agent: "primary".to_owned(),
+                model: "model-a".to_owned(),
+                thread: root_thread(),
+            },
+            HarnessEvent::ToolCall {
+                agent: "primary".to_owned(),
+                call: HarnessToolCall {
+                    id: "call-1".to_owned(),
+                    name: "screenshot".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+                thread: root_thread(),
+            },
+            HarnessEvent::ToolResult {
+                agent: "primary".to_owned(),
+                name: "screenshot".to_owned(),
+                content: String::new(),
+                is_error: false,
+                call_id: Some("call-1".to_owned()),
+                outcome: Some(HarnessToolOutcome::Completed),
+                ui: vec![],
+                media,
+                duration_ms: Some(1),
+                pending: None,
+                thread: root_thread(),
+            },
+        ];
+        let (_, _, display) = fold(&events, None);
+
+        display["sections"][0]["nodes"][0]["media"].clone()
+    };
+
+    assert_eq!(
+        project(false),
+        json!({
+            "media": [{
+                "id": "shot-1",
+                "kind": "image",
+                "name": "screenshot.png",
+                "mime": "image/png",
+                "size": 5
+            }],
+            "count": 1
+        }),
+        "an ordinary capture omits qualityReduced"
+    );
+    assert_eq!(
+        project(true),
+        json!({
+            "media": [{
+                "id": "shot-1",
+                "kind": "image",
+                "name": "screenshot.png",
+                "mime": "image/png",
+                "size": 5,
+                "qualityReduced": true
+            }],
+            "count": 1
+        }),
+        "a reduced capture carries the marker through the typed event and projector"
+    );
+}
+
+#[test]
+fn pending_snapshots_drive_notice_insert_update_and_remove_ops() {
+    let pending = vec![
+        HarnessPendingTool {
+            call_id: "call-2".to_owned(),
+            name: "shell".to_owned(),
+            elapsed_ms: 1_000,
+        },
+        HarnessPendingTool {
+            call_id: "call-2".to_owned(),
+            name: "shell".to_owned(),
+            elapsed_ms: 1_500,
+        },
+        HarnessPendingTool {
+            call_id: "call-3".to_owned(),
+            name: "grep".to_owned(),
+            elapsed_ms: 60_000,
+        },
+    ];
+    let events = vec![
+        HarnessEvent::Start {
+            agent: "primary".to_owned(),
+            model: "model-a".to_owned(),
+            thread: root_thread(),
+        },
+        HarnessEvent::ToolCall {
+            agent: "primary".to_owned(),
+            call: HarnessToolCall {
+                id: "call-1".to_owned(),
+                name: "read".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+            thread: root_thread(),
+        },
+        HarnessEvent::ToolResult {
+            agent: "primary".to_owned(),
+            name: "read".to_owned(),
+            content: "first".to_owned(),
+            is_error: false,
+            call_id: Some("call-1".to_owned()),
+            outcome: Some(HarnessToolOutcome::Completed),
+            ui: vec![],
+            media: vec![],
+            duration_ms: Some(2),
+            pending: Some(pending.clone()),
+            thread: root_thread(),
+        },
+        HarnessEvent::ToolCall {
+            agent: "primary".to_owned(),
+            call: HarnessToolCall {
+                id: "call-2".to_owned(),
+                name: "shell".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+            thread: root_thread(),
+        },
+        HarnessEvent::ToolResult {
+            agent: "primary".to_owned(),
+            name: "shell".to_owned(),
+            content: "second".to_owned(),
+            is_error: false,
+            call_id: Some("call-2".to_owned()),
+            outcome: Some(HarnessToolOutcome::Completed),
+            ui: vec![],
+            media: vec![],
+            duration_ms: Some(3),
+            pending: None,
+            thread: root_thread(),
+        },
+        HarnessEvent::Wakeup {
+            agent: "primary".to_owned(),
+            reason: typecrate_harness::contract::WakeupReason::PendingTools,
+            // `wakeup.pending` stays required; an explicit empty array is the drain fixture.
+            pending: vec![],
+            thread: root_thread(),
+        },
+    ];
+    let (ops, _, display) = fold(&events, Some(("done", 1_006)));
+
+    // `paintPending` emits the producer's array verbatim, while the notice is composed from the
+    // de-duplicated map (last value wins, first insertion position wins).
+    let painted = ops[2]
+        .iter()
+        .find(|op| op["op"] == json!("pending:set"))
+        .expect("the result paints pending state");
+
+    assert_eq!(
+        painted,
+        &json!({
+            "op": "pending:set",
+            "turnId": "",
+            "sectionId": "s0",
+            "pending": [
+                {"callId": "call-2", "name": "shell", "elapsedMs": 1_000},
+                {"callId": "call-2", "name": "shell", "elapsedMs": 1_500},
+                {"callId": "call-3", "name": "grep", "elapsedMs": 60_000}
+            ]
+        })
+    );
+    assert!(ops[2].iter().any(|op| {
+        op == &json!({
+            "op": "node:insert",
+            "turnId": "",
+            "sectionId": "s0",
+            "node": {
+                "kind": "notice",
+                "id": "pending",
+                "tone": "info",
+                "text": "pending · shell 1.5s · grep 1m00s"
+            }
+        })
+    }));
+
+    // Pruning call-2 leaves call-3 and rewrites the same notice rather than appending another one.
+    let pruned = ops[4]
+        .iter()
+        .find(|op| op["op"] == json!("pending:set"))
+        .expect("the second result prunes only its call");
+
+    assert_eq!(
+        pruned["pending"],
+        json!([{"callId": "call-3", "name": "grep", "elapsedMs": 60_000}])
+    );
+    assert!(ops[4].iter().any(|op| {
+        op == &json!({
+            "op": "node:set",
+            "turnId": "",
+            "sectionId": "s0",
+            "nodeId": "pending",
+            "patch": {"text": "pending · grep 1m00s"}
+        })
+    }));
+
+    // Wakeup's present-empty array is an explicit drain: data and notice leave together.
+    assert!(ops[5].iter().any(|op| {
+        op == &json!({
+            "op": "pending:set",
+            "turnId": "",
+            "sectionId": "s0",
+            "pending": []
+        })
+    }));
+    assert!(ops[5].iter().any(|op| {
+        op == &json!({
+            "op": "node:remove",
+            "turnId": "",
+            "sectionId": "s0",
+            "nodeId": "pending"
+        })
+    }));
+    assert!(
+        display["sections"][0]["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .all(|node| node["id"] != json!("pending")),
+        "terminal settlement leaves no pending notice behind"
+    );
+}
+
+#[test]
+fn an_empty_tool_result_is_an_authoritative_drain() {
+    let events = vec![
+        HarnessEvent::Start {
+            agent: "primary".to_owned(),
+            model: "model-a".to_owned(),
+            thread: root_thread(),
+        },
+        HarnessEvent::ToolCall {
+            agent: "primary".to_owned(),
+            call: HarnessToolCall {
+                id: "call-1".to_owned(),
+                name: "read".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+            thread: root_thread(),
+        },
+        HarnessEvent::Wakeup {
+            agent: "primary".to_owned(),
+            reason: typecrate_harness::contract::WakeupReason::PendingTools,
+            pending: vec![HarnessPendingTool {
+                call_id: "call-2".to_owned(),
+                name: "shell".to_owned(),
+                elapsed_ms: 1_500,
+            }],
+            thread: root_thread(),
+        },
+        HarnessEvent::ToolResult {
+            agent: "primary".to_owned(),
+            name: "read".to_owned(),
+            content: "first".to_owned(),
+            is_error: false,
+            call_id: Some("call-1".to_owned()),
+            outcome: Some(HarnessToolOutcome::Completed),
+            ui: vec![],
+            media: vec![],
+            duration_ms: Some(2),
+            pending: Some(Vec::new()),
+            thread: root_thread(),
+        },
+    ];
+    let (ops, _, display) = fold(&events, None);
+
+    assert!(ops[3].iter().any(|op| op
+        == &json!({
+            "op": "pending:set",
+            "turnId": "",
+            "sectionId": "s0",
+            "pending": []
+        })));
+    assert!(ops[3].iter().any(|op| op
+        == &json!({
+            "op": "node:remove",
+            "turnId": "",
+            "sectionId": "s0",
+            "nodeId": "pending"
+        })));
+    assert!(
+        !display["sections"][0]["nodes"]
+            .as_array()
+            .expect("display nodes")
+            .iter()
+            .any(|node| node["id"] == json!("pending"))
+    );
+}
+
+#[test]
+fn done_pending_distinguishes_absence_from_an_explicit_drain() {
+    let snapshot = || {
+        vec![HarnessPendingTool {
+            call_id: "call-2".to_owned(),
+            name: "shell".to_owned(),
+            elapsed_ms: 1_500,
+        }]
+    };
+    let events = |pending| {
+        vec![
+            HarnessEvent::Start {
+                agent: "primary".to_owned(),
+                model: "model-a".to_owned(),
+                thread: root_thread(),
+            },
+            HarnessEvent::ToolCall {
+                agent: "primary".to_owned(),
+                call: HarnessToolCall {
+                    id: "call-1".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+                thread: root_thread(),
+            },
+            HarnessEvent::ToolResult {
+                agent: "primary".to_owned(),
+                name: "read".to_owned(),
+                content: "first".to_owned(),
+                is_error: false,
+                call_id: Some("call-1".to_owned()),
+                outcome: Some(HarnessToolOutcome::Completed),
+                ui: vec![],
+                media: vec![],
+                duration_ms: Some(2),
+                pending: Some(snapshot()),
+                thread: root_thread(),
+            },
+            HarnessEvent::Done {
+                agent: "primary".to_owned(),
+                message: assistant("answer", "", "model-a", None),
+                pending,
+                thread: root_thread(),
+            },
+        ]
+    };
+
+    let (absent_ops, _, absent_display) = fold(&events(None), None);
+    let absent_pending: Vec<Value> = absent_ops
+        .iter()
+        .flatten()
+        .filter(|op| op["op"] == json!("pending:set"))
+        .cloned()
+        .collect();
+
+    assert_eq!(
+        absent_pending,
+        vec![json!({
+            "op": "pending:set",
+            "turnId": "",
+            "sectionId": "s0",
+            "pending": [{"callId": "call-2", "name": "shell", "elapsedMs": 1_500}]
+        })],
+        "an absent done array does not mint a drain"
+    );
+    assert!(
+        absent_display["sections"][0]["nodes"]
+            .as_array()
+            .expect("display nodes")
+            .iter()
+            .any(|node| node
+                == &json!({
+                    "kind": "notice",
+                    "id": "pending",
+                    "tone": "info",
+                    "text": "pending · shell 1.5s"
+                }))
+    );
+
+    let (empty_ops, _, empty_display) = fold(&events(Some(Vec::new())), None);
+    let empty_pending: Vec<Value> = empty_ops
+        .iter()
+        .flatten()
+        .filter(|op| op["op"] == json!("pending:set"))
+        .cloned()
+        .collect();
+
+    assert_eq!(
+        empty_pending,
+        vec![
+            json!({
+                "op": "pending:set",
+                "turnId": "",
+                "sectionId": "s0",
+                "pending": [{"callId": "call-2", "name": "shell", "elapsedMs": 1_500}]
+            }),
+            json!({
+                "op": "pending:set",
+                "turnId": "",
+                "sectionId": "s0",
+                "pending": []
+            }),
+        ],
+        "an explicit empty done array is an authoritative drain"
+    );
+    assert!(empty_ops.last().expect("done ops").iter().any(|op| op
+        == &json!({
+            "op": "node:remove",
+            "turnId": "",
+            "sectionId": "s0",
+            "nodeId": "pending"
+        })));
+    assert!(
+        !empty_display["sections"][0]["nodes"]
+            .as_array()
+            .expect("display nodes")
+            .iter()
+            .any(|node| node["id"] == json!("pending"))
+    );
+}
+
+#[test]
+fn delegate_placeholders_adopt_one_identity_and_settle_in_mint_order() {
+    let delegate = |call_id: &str, agent: &str| HarnessEvent::ToolCall {
+        agent: "primary".to_owned(),
+        call: HarnessToolCall {
+            id: call_id.to_owned(),
+            name: "delegate".to_owned(),
+            arguments: format!("{{\"agent\":\"{agent}\"}}"),
+        },
+        thread: root_thread(),
+    };
+    let events = vec![
+        HarnessEvent::Start {
+            agent: "primary".to_owned(),
+            model: "model-a".to_owned(),
+            thread: root_thread(),
+        },
+        delegate("call-delegate", "research"),
+        HarnessEvent::Start {
+            agent: "research".to_owned(),
+            model: "model-child".to_owned(),
+            thread: child_thread("call-delegate"),
+        },
+        HarnessEvent::Text {
+            agent: "research".to_owned(),
+            delta: "child answer".to_owned(),
+            thread: child_thread("call-delegate"),
+        },
+        HarnessEvent::ToolResult {
+            agent: "primary".to_owned(),
+            name: "delegate".to_owned(),
+            content: "accepted".to_owned(),
+            is_error: false,
+            call_id: Some("call-delegate".to_owned()),
+            outcome: Some(HarnessToolOutcome::Completed),
+            ui: vec![],
+            media: vec![],
+            duration_ms: Some(5),
+            pending: None,
+            thread: root_thread(),
+        },
+    ];
+    let (ops, summary, display) = fold(&events, Some(("done", 1_005)));
+
+    // The child's first frame adopts the placeholder instead of opening a second row. The original
+    // section:open remains its identity; the patch supplies invocation and streaming state.
+    assert!(ops[2].iter().any(|op| {
+        op["op"] == json!("section:set")
+            && op["sectionId"] == json!("s1")
+            && op["patch"]["invocationId"] == json!("inv-child")
+            && op["patch"]["state"] == json!("streaming")
+    }));
+    assert_eq!(display["sections"].as_array().expect("two flows").len(), 2);
+    assert_eq!(display["sections"][1]["id"], json!("s1"));
+    assert_eq!(display["sections"][1]["invocationId"], json!("inv-child"));
+    assert_eq!(display["sections"][1]["startedAt"], json!(1_002));
+    assert_eq!(display["sections"][1]["model"], json!("model-child"));
+    assert_eq!(summary["sectionCount"], json!(2));
+
+    // The parent's clean result settles the adopted child in place, including the compiled row.
+    assert!(ops[4].iter().any(|op| {
+        op == &json!({
+            "op": "section:set",
+            "turnId": "",
+            "sectionId": "s1",
+            "patch": {"state": "done", "endedAt": 1_004}
+        })
+    }));
+    assert_eq!(display["sections"][1]["state"], json!("done"));
+    assert_eq!(display["sections"][1]["endedAt"], json!(1_004));
+
+    // A retry discards the same never-ran placeholder through the attempt window, not only through
+    // terminal settlement. The parent row and its op identity remain valid after the splice.
+    let retry_events = vec![
+        HarnessEvent::Start {
+            agent: "primary".to_owned(),
+            model: "model-a".to_owned(),
+            thread: root_thread(),
+        },
+        delegate("call-retry", "research"),
+        HarnessEvent::Retry {
+            agent: "primary".to_owned(),
+            attempt: 1,
+            max_attempts: 2,
+            delay_ms: 10,
+            error: HarnessErrorInfo {
+                message: "try again".to_owned(),
+            },
+            thread: root_thread(),
+        },
+    ];
+    let (retry_ops, retry_summary, retry_display) = fold(&retry_events, None);
+
+    assert!(retry_ops[2].iter().any(|op| {
+        op == &json!({
+            "op": "section:remove",
+            "turnId": "",
+            "sectionId": "s1"
+        })
+    }));
+    assert_eq!(retry_display["sections"].as_array().expect("root").len(), 1);
+    assert_eq!(retry_summary["stepCount"], json!(0));
+}
+
+#[test]
+fn queued_settlement_reopens_on_the_next_event() {
+    let mut projector = TurnProjector::new();
+
+    // The opening queued edge is a row-only lifecycle projection, not a terminal sweep.
+    assert_eq!(
+        projector.settle_with_ops("queued", 1_000),
+        vec![json!({
+            "op": "turn",
+            "turnId": "",
+            "summary": {
+                "id": "",
+                "index": 0,
+                "prompt": "",
+                "status": "queued",
+                "state": "queued",
+                "updatedAt": 1_000,
+                "sectionCount": 0,
+                "stepCount": 0,
+                "activeAgents": [],
+                "blocks": []
+            }
+        })]
+    );
+
+    let start = HarnessEvent::Start {
+        agent: "primary".to_owned(),
+        model: "model-a".to_owned(),
+        thread: root_thread(),
+    };
+    projector.apply(&start, None, 1_001, 0);
+
+    // The queued marker must not latch the row at queued after the run starts.
+    assert_eq!(projector.status(), "running");
+    assert_eq!(projector.summary()["status"], json!("running"));
+    assert_eq!(projector.summary()["state"], json!("streaming"));
+    assert_eq!(projector.summary()["sectionCount"], json!(1));
+    assert_eq!(projector.summary()["activeAgents"], json!(["primary"]));
+
+    let terminal = projector.settle_with_ops("done", 1_002);
+    assert_eq!(
+        terminal.last().and_then(|op| op["op"].as_str()),
+        Some("turn")
+    );
+    assert_eq!(
+        terminal.last().expect("terminal row")["summary"]["status"],
+        json!("done")
+    );
+    assert_eq!(
+        terminal.last().expect("terminal row")["summary"]["updatedAt"],
+        json!(1_002)
+    );
+}
+
+#[test]
+fn terminal_settlement_removes_unrun_placeholders_and_finishes_with_turn() {
+    let delegate = |call_id: &str, agent: &str| HarnessEvent::ToolCall {
+        agent: "primary".to_owned(),
+        call: HarnessToolCall {
+            id: call_id.to_owned(),
+            name: "delegate".to_owned(),
+            arguments: format!("{{\"agent\":\"{agent}\"}}"),
+        },
+        thread: root_thread(),
+    };
+    let events = vec![
+        HarnessEvent::Start {
+            agent: "primary".to_owned(),
+            model: "model-a".to_owned(),
+            thread: root_thread(),
+        },
+        delegate("call-a", "research"),
+        delegate("call-b", "reviewer"),
+    ];
+    let mut projector = TurnProjector::new();
+
+    for (index, event) in events.iter().enumerate() {
+        let ordinal = u64::try_from(index).expect("a small script");
+        projector.apply(event, None, 1_000 + ordinal, ordinal);
+    }
+
+    let ops = projector.settle_with_ops("error", 2_000);
+    let position = |name: &str, section: &str| {
+        ops.iter()
+            .position(|op| op["op"] == json!(name) && op["sectionId"] == json!(section))
+            .unwrap_or_else(|| panic!("missing {name} for {section}: {ops:?}"))
+    };
+    let root_patch = position("section:set", "s0");
+    let remove_a = position("section:remove", "s1");
+    let remove_b = position("section:remove", "s2");
+    let final_turn = ops.len() - 1;
+
+    assert!(root_patch < remove_a && remove_a < remove_b && remove_b < final_turn);
+    assert_eq!(ops[final_turn]["op"], json!("turn"));
+    assert_eq!(ops[final_turn]["summary"]["status"], json!("error"));
+    assert_eq!(ops[final_turn]["summary"]["sectionCount"], json!(1));
+    assert_eq!(ops[final_turn]["summary"]["stepCount"], json!(2));
+    assert_eq!(ops[final_turn]["summary"]["activeAgents"], json!([]));
+    assert_eq!(
+        projector.display()["sections"]
+            .as_array()
+            .expect("root")
+            .len(),
+        1
+    );
+
+    // A repeated terminal settle is row-only and still keeps the row as the final barrier.
+    let repeated = projector.settle_with_ops("error", 3_000);
+
+    assert_eq!(repeated.len(), 1);
+    assert_eq!(repeated[0]["op"], json!("turn"));
+    assert_eq!(repeated[0]["summary"]["updatedAt"], json!(3_000));
 }

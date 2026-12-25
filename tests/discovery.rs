@@ -368,9 +368,9 @@ const SEED: [&str; 22] = [
     "textSummarize",
 ];
 
-/// The same full-toolbox seed under the controlled no-environment posture: the four browser and
-/// three canvas rows join the supplied-posture list, for 29 rows below the 32-row cap.
-const DEFAULT_SEED: [&str; 29] = [
+/// The same full-toolbox seed under the controlled no-environment posture: the six browser and
+/// three canvas rows join the supplied-posture list, for 31 rows below the 32-row cap.
+const DEFAULT_SEED: [&str; 31] = [
     "toolList",
     "toolManage",
     "records",
@@ -387,6 +387,8 @@ const DEFAULT_SEED: [&str; 29] = [
     "browser",
     "userClick",
     "userType",
+    "userPress",
+    "userAttach",
     "canvas",
     "userDraw",
     "userView",
@@ -508,7 +510,7 @@ async fn the_default_environment_seeds_all_browser_and_canvas_rows() {
     };
 
     assert_eq!(discovered, DEFAULT_SEED);
-    assert_eq!(discovered.len(), 29);
+    assert_eq!(discovered.len(), 31);
 }
 
 #[tokio::test]

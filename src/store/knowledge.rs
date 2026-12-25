@@ -3418,6 +3418,9 @@ fn article_file_payload(article: &KnowledgeArticle) -> String {
 struct BaseState {
     engine: KnowledgeEngine,
     directory: PathBuf,
+    /// Durable file commits are enabled only by `KnowledgeBase::open`; memory stores keep the
+    /// same in-memory engine without touching the filesystem.
+    persistent: bool,
     /// Diagnostics the store emits since boot (the TS report plane, reduced to one list).
     diagnostics: Vec<String>,
     /// The commit the last FAILED pass owes (write-is-reported policy: the failing set stays
@@ -3430,6 +3433,13 @@ impl BaseState {
     /// LAST (knowledge-file-store.ts:96-104 — the torn-set order). A failure is REPORTED and the
     /// pending set carried; the engine state is never lost.
     fn commit(&mut self, pending: KnowledgePending) -> Option<String> {
+        if !self.persistent {
+            // The engine has already accepted the mutation. Memory mode simply drops the file
+            // commit; no directory, index, article, or staging file is created.
+            self.pending_failure = None;
+            return None;
+        }
+
         let directory = self.directory.clone();
         let engine = &self.engine;
 
@@ -3715,6 +3725,21 @@ pub struct KnowledgeBase {
 }
 
 impl KnowledgeBase {
+    /// Builds an empty engine with no durable directory or file commits. This is the memory-store
+    /// counterpart to [`Self::open`]: reads and writes never touch disk.
+    #[must_use]
+    pub fn memory() -> Self {
+        Self {
+            state: Mutex::new(BaseState {
+                engine: KnowledgeEngine::new(),
+                directory: PathBuf::new(),
+                persistent: false,
+                diagnostics: Vec::new(),
+                pending_failure: None,
+            }),
+        }
+    }
+
     /// Loads the base under `directory` (`<databaseRoot>/harness/knowledge/`) and returns it with
     /// the boot diagnostics. A missing directory is an EMPTY store, not a failure; a load that
     /// fails (a wrong-version index, an article file the strict reader refuses, two files claiming
@@ -3725,6 +3750,7 @@ impl KnowledgeBase {
         let mut state = BaseState {
             engine: KnowledgeEngine::new(),
             directory: directory.clone(),
+            persistent: true,
             diagnostics: Vec::new(),
             pending_failure: None,
         };

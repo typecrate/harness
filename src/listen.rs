@@ -34,6 +34,9 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
+use crate::config::{self, ServerConfig};
+use crate::error::ApiError;
+
 /// Default port of the standalone listener: the reference's `DEFAULT_PORT` (`start.ts:160`).
 pub const DEFAULT_PORT: u16 = 5181;
 
@@ -57,6 +60,27 @@ pub const HOST_ENV: &str = "HARNESS_HOST";
 
 /// Environment override for the built-UI mirror root.
 pub const STATIC_ROOT_ENV: &str = "HARNESS_STATIC_ROOT";
+
+/// Environment override for the generic durable root. The generic CLI historically used only its
+/// flag, but the chat profile accepts it as the next fallback after `CHAT_ASSISTANT_DATABASE_ROOT`.
+pub const DATABASE_ROOT_ENV: &str = "HARNESS_DATABASE_ROOT";
+
+/// Chat's independent standalone/service listener default. The generic listener remains 5181.
+pub const CHAT_DEFAULT_PORT: u16 = 5182;
+/// Alias with the same noun order as [`DEFAULT_PORT`] for embedders that prefer it.
+pub const DEFAULT_CHAT_PORT: u16 = CHAT_DEFAULT_PORT;
+
+/// Chat-first listener and storage environment names.
+pub const CHAT_PORT_ENV: &str = "CHAT_ASSISTANT_PORT";
+pub const CHAT_HOST_ENV: &str = "CHAT_ASSISTANT_HOST";
+pub const CHAT_DATABASE_ROOT_ENV: &str = "CHAT_ASSISTANT_DATABASE_ROOT";
+pub const CHAT_STATIC_ROOT_ENV: &str = "CHAT_ASSISTANT_STATIC_ROOT";
+
+/// Chat-first provider names. These are mapped onto the existing Harness settings rather than
+/// introducing a second provider configuration engine.
+pub const CHAT_PROVIDER_URL_ENV: &str = "CHAT_ASSISTANT_PROVIDER_URL";
+pub const CHAT_API_KEY_ENV: &str = "CHAT_ASSISTANT_API_KEY";
+pub const CHAT_MODEL_ENV: &str = "CHAT_ASSISTANT_MODEL";
 
 /// The one marker a probe waits for on stdout. It is a literal rather than an inline string because
 /// the probe test asserts equality against it, so a rename cannot silently break the contract.
@@ -245,11 +269,177 @@ pub fn resolve(
     })
 }
 
-/// Parses one port token: `auto` / `0` mean "any free one", everything else must be a real TCP port.
+/// A trimmed, non-blank environment value. Chat treats whitespace as unset at every tier, while the
+/// generic resolver retains its historical parsing behaviour.
+fn env_text<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    env.get(key)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// The first non-blank value among the supplied environment names.
+fn first_env_text<'a>(env: &'a BTreeMap<String, String>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| env_text(env, *key))
+}
+
+/// Resolves the chat listener with its own environment names and default port.
 ///
-/// The refusal is the launcher's own sentence (`dev.ts:104`): `invalid port: ` plus the value that
-/// was typed, because "5181a" and "70000" need different fixes and the operator has to see which one
-/// they typed.
+/// Precedence is flag -> `CHAT_ASSISTANT_*` -> `HARNESS_*` -> the caller's default. The default is
+/// normally [`CHAT_DEFAULT_PORT`], but `parity` still asks for an OS-assigned port. The static root
+/// returned here is only an explicit override; the chat executable applies its built-UI default
+/// afterwards so this pure resolver remains independent of the filesystem.
+pub fn resolve_chat(
+    env: &BTreeMap<String, String>,
+    flags: &ListenFlags,
+    default_port: ListenPort,
+) -> Result<ListenConfig, String> {
+    let flag_port = flags
+        .port
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let chat_port = env_text(env, CHAT_PORT_ENV);
+    let harness_port = env_text(env, PORT_ENV);
+    let (raw_port, port_source) = if let Some(raw) = flag_port {
+        (Some(raw), "--port")
+    } else if let Some(raw) = chat_port {
+        (Some(raw), CHAT_PORT_ENV)
+    } else if let Some(raw) = harness_port {
+        (Some(raw), PORT_ENV)
+    } else {
+        (None, CHAT_PORT_ENV)
+    };
+    let port = match raw_port {
+        Some(raw) => parse_chat_port(raw, port_source)?,
+        None => default_port,
+    };
+
+    let flag_host = flags
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let host = flag_host
+        .or_else(|| first_env_text(env, &[CHAT_HOST_ENV, HOST_ENV]))
+        .unwrap_or(DEFAULT_HOST)
+        .to_owned();
+
+    let flag_static = flags
+        .static_root
+        .as_ref()
+        .filter(|root| !root.as_os_str().is_empty())
+        .cloned();
+    let static_root = flag_static.or_else(|| {
+        first_env_text(env, &[CHAT_STATIC_ROOT_ENV, STATIC_ROOT_ENV]).map(PathBuf::from)
+    });
+
+    if let Some(root) = &static_root
+        && !root.is_absolute()
+    {
+        return Err(format!("{STATIC_ROOT_REFUSAL}: `{}`", root.display()));
+    }
+
+    Ok(ListenConfig {
+        port,
+        host,
+        static_root,
+    })
+}
+
+/// Resolves chat's durable root. `None` is the explicit in-memory spelling: a present but blank
+/// flag/environment value is deliberate, not an instruction to inherit the generic dump root.
+///
+/// The runtime's in-memory construction is a separate lifecycle concern; keeping it as `None` here
+/// lets the process wrapper report that limitation instead of accidentally writing into `harness/`
+/// below the working directory.
+pub fn resolve_chat_database_root(
+    env: &BTreeMap<String, String>,
+    flag: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(flag) = flag {
+        return if flag.as_os_str().is_empty()
+            || flag.as_os_str().to_string_lossy().trim().is_empty()
+        {
+            None
+        } else {
+            Some(crate::package_root::normalize_lexically(flag))
+        };
+    }
+
+    for key in [CHAT_DATABASE_ROOT_ENV, DATABASE_ROOT_ENV] {
+        if let Some(raw) = env.get(key) {
+            let raw = raw.trim();
+            return if raw.is_empty() {
+                None
+            } else {
+                Some(crate::package_root::normalize_lexically(Path::new(raw)))
+            };
+        }
+    }
+
+    Some(crate::package_root::default_chat_database_root())
+}
+
+/// Maps the chat provider triple onto the existing `HARNESS_*` settings map.
+///
+/// Blank values are skipped at each tier. The API-key chain also retains the reference's final
+/// `OPENAI_API_KEY` fallback; all other Harness runtime knobs are cloned unchanged.
+#[must_use]
+pub fn chat_runtime_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut mapped = env.clone();
+
+    if let Some(value) = env_text(env, CHAT_PROVIDER_URL_ENV) {
+        mapped.insert("HARNESS_BASE_URL".to_owned(), value.to_owned());
+    }
+    if let Some(value) = env_text(env, CHAT_MODEL_ENV) {
+        mapped.insert("HARNESS_MODEL".to_owned(), value.to_owned());
+    }
+
+    let api_key = first_env_text(
+        env,
+        &[CHAT_API_KEY_ENV, "HARNESS_API_KEY", "OPENAI_API_KEY"],
+    )
+    .unwrap_or_default();
+    mapped.insert("HARNESS_API_KEY".to_owned(), api_key.to_owned());
+
+    mapped
+}
+
+/// Loads the existing Harness server configuration through the chat environment mapping.
+///
+/// # Errors
+///
+/// Returns the same aggregated provider/runtime refusal as [`config::load_server_config`].
+pub fn chat_server_config(env: &BTreeMap<String, String>) -> Result<ServerConfig, ApiError> {
+    config::load_server_config(&chat_runtime_env(env))
+}
+
+/// Chat's port refusal names the variable/flag that supplied the value, matching the TypeScript
+/// chat CLI. `auto` remains the Rust probe extension; numeric zero has the same OS-assigned meaning.
+fn parse_chat_port(raw: &str, source: &str) -> Result<ListenPort, String> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case(AUTO) {
+        return Ok(ListenPort::Auto);
+    }
+
+    if !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "{source} must be an integer between 0 and 65535 (got \"{raw}\")."
+        ));
+    }
+    let port = raw
+        .parse::<u16>()
+        .map_err(|_| format!("{source} must be an integer between 0 and 65535 (got \"{raw}\")."))?;
+    if port == AUTO_PORT {
+        Ok(ListenPort::Auto)
+    } else {
+        Ok(ListenPort::Fixed(port))
+    }
+}
+
+/// Parses one generic port token. The refusal remains the Harness launcher's `invalid port:` text;
+/// chat uses [`parse_chat_port`] above for its variable-specific sentence.
 fn parse_port(raw: &str) -> Result<ListenPort, String> {
     let raw = raw.trim();
 
@@ -496,5 +686,156 @@ mod tests {
         assert_eq!(report["host"], "::1");
         assert_eq!(report["stream"], "ws://[::1]:5181/v1/harness/stream");
         assert_eq!(report["static_root"], "/srv/ui");
+    }
+
+    #[test]
+    fn chat_listener_defaults_are_independent_of_the_generic_5181() {
+        let generic = resolve(
+            &env(&[]),
+            &ListenFlags::default(),
+            ListenPort::Fixed(DEFAULT_PORT),
+        )
+        .expect("generic defaults");
+        let chat = resolve_chat(
+            &env(&[]),
+            &ListenFlags::default(),
+            ListenPort::Fixed(CHAT_DEFAULT_PORT),
+        )
+        .expect("chat defaults");
+
+        assert_eq!(generic.port, ListenPort::Fixed(5181));
+        assert_eq!(chat.port, ListenPort::Fixed(5182));
+        assert_eq!(chat.host, "127.0.0.1");
+        assert_eq!(chat.static_root, None);
+    }
+
+    #[test]
+    fn chat_flags_beat_chat_environment_then_harness_environment() {
+        let values = env(&[
+            (CHAT_PORT_ENV, "6001"),
+            (PORT_ENV, "5181"),
+            (CHAT_HOST_ENV, "0.0.0.0"),
+            (HOST_ENV, "127.0.0.2"),
+            (CHAT_STATIC_ROOT_ENV, "/chat/env"),
+            (STATIC_ROOT_ENV, "/harness/env"),
+        ]);
+        let flags = ListenFlags {
+            port: Some("7000".to_owned()),
+            host: Some("10.0.0.5".to_owned()),
+            static_root: Some(PathBuf::from("/chat/flag")),
+        };
+        let resolved = resolve_chat(&values, &flags, ListenPort::Fixed(CHAT_DEFAULT_PORT))
+            .expect("chat flags resolve");
+
+        assert_eq!(resolved.port, ListenPort::Fixed(7000));
+        assert_eq!(resolved.host, "10.0.0.5");
+        assert_eq!(resolved.static_root, Some(PathBuf::from("/chat/flag")));
+
+        let from_chat = resolve_chat(&values, &ListenFlags::default(), ListenPort::Auto)
+            .expect("chat environment resolves");
+        assert_eq!(from_chat.port, ListenPort::Fixed(6001));
+        assert_eq!(from_chat.host, "0.0.0.0");
+        assert_eq!(from_chat.static_root, Some(PathBuf::from("/chat/env")));
+
+        let from_harness = resolve_chat(
+            &env(&[(PORT_ENV, "5181"), (HOST_ENV, "127.0.0.2")]),
+            &ListenFlags::default(),
+            ListenPort::Fixed(CHAT_DEFAULT_PORT),
+        )
+        .expect("Harness fallback resolves");
+        assert_eq!(from_harness.port, ListenPort::Fixed(5181));
+        assert_eq!(from_harness.host, "127.0.0.2");
+    }
+
+    #[test]
+    fn chat_port_refusals_name_the_actual_source() {
+        assert_eq!(
+            resolve_chat(
+                &env(&[(CHAT_PORT_ENV, "chat")]),
+                &ListenFlags::default(),
+                ListenPort::Fixed(CHAT_DEFAULT_PORT),
+            )
+            .unwrap_err(),
+            "CHAT_ASSISTANT_PORT must be an integer between 0 and 65535 (got \"chat\")."
+        );
+        assert_eq!(
+            resolve_chat(
+                &env(&[]),
+                &ListenFlags {
+                    port: Some("70000".to_owned()),
+                    ..ListenFlags::default()
+                },
+                ListenPort::Fixed(CHAT_DEFAULT_PORT),
+            )
+            .unwrap_err(),
+            "--port must be an integer between 0 and 65535 (got \"70000\")."
+        );
+        assert_eq!(
+            resolve_chat(
+                &env(&[(PORT_ENV, "-1")]),
+                &ListenFlags::default(),
+                ListenPort::Fixed(CHAT_DEFAULT_PORT),
+            )
+            .unwrap_err(),
+            "HARNESS_PORT must be an integer between 0 and 65535 (got \"-1\")."
+        );
+    }
+
+    #[test]
+    fn chat_provider_mapping_uses_chat_then_harness_then_openai() {
+        let values = env(&[
+            (CHAT_PROVIDER_URL_ENV, " http://chat.test/v1 "),
+            (CHAT_API_KEY_ENV, " chat-key "),
+            (CHAT_MODEL_ENV, " chat/model "),
+            ("HARNESS_BASE_URL", "http://harness.test/v1"),
+            ("HARNESS_API_KEY", "harness-key"),
+            ("HARNESS_MODEL", "harness/model"),
+        ]);
+        let resolved = chat_server_config(&values).expect("chat provider config");
+        assert_eq!(resolved.base_url, "http://chat.test/v1");
+        assert_eq!(resolved.api_key, "chat-key");
+        assert_eq!(resolved.model, "chat/model");
+
+        let harness = chat_server_config(&env(&[
+            ("HARNESS_BASE_URL", "http://harness.test/v1"),
+            ("HARNESS_API_KEY", "harness-key"),
+            ("HARNESS_MODEL", "harness/model"),
+        ]))
+        .expect("Harness provider config");
+        assert_eq!(harness.base_url, "http://harness.test/v1");
+        assert_eq!(harness.api_key, "harness-key");
+        assert_eq!(harness.model, "harness/model");
+
+        let openai = chat_server_config(&env(&[("OPENAI_API_KEY", "openai-key")]))
+            .expect("OpenAI fallback config");
+        assert_eq!(openai.api_key, "openai-key");
+    }
+
+    #[test]
+    fn chat_database_root_precedence_and_blank_memory_spelling_are_exact() {
+        let values = env(&[
+            (CHAT_DATABASE_ROOT_ENV, "/chat/env"),
+            (DATABASE_ROOT_ENV, "/harness/env"),
+        ]);
+        assert_eq!(
+            resolve_chat_database_root(&values, None),
+            Some(PathBuf::from("/chat/env"))
+        );
+        assert_eq!(
+            resolve_chat_database_root(&values, Some(Path::new("/chat/flag"))),
+            Some(PathBuf::from("/chat/flag"))
+        );
+        assert_eq!(
+            resolve_chat_database_root(&env(&[]), None),
+            Some(crate::package_root::default_chat_database_root())
+        );
+        assert_eq!(
+            resolve_chat_database_root(&env(&[(CHAT_DATABASE_ROOT_ENV, "  ")]), None),
+            None
+        );
+        assert_eq!(
+            resolve_chat_database_root(&env(&[]), Some(Path::new("   "))),
+            None
+        );
     }
 }

@@ -3118,7 +3118,7 @@ pub fn repair_interrupted_tool_calls(record: &mut HarnessSessionRecord) -> usize
                 ui: Vec::new(),
                 media: Vec::new(),
                 duration_ms: None,
-                pending: Vec::new(),
+                pending: None,
                 thread: thread_from_value(&orphan.thread),
             });
         }
@@ -3156,7 +3156,7 @@ fn synthetic_result_event(
         ui: Vec::new(),
         media: Vec::new(),
         duration_ms: None,
-        pending: Vec::new(),
+        pending: None,
         thread: thread_from_value(&thread.cloned()),
     }
 }

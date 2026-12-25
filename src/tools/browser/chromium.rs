@@ -26,7 +26,7 @@
 //!     wait rather than an explicit `waitUntil` argument; the observable difference is
 //!     settle timing, not the document.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,7 +37,12 @@ use tokio_util::sync::CancellationToken;
 
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::{
+    accessibility::{
+        AxNode, AxValue, EnableParams as AccessibilityEnableParams, GetFullAxTreeParams,
+        GetPartialAxTreeParams,
+    },
     browser::{BrowserContextId, SetDownloadBehaviorBehavior, SetDownloadBehaviorParams},
+    dom::{GetDocumentParams, Node, QuerySelectorAllParams, SetFileInputFilesParams},
     emulation::{MediaFeature, SetDeviceMetricsOverrideParams, SetEmulatedMediaParams},
     fetch::{
         ContinueRequestParams, EnableParams as FetchEnableParams, EventRequestPaused,
@@ -49,30 +54,69 @@ use chromiumoxide::cdp::browser_protocol::{
     },
     network::{
         EnableParams as NetworkEnableParams, ErrorReason, EventLoadingFailed, EventLoadingFinished,
-        EventRequestWillBeSent,
+        EventRequestWillBeSent, LoaderId,
     },
     page::{
-        CaptureScreenshotFormat, EnableParams as PageEnableParams, EventJavascriptDialogOpening,
-        EventLifecycleEvent, HandleJavaScriptDialogParams, NavigateParams,
-        Viewport as ClipViewport,
+        AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat,
+        EnableParams as PageEnableParams, EventFrameNavigated, EventFrameStartedLoading,
+        EventFrameStartedNavigating, EventFrameStoppedLoading, EventJavascriptDialogOpening,
+        EventLifecycleEvent, EventNavigatedWithinDocument, FrameId, GetNavigationHistoryParams,
+        HandleJavaScriptDialogParams, NavigateParams, NavigateToHistoryEntryParams, ReloadParams,
+        RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, Viewport as ClipViewport,
     },
-    target::{CloseTargetParams, CreateTargetParams, EventTargetCreated},
+    storage::{
+        ClearCookiesParams as StorageClearCookiesParams,
+        GetCookiesParams as StorageGetCookiesParams, SetCookiesParams as StorageSetCookiesParams,
+    },
+    target::{CloseTargetParams, CreateTargetParams, EventTargetCreated, EventTargetInfoChanged},
+};
+use chromiumoxide::cdp::js_protocol::runtime::{
+    EnableParams as RuntimeEnableParams, EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
 };
 use chromiumoxide::layout::Point;
 use chromiumoxide::page::ScreenshotParams;
 use chromiumoxide::{Handler, Page};
 
-use super::actionability::{ActionabilityFailure, InteractionFailure, poll_actionability};
+use super::actionability::{
+    ActionabilityFailure, InteractionFailure, OperationDeadline, actionability_focus_script,
+    poll_actionability_with_deadline, selector_status_failure, within_deadline,
+};
 use super::capture::{
     CaptureScale, CaptureSpec, CaptureSpecKind, ColorScheme, DISABLE_ANIMATION_CSS,
     GEOMETRY_SCRIPT, PageSource, SETTLEMENT_SCRIPT, ViewportSpec, WaitUntil,
     assert_file_source_readable, file_source_within, file_url_of, inject_base_href,
 };
 use super::gate::{GateDecision, GateMode, GatePosture, RequestGate};
+use super::instances::reshape_interaction;
+use super::keyboard::{
+    KeyEvent, KeyEventKind, KeyEventPlan, KeySpec, TypeTextSpec, text_event_plan,
+};
+use super::logs::{BrowserLogReceipt, BrowserObservability, LogKind, redact_request_url};
+use super::pages::{
+    PageCloseOutcome, PageInfo, PageLookupError, PageRegistry, PopupOpened, PopupPosture,
+};
+use super::pointer::{DragEvent, DragEventKind, DragSpec, HoverSpec, drag_event_plan, hover_event};
 use super::pool::{CapturePool, Lease, PoolConfig, PooledBrowser, launch_key};
+use super::scroll::{
+    ScrollReport, ScrollSpec, center_scroll_script, parse_scroll_state, perform_scroll_script,
+    scroll_destination, scroll_metrics_script,
+};
+use super::snapshot::{
+    AxSelectorHint, AxSnapshotNode, SnapshotPage, SnapshotSpec, format_aria_snapshot, page_utf8,
+    parse_text_snapshot, text_snapshot_script,
+};
+use super::state::{
+    BrowserStateLoadReceipt, BrowserStateSaveReceipt, BrowserStorageState,
+    LOCAL_STORAGE_READ_SCRIPT, StateOrigin, cookies_from_cdp, cookies_to_cdp,
+    parse_local_storage_read, read_storage_state, storage_initialization_script,
+    storage_origin_for_url, write_storage_state,
+};
+use super::upload::{FileInputSpec, ensure_local_cdp_filesystem};
 use super::{
-    BrowserEngine, BrowserSession, CapturedImage, DisconnectListener, DocumentSize, EngineError,
-    InstanceHandle, InstanceLauncher, LaunchSpec, MouseButton, OpenRequest, SettleRequest,
+    BrowserEngine, BrowserSession, CapturedImage, DialogPolicy, DialogRecord, DisconnectListener,
+    DocumentSize, EngineError, InstanceHandle, InstanceLauncher, LaunchSpec, MAX_DIALOG_REPORTS,
+    MAX_POPUP_REPORTS, MouseButton, NavigationState, OpenRequest, OperationEvents, SettleRequest,
+    scroll_offset_result,
 };
 use crate::config::BrowserOptions;
 
@@ -94,6 +138,369 @@ fn cdp_error(context: &str, error: impl std::fmt::Display) -> EngineError {
         "{context} ({})",
         collapse_detail(&error.to_string())
     ))
+}
+
+/// Read both scroll components in one main-frame evaluation so a scrolling script cannot
+/// make the x/y pair come from different positions. `window.scrollX/scrollY` are CSS-pixel
+/// offsets from the document origin; this expression has no scrolling side effect.
+const SCROLL_OFFSET_SCRIPT: &str = "(() => ({ x: window.scrollX, y: window.scrollY }))()";
+
+async fn read_scroll_offset(page: &Page, context: &str) -> Result<(f64, f64), EngineError> {
+    let result = page
+        .evaluate(SCROLL_OFFSET_SCRIPT)
+        .await
+        .map_err(|error| cdp_error(context, error))?;
+    let value = result
+        .value()
+        .ok_or_else(|| cdp_error(context, "missing scroll offset result"))?;
+    let x = value.get("x").and_then(Value::as_f64);
+    let y = value.get("y").and_then(Value::as_f64);
+
+    match (x, y) {
+        (Some(x), Some(y)) => scroll_offset_result(x, y, context),
+        _ => Err(cdp_error(context, "expected numeric scrollX/scrollY")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S1/S2 pure-script CDP adapters (shared by pooled sessions and instance handles)
+// ---------------------------------------------------------------------------
+
+fn interaction_cdp(context: &str, error: impl std::fmt::Display) -> InteractionFailure {
+    InteractionFailure::Other(cdp_error(context, error))
+}
+
+async fn evaluate_interaction(
+    page: &Page,
+    script: String,
+    context: &str,
+) -> Result<Value, InteractionFailure> {
+    page.evaluate(script)
+        .await
+        .map(|result| result.value().cloned().unwrap_or(Value::Null))
+        .map_err(|error| interaction_cdp(context, error))
+}
+
+fn find_dom_node<'a>(
+    node: &'a Node,
+    id: chromiumoxide::cdp::browser_protocol::dom::NodeId,
+) -> Option<&'a Node> {
+    if node.node_id == id {
+        return Some(node);
+    }
+    for child in node.children.iter().flatten() {
+        if let Some(found) = find_dom_node(child, id) {
+            return Some(found);
+        }
+    }
+    if let Some(document) = node.content_document.as_deref()
+        && let Some(found) = find_dom_node(document, id)
+    {
+        return Some(found);
+    }
+    for root in node.shadow_roots.iter().flatten() {
+        if let Some(found) = find_dom_node(root, id) {
+            return Some(found);
+        }
+    }
+    if let Some(template) = node.template_content.as_deref()
+        && let Some(found) = find_dom_node(template, id)
+    {
+        return Some(found);
+    }
+    None
+}
+
+/// Resolve the same strict `>>` grammar through CDP DOM node ids, including pierced iframe
+/// documents. This gives ARIA and file attachment the same frame addressing without temporary
+/// attributes or JavaScript-only element handles.
+async fn resolve_dom_node(
+    page: &Page,
+    root: &Node,
+    selector: &str,
+) -> Result<Node, InteractionFailure> {
+    let segments = super::actionability::frame_selector_segments(selector);
+    let mut document = root;
+
+    for (index, segment) in segments.iter().enumerate() {
+        let response = page
+            .execute(QuerySelectorAllParams::new(
+                document.node_id,
+                segment.clone(),
+            ))
+            .await
+            .map_err(|error| {
+                interaction_cdp("browser could not query the snapshot selector", error)
+            })?;
+        match response.result.node_ids.len() {
+            0 => {
+                return Err(InteractionFailure::Other(EngineError::new(format!(
+                    "browser observation {segment:?} did not match an element."
+                ))));
+            }
+            1 => {}
+            count => {
+                return Err(InteractionFailure::Multiple { count: Some(count) });
+            }
+        }
+
+        let id = response.result.node_ids[0];
+        let matched = find_dom_node(root, id).ok_or_else(|| {
+            InteractionFailure::Other(EngineError::new(
+                "browser DOM resolver lost a queried element.",
+            ))
+        })?;
+        if index + 1 == segments.len() {
+            return Ok(matched.clone());
+        }
+        document = matched.content_document.as_deref().ok_or_else(|| {
+            InteractionFailure::Other(EngineError::new(format!(
+                "browser selector frame {segment:?} has no readable content document."
+            )))
+        })?;
+    }
+
+    Err(InteractionFailure::Other(EngineError::new(
+        "browser observation selector was empty.",
+    )))
+}
+
+fn collect_selector_hints(node: &Node, hints: &mut HashMap<i64, AxSelectorHint>) {
+    let attributes = node.attributes.as_deref().unwrap_or(&[]);
+    let mut id = None;
+    let mut name = None;
+    for pair in attributes.chunks_exact(2) {
+        match pair[0].as_str() {
+            "id" => id = Some(pair[1].clone()),
+            "name" => name = Some(pair[1].clone()),
+            _ => {}
+        }
+    }
+    if id.is_some() || name.is_some() {
+        hints.insert(*node.backend_node_id.inner(), AxSelectorHint { id, name });
+    }
+
+    for child in node.children.iter().flatten() {
+        collect_selector_hints(child, hints);
+    }
+    if let Some(document) = node.content_document.as_deref() {
+        collect_selector_hints(document, hints);
+    }
+    for root in node.shadow_roots.iter().flatten() {
+        collect_selector_hints(root, hints);
+    }
+    if let Some(template) = node.template_content.as_deref() {
+        collect_selector_hints(template, hints);
+    }
+}
+
+fn ax_scalar(value: Option<AxValue>) -> Option<Value> {
+    value.and_then(|value| value.value)
+}
+
+fn ax_role(value: Option<AxValue>) -> Option<String> {
+    ax_scalar(value).and_then(|value| match value {
+        Value::String(role) => Some(role),
+        _ => None,
+    })
+}
+
+fn ax_name(value: Option<AxValue>) -> Option<String> {
+    ax_scalar(value).and_then(|value| match value {
+        Value::String(name) => Some(name),
+        Value::Null => None,
+        other => Some(other.to_string()),
+    })
+}
+
+fn own_ax_node(node: AxNode) -> AxSnapshotNode {
+    AxSnapshotNode {
+        id: node.node_id.inner().clone(),
+        parent_id: node.parent_id.map(|id| id.inner().clone()),
+        child_ids: node
+            .child_ids
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| id.inner().clone())
+            .collect(),
+        backend_node_id: node.backend_dom_node_id.map(|id| *id.inner()),
+        ignored: node.ignored,
+        role: ax_role(node.role),
+        name: ax_name(node.name),
+        value: ax_scalar(node.value),
+        properties: node
+            .properties
+            .unwrap_or_default()
+            .into_iter()
+            .map(|property| {
+                (
+                    property.name.as_ref().to_string(),
+                    property.value.value.unwrap_or(Value::Null),
+                )
+            })
+            .collect(),
+    }
+}
+
+async fn aria_snapshot(page: &Page, selector: Option<&str>) -> Result<String, InteractionFailure> {
+    page.execute(AccessibilityEnableParams::default())
+        .await
+        .map_err(|error| {
+            interaction_cdp("browser could not enable accessibility observation", error)
+        })?;
+
+    let document = page
+        .execute(GetDocumentParams::builder().depth(-1).pierce(true).build())
+        .await
+        .map_err(|error| interaction_cdp("browser could not read the observation DOM", error))?
+        .result
+        .root;
+    let mut hints = HashMap::new();
+    collect_selector_hints(&document, &mut hints);
+
+    let (nodes, root_id) = if let Some(selector) = selector {
+        let selected = resolve_dom_node(page, &document, selector).await?;
+        let response = page
+            .execute(
+                GetPartialAxTreeParams::builder()
+                    .node_id(selected.node_id)
+                    .fetch_relatives(true)
+                    .build(),
+            )
+            .await
+            .map_err(|error| {
+                interaction_cdp("browser could not read the selected ARIA tree", error)
+            })?;
+        let root = response
+            .result
+            .nodes
+            .iter()
+            .find(|node| node.backend_dom_node_id == Some(selected.backend_node_id))
+            .or_else(|| (response.result.nodes.len() == 1).then(|| &response.result.nodes[0]))
+            .ok_or_else(|| {
+                InteractionFailure::Other(EngineError::new(
+                    "browser ARIA snapshot did not return the selected node.",
+                ))
+            })?;
+        let root_id = root.node_id.inner().clone();
+        (response.result.nodes, Some(root_id))
+    } else {
+        let response = page
+            .execute(GetFullAxTreeParams::default())
+            .await
+            .map_err(|error| interaction_cdp("browser could not read the ARIA tree", error))?;
+        (response.result.nodes, None)
+    };
+
+    let nodes: Vec<AxSnapshotNode> = nodes.into_iter().map(own_ax_node).collect();
+    format_aria_snapshot(&nodes, root_id.as_deref(), &hints).map_err(InteractionFailure::Other)
+}
+
+async fn snapshot_inner(page: &Page, spec: &SnapshotSpec) -> Result<String, InteractionFailure> {
+    spec.validate().map_err(InteractionFailure::Other)?;
+    match spec.mode {
+        super::SnapshotMode::Text => {
+            let value = evaluate_interaction(
+                page,
+                text_snapshot_script(spec.selector.as_deref()),
+                "browser could not observe page text",
+            )
+            .await?;
+            parse_text_snapshot(&value, spec.selector.as_deref())
+        }
+        super::SnapshotMode::Aria => aria_snapshot(page, spec.selector.as_deref()).await,
+    }
+}
+
+async fn snapshot_result(
+    page: &Page,
+    spec: &SnapshotSpec,
+    timeout_ms: u64,
+) -> Result<SnapshotPage, InteractionFailure> {
+    let content = tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        snapshot_inner(page, spec),
+    )
+    .await
+    .map_err(|_| {
+        InteractionFailure::Other(EngineError::new(format!(
+            "browser snapshot timed out after {timeout_ms} ms."
+        )))
+    })??;
+    page_utf8(&content, spec.max_bytes, spec.offset).map_err(InteractionFailure::Other)
+}
+
+fn session_failure(tool: &str, selector: Option<&str>, failure: InteractionFailure) -> EngineError {
+    reshape_interaction(
+        tool,
+        selector.unwrap_or(""),
+        "the capture session",
+        failure,
+        format!("{tool} failed"),
+    )
+}
+
+async fn scroll_inner(
+    page: &Page,
+    spec: &ScrollSpec,
+    timeout_ms: u64,
+) -> Result<ScrollReport, InteractionFailure> {
+    spec.validate().map_err(InteractionFailure::Other)?;
+
+    // D1 owns selector waiting/scrolling. A second explicit centre makes smooth-scroll pages
+    // deterministic before the destination is calculated from live geometry.
+    if let Some(selector) = spec.selector.as_deref() {
+        wait_actionable(page, selector, timeout_ms)
+            .await
+            .map_err(InteractionFailure::from)?;
+        let centred = evaluate_interaction(
+            page,
+            center_scroll_script(selector),
+            "browser could not centre the scroll selector",
+        )
+        .await?;
+        if let Some(failure) =
+            selector_status_failure(&centred, spec.selector.as_deref(), "browser scroll")
+        {
+            return Err(failure);
+        }
+    }
+
+    let before = page
+        .evaluate(scroll_metrics_script())
+        .await
+        .map(|result| result.value().cloned().unwrap_or(Value::Null))
+        .map_err(|error| interaction_cdp("browser could not read pre-scroll geometry", error))?;
+    let before = parse_scroll_state(&before).map_err(InteractionFailure::Other)?;
+    let (x, y) = scroll_destination(spec, before).map_err(InteractionFailure::Other)?;
+
+    page.evaluate(perform_scroll_script(x, y))
+        .await
+        .map_err(|error| interaction_cdp("browser could not scroll the document", error))?;
+    let after = page
+        .evaluate(scroll_metrics_script())
+        .await
+        .map(|result| result.value().cloned().unwrap_or(Value::Null))
+        .map_err(|error| interaction_cdp("browser could not read post-scroll geometry", error))?;
+    let after = parse_scroll_state(&after).map_err(InteractionFailure::Other)?;
+    Ok(after.report())
+}
+
+async fn scroll_result(
+    page: &Page,
+    spec: &ScrollSpec,
+    timeout_ms: u64,
+) -> Result<ScrollReport, InteractionFailure> {
+    tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        scroll_inner(page, spec, timeout_ms),
+    )
+    .await
+    .map_err(|_| {
+        InteractionFailure::Other(EngineError::new(format!(
+            "browser scroll timed out after {timeout_ms} ms."
+        )))
+    })?
 }
 
 // ---------------------------------------------------------------------------
@@ -201,6 +608,14 @@ async fn launch_chromium(options: &BrowserOptions) -> Result<Arc<ChromiumBrowser
         let config = builder
             .arg("--hide-scrollbars")
             .arg("--mute-audio")
+            // File iframes otherwise receive opaque origins even when their granted directory is
+            // shared. This file-only posture keeps `>>` frame resolution usable without globally
+            // disabling web security; RequestGate still refuses every file subresource/navigation
+            // outside the active source directory before Chromium can load it. Connected endpoints
+            // retain their own launch flags and filesystem/origin posture.
+            // chromiumoxide prefixes custom Arg keys with `--`; passing the leading dashes here
+            // would produce a fourth-dash spelling that Chromium ignores.
+            .arg("allow-file-access-from-files")
             .arg("--disable-background-networking")
             .build()
             .map_err(|error| {
@@ -285,6 +700,154 @@ type BlockedSlot = Arc<Mutex<Option<String>>>;
 /// The gate slot: swappable per source scope on an instance, constant on a pool session.
 type GateSlot = Arc<Mutex<Arc<RequestGate>>>;
 
+/// Per-operation dialog/popup news shared by every page pump belonging to one instance.
+type EventSlot = Arc<Mutex<OperationEvents>>;
+/// One-call dialog policy. `begin_op` resets this to `Dismiss` so a forgotten opt-in
+/// cannot leak into the next operation.
+type DialogPolicySlot = Arc<Mutex<DialogPolicy>>;
+
+/// Lifecycle data is kept private because loader ids are CDP implementation details; the
+/// public snapshot exposed to the registry contains only URL/pending/commit state.
+#[derive(Default)]
+struct NavigationStateData {
+    state: NavigationState,
+    loader_id: Option<LoaderId>,
+}
+
+type NavigationSlot = Arc<Mutex<NavigationStateData>>;
+
+const EVENT_PUMP_SETTLE: Duration = Duration::from_millis(75);
+const POPUP_CLOSE_DELAY: Duration = Duration::from_millis(50);
+const NAVIGATION_POLL: Duration = Duration::from_millis(10);
+
+/// Reset an HTML target-swap marker on every exit path, including a failed fresh-page
+/// creation. The popup pump ignores targets while this guard is active.
+struct InternalPageSwapGuard(Arc<AtomicBool>);
+
+impl InternalPageSwapGuard {
+    fn new(slot: Arc<AtomicBool>) -> Self {
+        slot.store(true, Ordering::Release);
+        Self(slot)
+    }
+}
+
+impl Drop for InternalPageSwapGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn record_dialog(slot: &EventSlot, record: DialogRecord, accepted: bool) {
+    if let Ok(mut events) = slot.lock() {
+        // The bound applies to the whole per-operation receipt, not separately to each
+        // answer bucket: 16 dismissed plus 16 accepted would still be an unbounded shape.
+        let total = events.dialog_dismissed.len() + events.dialog_accepted.len();
+        if total >= MAX_DIALOG_REPORTS {
+            return;
+        }
+        let reports = if accepted {
+            &mut events.dialog_accepted
+        } else {
+            &mut events.dialog_dismissed
+        };
+        reports.push(record);
+    }
+}
+
+fn record_popup(slot: &EventSlot, url: String) {
+    if url.is_empty() {
+        return;
+    }
+    if let Ok(mut events) = slot.lock()
+        && events.popup_closed.len() < MAX_POPUP_REPORTS
+    {
+        events.popup_closed.push(url);
+    }
+}
+
+fn navigation_started(slot: &NavigationSlot, url: String, loader_id: LoaderId) {
+    if let Ok(mut current) = slot.lock() {
+        current.state.pending = true;
+        current.state.committed = false;
+        current.state.url = Some(url);
+        current.loader_id = Some(loader_id);
+    }
+}
+
+fn navigation_loading(slot: &NavigationSlot) {
+    if let Ok(mut current) = slot.lock() {
+        current.state.pending = true;
+        // `frameStartedLoading` can arrive AFTER `frameNavigated`. Clearing `committed`
+        // there would make a loaded document look mid-unload again.
+    }
+}
+
+fn navigation_committed(slot: &NavigationSlot, url: String, loader_id: LoaderId) {
+    if let Ok(mut current) = slot.lock() {
+        // Commit is not load completion: keep `pending` true until the matching load or
+        // frame-stopped event so an empty mid-unload title is never reported as final.
+        current.state.pending = true;
+        current.state.committed = true;
+        current.state.url = Some(url);
+        current.loader_id = Some(loader_id);
+    }
+}
+
+fn navigation_finished(slot: &NavigationSlot) {
+    if let Ok(mut current) = slot.lock()
+        && current.state.committed
+    {
+        // A frame-stopped event without a commit can belong to the OLD document. Only a
+        // committed navigation may be completed by that event; lifecycle `load` below has
+        // a loader id and can finish a navigation whose commit event was missed.
+        current.state.pending = false;
+    }
+}
+
+fn navigation_load_finished(slot: &NavigationSlot, loader_id: &LoaderId) {
+    if let Ok(mut current) = slot.lock()
+        && current.state.pending
+        && current
+            .loader_id
+            .as_ref()
+            .map(|loader| loader == loader_id)
+            .unwrap_or(true)
+    {
+        current.state.pending = false;
+        current.state.committed = true;
+    }
+}
+
+fn navigation_explicitly_finished(slot: &NavigationSlot, url: String) {
+    if let Ok(mut current) = slot.lock() {
+        // `navigate_and_wait` already observed the requested load lifecycle. Use that
+        // authoritative result if the independent event pump has not caught up yet.
+        current.state.pending = false;
+        current.state.committed = true;
+        current.state.url = Some(url);
+    }
+}
+
+fn navigation_same_document(slot: &NavigationSlot, url: String) {
+    if let Ok(mut current) = slot.lock() {
+        current.state.pending = false;
+        current.state.committed = true;
+        current.state.url = Some(url);
+    }
+}
+
+fn navigation_snapshot(slot: &NavigationSlot) -> NavigationState {
+    slot.lock()
+        .map(|current| current.state.clone())
+        .unwrap_or_default()
+}
+
+fn reset_navigation(slot: &NavigationSlot) {
+    if let Ok(mut current) = slot.lock() {
+        *current = NavigationStateData::default();
+    }
+}
+
 fn record_blocked(slot: &BlockedSlot, reason: &str) {
     if let Ok(mut current) = slot.lock()
         && current.is_none()
@@ -346,11 +909,118 @@ async fn install_gate(
     }))
 }
 
-/// Auto-dismiss every modal the page raises (TS `dismissDialog`: dismiss, never accept —
-/// the safe answer to a `confirm` an agent did not intend to trigger).
+/// Convert one Runtime remote object to bounded-log input without retaining object graphs. String
+/// primitives stay readable; other JSON values use their JSON representation and objects fall back
+/// to CDP's description/class name. No headers, post data, or cookie fields are consulted.
+fn remote_object_text(object: &RemoteObject) -> String {
+    if let Some(Value::String(text)) = object.value.as_ref() {
+        return text.clone();
+    }
+    if let Some(value) = object.value.as_ref() {
+        return value.to_string();
+    }
+    if let Some(description) = object.description.as_ref() {
+        return description.clone();
+    }
+    if let Some(value) = object.unserializable_value.as_ref() {
+        let text: &str = value.as_ref();
+        return text.to_string();
+    }
+    object
+        .class_name
+        .clone()
+        .unwrap_or_else(|| "undefined".to_string())
+}
+
+/// Best-effort S8 CDP observation. Enabling/listening failure disables only observability: existing
+/// navigation, gate, dialog, popup, and deadline behavior must not depend on a newer Chromium build.
+async fn install_observability(
+    page: &Page,
+    page_id: String,
+    logs: Arc<BrowserObservability>,
+    cancel: CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let _ = page.execute(NetworkEnableParams::default()).await;
+    let _ = page.execute(RuntimeEnableParams::default()).await;
+    let mut console = match page.event_listener::<EventConsoleApiCalled>().await {
+        Ok(events) => events,
+        Err(_) => return None,
+    };
+    let mut exceptions = match page.event_listener::<EventExceptionThrown>().await {
+        Ok(events) => events,
+        Err(_) => return None,
+    };
+    let mut requests = match page.event_listener::<EventRequestWillBeSent>().await {
+        Ok(events) => events,
+        Err(_) => return None,
+    };
+    let mut failed = match page.event_listener::<EventLoadingFailed>().await {
+        Ok(events) => events,
+        Err(_) => return None,
+    };
+    let mut finished = match page.event_listener::<EventLoadingFinished>().await {
+        Ok(events) => events,
+        Err(_) => return None,
+    };
+    Some(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                event = console.next() => {
+                    let Some(event) = event else { break };
+                    let kind = event.r#type.as_ref();
+                    let message = event.args.iter().map(remote_object_text).collect::<Vec<_>>().join(" ");
+                    let message = if message.is_empty() {
+                        kind.to_string()
+                    } else {
+                        format!("{kind}: {message}")
+                    };
+                    logs.record(LogKind::Console, &page_id, message, None);
+                }
+                event = exceptions.next() => {
+                    let Some(event) = event else { break };
+                    // EventStream yields `Arc<T>`; borrow the details instead of moving them out
+                    // of the shared event. Console args and network events use the same Arc API.
+                    let details = &event.exception_details;
+                    let message = if let Some(exception) = details.exception.as_ref() {
+                        remote_object_text(exception)
+                    } else {
+                        details.text.clone()
+                    };
+                    let url = details.url.as_deref().map(redact_request_url);
+                    logs.record(LogKind::Errors, &page_id, message, url);
+                }
+                event = requests.next() => {
+                    let Some(event) = event else { break };
+                    logs.record_request(
+                        &page_id,
+                        event.request_id.as_ref(),
+                        &event.request.method,
+                        &event.request.url,
+                    );
+                }
+                event = failed.next() => {
+                    let Some(event) = event else { break };
+                    logs.fail_request(&page_id, event.request_id.as_ref(), &event.error_text);
+                }
+                event = finished.next() => {
+                    let Some(event) = event else { break };
+                    logs.finish_request(&page_id, event.request_id.as_ref());
+                }
+            }
+        }
+    }))
+}
+
+/// Answer each modal according to the current one-call policy and record the answer. The
+/// default remains dismiss; `Accept` and `Prompt` resume the JavaScript handler with CDP's
+/// corresponding accept/prompt-text parameters.
 async fn install_dialog_dismissal(
     page: &Page,
     cancel: CancellationToken,
+    event_slot: EventSlot,
+    policy_slot: DialogPolicySlot,
 ) -> Result<tokio::task::JoinHandle<()>, EngineError> {
     page.execute(PageEnableParams::default())
         .await
@@ -369,9 +1039,48 @@ async fn install_dialog_dismissal(
                 biased;
                 _ = cancel.cancelled() => break,
                 event = events.next() => {
-                    let Some(_event) = event else { break };
+                    let Some(event) = event else { break };
+                    let policy = policy_slot.lock().map(|policy| policy.clone()).unwrap_or_default();
+                    let accepted = policy.accepts();
+                    let dialog_type: &str = event.r#type.as_ref();
+                    let record = DialogRecord::new(
+                        dialog_type,
+                        event.message.clone(),
+                        Some(policy.as_spec_str()),
+                    );
+                    let params = match policy {
+                        DialogPolicy::Prompt(text) => HandleJavaScriptDialogParams::builder()
+                            .accept(true)
+                            .prompt_text(text)
+                            .build()
+                            .unwrap_or_else(|_| HandleJavaScriptDialogParams::new(true)),
+                        _ => HandleJavaScriptDialogParams::new(accepted),
+                    };
 
-                    let _ = page.execute(HandleJavaScriptDialogParams::new(false)).await;
+                    // Record only a successfully delivered answer. If an opted-in accept or
+                    // prompt fails, fall back to the safe dismissal so the JavaScript handler
+                    // still resumes instead of leaving the instance wedged on a modal.
+                    let answered = if page.execute(params).await.is_ok() {
+                        Some((record, accepted))
+                    } else {
+                        let fallback = DialogRecord::new(
+                            dialog_type,
+                            event.message.clone(),
+                            Some(DialogPolicy::Dismiss.as_spec_str()),
+                        );
+                        if page
+                            .execute(HandleJavaScriptDialogParams::new(false))
+                            .await
+                            .is_ok()
+                        {
+                            Some((fallback, false))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((record, accepted)) = answered {
+                        record_dialog(&event_slot, record, accepted);
+                    }
                 }
             }
         }
@@ -381,13 +1090,16 @@ async fn install_dialog_dismissal(
 /// Close every page-type target EXCEPT the one in `keep` (popups: an unhandled
 /// `window.open` is a page nobody closes and a dialog nobody answers — TS
 /// `context.on('page')`). `keep` is a slot because an instance's current page MOVES
-/// (the html swap replaces it).
+/// (the html swap replaces it). A short delayed close lets `targetInfoChanged` supply the
+/// final popup URL; internal HTML fresh-page targets are ignored rather than reported.
 async fn install_popup_closer(
     browser: Arc<ChromiumBrowser>,
     keep: Arc<Mutex<String>>,
     cancel: CancellationToken,
+    event_slot: EventSlot,
+    internal_page_swap: Arc<AtomicBool>,
 ) -> Result<tokio::task::JoinHandle<()>, EngineError> {
-    let mut events = browser
+    let mut created = browser
         .with_browser(|browser| {
             async move {
                 browser
@@ -398,26 +1110,455 @@ async fn install_popup_closer(
             .boxed()
         })
         .await?;
+    let mut changed = browser
+        .with_browser(|browser| {
+            async move {
+                browser
+                    .event_listener::<EventTargetInfoChanged>()
+                    .await
+                    .map_err(|error| cdp_error("browser could not listen for popup urls", error))
+            }
+            .boxed()
+        })
+        .await?;
+    let pending: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
 
     Ok(tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
-                event = events.next() => {
+                event = created.next() => {
                     let Some(event) = event else { break };
-
                     let info = event.target_info.clone();
                     let keep = keep.lock().map(|keep| keep.clone()).unwrap_or_default();
+                    let target_key = info.target_id.inner().as_str().to_string();
+                    let internal = internal_page_swap.load(Ordering::Acquire);
 
-                    if info.r#type == "page" && info.target_id.inner().as_str() != keep {
-                        let target_id = info.target_id.clone();
+                    if info.r#type == "page" && target_key != keep && !internal {
+                        let should_close = {
+                            let mut pending = pending.lock().expect("popup targets");
+                            if pending.contains_key(&target_key) {
+                                false
+                            } else {
+                                pending.insert(
+                                    target_key.clone(),
+                                    if info.url.is_empty() { "about:blank".to_string() } else { info.url.clone() },
+                                );
+                                true
+                            }
+                        };
 
-                        let _ = browser
-                            .with_browser(|browser| {
-                                (browser.execute(CloseTargetParams::new(target_id))).boxed()
-                            })
-                            .await;
+                        if should_close {
+                            let target_id = info.target_id.clone();
+                            let close_browser = Arc::clone(&browser);
+                            let close_cancel = cancel.clone();
+                            let close_events = Arc::clone(&event_slot);
+                            let close_pending = Arc::clone(&pending);
+                            let close_key = target_key.clone();
+
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    _ = close_cancel.cancelled() => {},
+                                    _ = tokio::time::sleep(POPUP_CLOSE_DELAY) => {
+                                        let url = close_pending
+                                            .lock()
+                                            .map(|mut pending| pending.remove(&close_key))
+                                            .ok()
+                                            .flatten()
+                                            .unwrap_or_else(|| "about:blank".to_string());
+                                        let closed = close_browser
+                                            .with_browser(|browser| {
+                                                (browser.execute(CloseTargetParams::new(target_id))).boxed()
+                                            })
+                                            .await;
+                                        // A failed close is not a closed-popup receipt. The
+                                        // URL was sampled before the close attempt; only a
+                                        // successful CDP answer makes the report truthful.
+                                        if closed.is_ok() {
+                                            record_popup(&close_events, url);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                },
+                event = changed.next() => {
+                    let Some(event) = event else { break };
+                    if internal_page_swap.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let info = event.target_info.clone();
+                    let key = info.target_id.inner().as_str().to_string();
+                    if let Ok(mut pending) = pending.lock()
+                        && let Some(url) = pending.get_mut(&key)
+                        && !info.url.is_empty()
+                        && info.url != "about:blank"
+                    {
+                        // The final non-blank URL wins over the initial about:blank target;
+                        // a later about:blank info event must not overwrite that final URL.
+                        *url = info.url;
+                    }
+                }
+            }
+        }
+    }))
+}
+
+fn instance_target_known(core: &ChromiumInstanceCore, target: &str) -> bool {
+    if core
+        .internal_targets
+        .lock()
+        .map(|targets| targets.contains(target))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    core.pages.entries().into_iter().any(|(_, parts)| {
+        parts
+            .page
+            .lock()
+            .map(|page| page.target_id().inner().as_str() == target)
+            .unwrap_or(false)
+    })
+}
+
+fn record_instance_popup_closed(core: &ChromiumInstanceCore, url: String) {
+    let events = core.active_events.lock().ok().and_then(|slot| slot.clone());
+    if let Some(events) = events {
+        record_popup(&events, url);
+    }
+}
+
+/// Instance popup manager: Close retains D5's delayed close/report behavior; Keep adopts the
+/// new CDP target into the stable page ledger in the SAME context and records popupOpened.
+async fn install_instance_popup_manager(
+    core: Arc<ChromiumInstanceCore>,
+    cancel: CancellationToken,
+) -> Result<tokio::task::JoinHandle<()>, EngineError> {
+    let mut created = core
+        .browser
+        .with_browser(|browser| {
+            async move {
+                browser
+                    .event_listener::<EventTargetCreated>()
+                    .await
+                    .map_err(|error| cdp_error("browser could not listen for popups", error))
+            }
+            .boxed()
+        })
+        .await?;
+    let mut changed = core
+        .browser
+        .with_browser(|browser| {
+            async move {
+                browser
+                    .event_listener::<EventTargetInfoChanged>()
+                    .await
+                    .map_err(|error| cdp_error("browser could not listen for popup urls", error))
+            }
+            .boxed()
+        })
+        .await?;
+    // target id -> (adopted page id, latest non-blank URL)
+    let pending: Arc<Mutex<HashMap<String, (Option<String>, String)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    Ok(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                event = created.next() => {
+                    let Some(event) = event else { break };
+                    let info = event.target_info.clone();
+                    let target = info.target_id.inner().as_str().to_string();
+                    if info.r#type != "page"
+                        || core.internal_page_swap.load(Ordering::Acquire)
+                        || instance_target_known(&core, &target)
+                    {
+                        continue;
+                    }
+                    let posture = core.popup_posture.lock().map(|posture| *posture).unwrap_or_default();
+                    let initial_url = if info.url.is_empty() { "about:blank".to_string() } else { info.url.clone() };
+                    if posture == PopupPosture::Keep {
+                        let inserted = {
+                            let mut pending = pending.lock().expect("popup targets");
+                            if pending.contains_key(&target) {
+                                false
+                            } else {
+                                pending.insert(target.clone(), (None, initial_url));
+                                true
+                            }
+                        };
+                        if !inserted {
+                            continue;
+                        }
+                        let register_core = Arc::clone(&core);
+                        let register_pending = Arc::clone(&pending);
+                        let register_target = target.clone();
+                        let register_info = info.clone();
+                        tokio::spawn(async move {
+                            // TargetCreated can precede chromiumoxide's page-map insertion.
+                            // Retry briefly instead of dropping an otherwise valid kept popup.
+                            let mut page = None;
+                            for _ in 0..20 {
+                                let target_id = register_info.target_id.clone();
+                                match register_core
+                                    .browser
+                                    .with_browser(|browser| {
+                                        async move { browser.get_page(target_id).await }.boxed()
+                                    })
+                                    .await
+                                {
+                                    Ok(found) => {
+                                        page = Some(found);
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                    }
+                                }
+                            }
+                            let Some(page) = page else {
+                                let closed = register_core
+                                    .browser
+                                    .with_browser(|browser| {
+                                        (browser.execute(CloseTargetParams::new(
+                                            register_info.target_id.clone(),
+                                        )))
+                                        .boxed()
+                                    })
+                                    .await;
+                                if closed.is_ok() {
+                                    record_instance_popup_closed(
+                                        &register_core,
+                                        register_info.url.clone(),
+                                    );
+                                }
+                                if let Ok(mut pending) = register_pending.lock() {
+                                    pending.remove(&register_target);
+                                }
+                                return;
+                            };
+                            let opener = register_info.opener_id.as_ref().and_then(|opener_id| {
+                                register_core.pages.entries().into_iter().find(|(_, parts)| {
+                                    parts.page.lock().map(|page| page.target_id() == opener_id).unwrap_or(false)
+                                }).map(|(_, parts)| parts)
+                            });
+                            match create_instance_page(&register_core, page, opener).await {
+                                Ok((page_id, _parts)) => {
+                                    let url = register_pending
+                                        .lock()
+                                        .ok()
+                                        .and_then(|pending| pending.get(&register_target).map(|entry| entry.1.clone()))
+                                        .unwrap_or_else(|| register_info.url.clone());
+                                    if let Ok(mut pending) = register_pending.lock() {
+                                        pending.insert(register_target, (Some(page_id.clone()), url.clone()));
+                                    }
+                                    if let Ok(mut opened) = register_core.popup_opened.lock() {
+                                        if opened.len() < MAX_POPUP_REPORTS {
+                                            opened.push(PopupOpened::new(page_id, url));
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    let closed = register_core
+                                        .browser
+                                        .with_browser(|browser| {
+                                            (browser.execute(CloseTargetParams::new(register_info.target_id.clone()))).boxed()
+                                        })
+                                        .await;
+                                    if closed.is_ok() {
+                                        record_instance_popup_closed(&register_core, register_info.url);
+                                    }
+                                    if let Ok(mut pending) = register_pending.lock() {
+                                        pending.remove(&register_target);
+                                    }
+                                }
+                            }
+                        });
+                    } else {
+                        let should_close = {
+                            let mut pending = pending.lock().expect("popup targets");
+                            if pending.contains_key(&target) {
+                                false
+                            } else {
+                                pending.insert(target.clone(), (None, initial_url));
+                                true
+                            }
+                        };
+                        if should_close {
+                            let close_core = Arc::clone(&core);
+                            let close_pending = Arc::clone(&pending);
+                            let close_target = target.clone();
+                            let close_info = info.clone();
+                            let close_cancel = cancel.clone();
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    _ = close_cancel.cancelled() => {},
+                                    _ = tokio::time::sleep(POPUP_CLOSE_DELAY) => {
+                                        let url = close_pending
+                                            .lock()
+                                            .ok()
+                                            .and_then(|mut pending| pending.remove(&close_target))
+                                            .map(|entry| entry.1)
+                                            .unwrap_or_else(|| "about:blank".to_string());
+                                        let closed = close_core
+                                            .browser
+                                            .with_browser(|browser| {
+                                                (browser.execute(CloseTargetParams::new(close_info.target_id))).boxed()
+                                            })
+                                            .await;
+                                        if closed.is_ok() {
+                                            record_instance_popup_closed(&close_core, url);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                },
+                event = changed.next() => {
+                    let Some(event) = event else { break };
+                    let info = event.target_info.clone();
+                    let target = info.target_id.inner().as_str().to_string();
+                    if let Ok(mut pending) = pending.lock() {
+                        if let Some((page_id, url)) = pending.get_mut(&target)
+                            && !info.url.is_empty()
+                            && info.url != "about:blank"
+                        {
+                            *url = info.url.clone();
+                            if let Some(page_id) = page_id.as_ref()
+                                && let Ok(mut opened) = core.popup_opened.lock()
+                            {
+                                if let Some(receipt) = opened.iter_mut().find(|receipt| receipt.page_id == *page_id) {
+                                    receipt.url = info.url.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }))
+}
+
+/// Track actual main-frame navigation lifecycle for post-interaction receipts. The tracker
+/// is installed before every interaction and before HTML `set_content`, so click-driven
+/// navigations are observed without confusing a font/image settle with a navigation commit.
+async fn install_navigation_tracker(
+    page: &Page,
+    cancel: CancellationToken,
+    navigation: NavigationSlot,
+) -> Result<tokio::task::JoinHandle<()>, EngineError> {
+    page.execute(PageEnableParams::default())
+        .await
+        .map_err(|error| cdp_error("browser could not enable navigation tracking", error))?;
+
+    let mut started = page
+        .event_listener::<EventFrameStartedNavigating>()
+        .await
+        .map_err(|error| cdp_error("browser could not track navigation starts", error))?;
+    let mut navigated = page
+        .event_listener::<EventFrameNavigated>()
+        .await
+        .map_err(|error| cdp_error("browser could not track navigation commits", error))?;
+    let mut loading = page
+        .event_listener::<EventFrameStartedLoading>()
+        .await
+        .map_err(|error| cdp_error("browser could not track loading starts", error))?;
+    let mut stopped = page
+        .event_listener::<EventFrameStoppedLoading>()
+        .await
+        .map_err(|error| cdp_error("browser could not track loading stops", error))?;
+    let mut lifecycle = page
+        .event_listener::<EventLifecycleEvent>()
+        .await
+        .map_err(|error| cdp_error("browser could not track lifecycle events", error))?;
+    let mut within_document = page
+        .event_listener::<EventNavigatedWithinDocument>()
+        .await
+        .map_err(|error| cdp_error("browser could not track same-document navigation", error))?;
+
+    // The main frame id is stable for a Page target. If it is temporarily unavailable,
+    // frame events still provide a conservative best-effort signal.
+    let main_frame = Arc::new(Mutex::new(
+        tokio::time::timeout(Duration::from_secs(1), page.mainframe())
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .flatten(),
+    ));
+
+    Ok(tokio::spawn(async move {
+        let is_main = |frame_id: &FrameId| {
+            main_frame
+                .lock()
+                .map(|main| main.as_ref().map(|main| main == frame_id).unwrap_or(true))
+                .unwrap_or(true)
+        };
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                event = started.next() => {
+                    let Some(event) = event else { break };
+                    if is_main(&event.frame_id) {
+                        navigation_started(
+                            &navigation,
+                            event.url.clone(),
+                            event.loader_id.clone(),
+                        );
+                    }
+                }
+                event = navigated.next() => {
+                    let Some(event) = event else { break };
+                    if event.frame.parent_id.is_none() || is_main(&event.frame.id) {
+                        if event.frame.parent_id.is_none() {
+                            if let Ok(mut main) = main_frame.lock() {
+                                *main = Some(event.frame.id.clone());
+                            }
+                        }
+                        navigation_committed(
+                            &navigation,
+                            event.frame.url.clone(),
+                            event.frame.loader_id.clone(),
+                        );
+                    }
+                }
+                event = loading.next() => {
+                    let Some(event) = event else { break };
+                    if is_main(&event.frame_id) {
+                        navigation_loading(&navigation);
+                    }
+                }
+                event = stopped.next() => {
+                    let Some(event) = event else { break };
+                    if is_main(&event.frame_id) {
+                        navigation_finished(&navigation);
+                    }
+                }
+                event = lifecycle.next() => {
+                    let Some(event) = event else { break };
+                    let loader_matches = navigation
+                        .lock()
+                        .map(|current| {
+                            current.loader_id.as_ref()
+                                .map(|loader| loader == &event.loader_id)
+                                .unwrap_or(true)
+                        })
+                        .unwrap_or(true);
+                    if event.name == "load" && loader_matches && is_main(&event.frame_id) {
+                        navigation_load_finished(&navigation, &event.loader_id);
+                    }
+                }
+                event = within_document.next() => {
+                    let Some(event) = event else { break };
+                    if is_main(&event.frame_id) {
+                        navigation_same_document(&navigation, event.url.clone());
                     }
                 }
             }
@@ -661,12 +1802,20 @@ pub struct ChromiumSession {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     cancel: CancellationToken,
     closed: AtomicBool,
-    viewport: ViewportSpec,
+    viewport: Arc<Mutex<ViewportSpec>>,
     timeout_ms: u64,
     blocked: BlockedSlot,
+    events: EventSlot,
 }
 
 impl ChromiumSession {
+    fn stored_viewport(&self) -> ViewportSpec {
+        self.viewport
+            .lock()
+            .map(|viewport| *viewport)
+            .unwrap_or_default()
+    }
+
     /// THE CLOSE (TS `render.ts:176-177`): idempotent, best-effort, never panics — cancel
     /// the pumps, dispose the context (which reaps the page), release the pool slot.
     async fn close_inner(&self) {
@@ -707,6 +1856,15 @@ impl ChromiumSession {
     pub fn blocked_navigation(&self) -> Option<String> {
         self.blocked.lock().ok().and_then(|blocked| blocked.clone())
     }
+
+    /// Dialog and popup news recorded while this capture session was open.
+    #[must_use]
+    pub fn operation_events(&self) -> OperationEvents {
+        self.events
+            .lock()
+            .map(|events| events.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl BrowserSession for ChromiumSession {
@@ -727,14 +1885,14 @@ impl BrowserSession for ChromiumSession {
             // rung picks the device pixel ratio; the metrics are re-applied per capture so
             // consecutive rungs cannot leak one another's DPR.
             let dpr = match scale {
-                CaptureScale::Device => self.viewport.device_scale_factor,
+                CaptureScale::Device => self.stored_viewport().device_scale_factor,
                 CaptureScale::Css => 1.0,
             };
 
             self.page
                 .execute(device_metrics(
-                    self.viewport.width,
-                    self.viewport.height,
+                    self.stored_viewport().width,
+                    self.stored_viewport().height,
                     dpr,
                 ))
                 .await
@@ -773,6 +1931,18 @@ impl BrowserSession for ChromiumSession {
                 .screenshot(builder.build())
                 .await
                 .map_err(|error| cdp_error("screenshot could not capture the page", error))?;
+
+            // Capture scale is temporary. Restore the cached device metrics so a CSS-scale rung
+            // cannot leave the live viewport at DPR 1 or make the next planning read stale.
+            let viewport = self.stored_viewport();
+            let _ = self
+                .page
+                .execute(device_metrics(
+                    viewport.width,
+                    viewport.height,
+                    viewport.device_scale_factor,
+                ))
+                .await;
 
             Ok(CapturedImage {
                 data,
@@ -886,18 +2056,26 @@ impl BrowserSession for ChromiumSession {
         height: u32,
     ) -> futures_util::future::BoxFuture<'_, Result<(), EngineError>> {
         async move {
+            let mut viewport = self.stored_viewport();
+            viewport.width = width;
+            viewport.height = height;
             self.page
-                .execute(device_metrics(
-                    width,
-                    height,
-                    self.viewport.device_scale_factor,
-                ))
+                .execute(device_metrics(width, height, viewport.device_scale_factor))
                 .await
                 .map_err(|error| cdp_error("screenshot could not resize the viewport", error))?;
+            if let Ok(mut current) = self.viewport.lock() {
+                *current = viewport;
+            }
 
             Ok(())
         }
         .boxed()
+    }
+
+    fn current_viewport(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<ViewportSpec, EngineError>> {
+        async move { Ok(self.stored_viewport()) }.boxed()
     }
 
     fn scroll_to(
@@ -914,6 +2092,53 @@ impl BrowserSession for ChromiumSession {
                 .map_err(|error| cdp_error("screenshot could not scroll the page", error))?;
 
             Ok(())
+        }
+        .boxed()
+    }
+
+    fn scroll_offset(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<(f64, f64), EngineError>> {
+        async move {
+            read_scroll_offset(
+                &self.page,
+                "screenshot could not read the page scroll offset",
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn snapshot(
+        &self,
+        spec: &SnapshotSpec,
+    ) -> futures_util::future::BoxFuture<'_, Result<SnapshotPage, EngineError>> {
+        let spec = spec.clone();
+        let timeout_ms = self.timeout_ms;
+
+        async move {
+            snapshot_result(&self.page, &spec, timeout_ms)
+                .await
+                .map_err(|failure| {
+                    session_failure("browser snapshot", spec.selector.as_deref(), failure)
+                })
+        }
+        .boxed()
+    }
+
+    fn scroll(
+        &self,
+        spec: &ScrollSpec,
+    ) -> futures_util::future::BoxFuture<'_, Result<ScrollReport, EngineError>> {
+        let spec = spec.clone();
+        let timeout_ms = self.timeout_ms;
+
+        async move {
+            scroll_result(&self.page, &spec, timeout_ms)
+                .await
+                .map_err(|failure| {
+                    session_failure("browser scroll", spec.selector.as_deref(), failure)
+                })
         }
         .boxed()
     }
@@ -1169,11 +2394,22 @@ async fn build_session(
     ))));
 
     let blocked: BlockedSlot = Arc::new(Mutex::new(None));
+    let events: EventSlot = Arc::new(Mutex::new(OperationEvents::default()));
+    let dialog_policy: DialogPolicySlot = Arc::new(Mutex::new(DialogPolicy::Dismiss));
+    let internal_page_swap = Arc::new(AtomicBool::new(false));
     let keep = Arc::new(Mutex::new(page.target_id().inner().as_str().to_string()));
 
     let gate_task = install_gate(&page, gate, Arc::clone(&blocked), cancel.clone()).await?;
-    let dialog_task = install_dialog_dismissal(&page, cancel.clone()).await?;
-    let popup_task = install_popup_closer(Arc::clone(browser), keep, cancel.clone()).await?;
+    let dialog_task =
+        install_dialog_dismissal(&page, cancel.clone(), Arc::clone(&events), dialog_policy).await?;
+    let popup_task = install_popup_closer(
+        Arc::clone(browser),
+        keep,
+        cancel.clone(),
+        Arc::clone(&events),
+        internal_page_swap,
+    )
+    .await?;
 
     apply_viewport(&page, &request.viewport).await?;
     apply_color_scheme(&page, request.color_scheme).await?;
@@ -1221,9 +2457,10 @@ async fn build_session(
         tasks: Mutex::new(tasks),
         cancel: cancel.clone(),
         closed: AtomicBool::new(false),
-        viewport: request.viewport,
+        viewport: Arc::new(Mutex::new(request.viewport)),
         timeout_ms: request.timeout_ms,
         blocked,
+        events,
     })
 }
 
@@ -1252,38 +2489,321 @@ enum OwnedSource {
     Url,
 }
 
-/// One instance's handle: context + the CURRENT page (a moving target — the html swap
-/// replaces it) + the scope state + the per-op refusal window.
-pub struct ChromiumInstanceHandle {
+/// Per-page CDP state shared by a selection adapter and the instance ledger. The browser and
+/// browser context are owned by [`ChromiumInstanceCore`], so every page shares cookies and the
+/// same SSRF/file-gate posture while retaining independent operation/navigation state.
+struct ChromiumPageParts {
+    id: String,
+    page: Arc<Mutex<Page>>,
+    scope: Arc<Mutex<GateScope>>,
+    gate: GateSlot,
+    blocked: BlockedSlot,
+    events: EventSlot,
+    dialog_policy: DialogPolicySlot,
+    navigation: NavigationSlot,
+    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    viewport: Arc<Mutex<ViewportSpec>>,
+    keep: Arc<Mutex<String>>,
+    /// Latest S10 new-document initializer for this stable page; replacement loads remove the old
+    /// identifier before registering the new script.
+    state_script: Mutex<Option<ScriptIdentifier>>,
+    closed: Arc<AtomicBool>,
+}
+
+/// One dedicated browser/context and its stable page ledger.
+struct ChromiumInstanceCore {
     browser: Arc<ChromiumBrowser>,
     context_id: BrowserContextId,
-    page: Mutex<Page>,
-    scope: Mutex<GateScope>,
-    gate: GateSlot,
     safe_gate: Arc<RequestGate>,
     posture: GatePosture,
-    file_gates: Mutex<HashMap<String, Arc<RequestGate>>>,
-    blocked: BlockedSlot,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    file_gates: Arc<Mutex<HashMap<String, Arc<RequestGate>>>>,
+    pages: PageRegistry<ChromiumPageParts>,
+    popup_posture: Mutex<PopupPosture>,
+    popup_opened: Mutex<Vec<PopupOpened>>,
+    active_events: Mutex<Option<EventSlot>>,
+    internal_page_swap: Arc<AtomicBool>,
+    /// Targets created by the engine itself (HTML swaps and explicit open_page), never popups.
+    internal_targets: Mutex<HashSet<String>>,
+    /// S8 rings are shared by every selection adapter and page in this one instance.
+    observability: Arc<BrowserObservability>,
+    /// Latest S10 initializer source, installed into pages opened after a load as well as pages
+    /// already live at load time.
+    origin_script: Mutex<Option<String>>,
     cancel: CancellationToken,
     closed: AtomicBool,
-    keep: Arc<Mutex<String>>,
-    /// The launch geometry (W4): the capture rungs re-apply the device metrics against
-    /// it, because the instance page never re-reads a viewport from a request.
-    viewport: ViewportSpec,
-    /// The launch op timeout (W4): the ceiling the instance page's `settle` bounds its
-    /// waits with (the interaction verbs take their own per-call ceiling).
+    remote_filesystem: bool,
     timeout_ms: u64,
 }
 
+impl ChromiumInstanceCore {
+    /// Best-effort page teardown without disposing the shared context.
+    async fn close_parts(&self, parts: Arc<ChromiumPageParts>) {
+        parts.closed.store(true, Ordering::Release);
+        if let Ok(mut tasks) = parts.tasks.lock() {
+            for task in tasks.drain(..) {
+                task.abort();
+            }
+        }
+        let page = parts.page.lock().map(|page| page.clone()).ok();
+        if let Some(page) = page {
+            let _ = tokio::time::timeout(Duration::from_secs(5), page.close()).await;
+        }
+    }
+
+    /// Close every page, then the one context and the one dedicated browser owned by the instance.
+    async fn close_instance(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.cancel.cancel();
+        for parts in self.pages.clear() {
+            self.close_parts(parts).await;
+        }
+        let context_id = self.context_id.clone();
+        let _ = self
+            .browser
+            .with_browser(|browser| {
+                async move { browser.dispose_browser_context(context_id).await }.boxed()
+            })
+            .await;
+        Arc::clone(&self.browser).close_quiet().await;
+    }
+
+    /// Remove one stable page and apply primary promotion/last-close semantics atomically in the
+    /// identity ledger before performing best-effort CDP teardown.
+    async fn close_page(&self, page_id: &str) -> Result<PageCloseOutcome, EngineError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(EngineError::new("browser instance is closed."));
+        }
+        let removal = self
+            .pages
+            .remove(page_id)
+            .map_err(PageLookupError::into_engine_error)?;
+        self.close_parts(Arc::clone(&removal.removed)).await;
+        if removal.instance_closed {
+            self.close_instance().await;
+        }
+        Ok(PageCloseOutcome {
+            page_id: removal.page_id,
+            primary_page_id: removal.primary_page_id,
+            instance_closed: removal.instance_closed,
+        })
+    }
+}
+
+/// One instance's handle: context + the CURRENT page (a moving target — the html swap
+/// replaces it) + the scope state + the per-op refusal window.
+pub struct ChromiumInstanceHandle {
+    core: Arc<ChromiumInstanceCore>,
+    parts: Arc<ChromiumPageParts>,
+    page_id: String,
+    root: bool,
+    browser: Arc<ChromiumBrowser>,
+    context_id: BrowserContextId,
+    page: Arc<Mutex<Page>>,
+    scope: Arc<Mutex<GateScope>>,
+    gate: GateSlot,
+    safe_gate: Arc<RequestGate>,
+    posture: GatePosture,
+    file_gates: Arc<Mutex<HashMap<String, Arc<RequestGate>>>>,
+    blocked: BlockedSlot,
+    events: EventSlot,
+    dialog_policy: DialogPolicySlot,
+    navigation: NavigationSlot,
+    internal_page_swap: Arc<AtomicBool>,
+    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    cancel: CancellationToken,
+    closed: Arc<AtomicBool>,
+    keep: Arc<Mutex<String>>,
+    /// The current geometry (W4/S6): capture rungs re-apply it and live resize updates it.
+    viewport: Arc<Mutex<ViewportSpec>>,
+    /// The launch op timeout (W4): the ceiling the instance page's `settle` bounds its
+    /// waits with (the interaction verbs take their own per-call ceiling).
+    timeout_ms: u64,
+    /// A connected remote browser owns a different filesystem namespace; local upload paths
+    /// must never be silently reinterpreted there.
+    remote_filesystem: bool,
+}
+
 impl ChromiumInstanceHandle {
+    fn stored_viewport(&self) -> ViewportSpec {
+        self.viewport
+            .lock()
+            .map(|viewport| *viewport)
+            .unwrap_or_default()
+    }
+
+    /// Build a selection adapter over an existing ledger entry. All fields are Arc clones of the
+    /// same per-page state, so capture/interaction/history callers cannot diverge from the list.
+    fn from_parts(
+        core: Arc<ChromiumInstanceCore>,
+        parts: Arc<ChromiumPageParts>,
+        root: bool,
+    ) -> Self {
+        Self {
+            page_id: parts.id.clone(),
+            browser: Arc::clone(&core.browser),
+            context_id: core.context_id.clone(),
+            page: Arc::clone(&parts.page),
+            scope: Arc::clone(&parts.scope),
+            gate: Arc::clone(&parts.gate),
+            safe_gate: Arc::clone(&core.safe_gate),
+            posture: core.posture.clone(),
+            file_gates: Arc::clone(&core.file_gates),
+            blocked: Arc::clone(&parts.blocked),
+            events: Arc::clone(&parts.events),
+            dialog_policy: Arc::clone(&parts.dialog_policy),
+            navigation: Arc::clone(&parts.navigation),
+            internal_page_swap: Arc::clone(&core.internal_page_swap),
+            tasks: Arc::clone(&parts.tasks),
+            cancel: core.cancel.clone(),
+            closed: Arc::clone(&parts.closed),
+            keep: Arc::clone(&parts.keep),
+            viewport: Arc::clone(&parts.viewport),
+            timeout_ms: core.timeout_ms,
+            remote_filesystem: core.remote_filesystem,
+            core,
+            parts,
+            root,
+        }
+    }
+
     /// THE PER-OP WINDOW (TS `beginOp`): every verb clears the refusal window when it
     /// starts, so a subresource refused during an earlier call is never blamed on a later
     /// one; `blocked_navigation()` is what the registry reads AFTER the verb resolves.
     fn begin_op(&self) {
+        if let Ok(mut opened) = self.core.popup_opened.lock() {
+            opened.clear();
+        }
+        if let Ok(mut active) = self.core.active_events.lock() {
+            *active = Some(Arc::clone(&self.events));
+        }
         if let Ok(mut blocked) = self.blocked.lock() {
             *blocked = None;
         }
+        if let Ok(mut events) = self.events.lock() {
+            *events = OperationEvents::default();
+        }
+        if let Ok(mut policy) = self.dialog_policy.lock() {
+            *policy = DialogPolicy::Dismiss;
+        }
+        reset_navigation(&self.navigation);
+    }
+
+    /// Shared explicit/focused typing leg. The optional selector preserves old `type_into`
+    /// behavior; `None` deliberately performs no focus or scroll operation.
+    async fn type_text_inner(
+        &self,
+        selector: Option<String>,
+        text: String,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<(), InteractionFailure> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        self.begin_op();
+        if let Ok(mut policy) = self.dialog_policy.lock() {
+            *policy = dialog;
+        }
+        if deadline.is_expired() {
+            return Err(deadline.interaction_timeout());
+        }
+
+        let page = self.live_page().map_err(InteractionFailure::Other)?;
+        if let Some(selector) = selector.as_deref() {
+            focus_and_wait(&page, selector, &deadline, true).await?;
+        }
+        let plan = text_event_plan(&text).map_err(InteractionFailure::Other)?;
+        within_deadline(&deadline, dispatch_key_plan(&page, &plan)).await?
+    }
+
+    /// Dispatch one history operation on this page's own joint session history. The existing
+    /// Fetch gate remains installed, so file and same-origin restrictions are not bypassed.
+    async fn history_action(
+        &self,
+        action: super::history::HistoryAction,
+        timeout_ms: u64,
+    ) -> Result<(), EngineError> {
+        self.begin_op();
+        let page = self.live_page()?;
+        match action {
+            super::history::HistoryAction::Back | super::history::HistoryAction::Forward => {
+                let history = page
+                    .execute(GetNavigationHistoryParams::default())
+                    .await
+                    .map_err(|error| cdp_error("browser could not read the page history", error))?
+                    .result;
+                let forward = action == super::history::HistoryAction::Forward;
+                let target_index = if forward {
+                    history.current_index.checked_add(1)
+                } else {
+                    history.current_index.checked_sub(1)
+                };
+                let target_index = target_index.and_then(|index| usize::try_from(index).ok());
+                let entry = target_index
+                    .and_then(|index| history.entries.get(index))
+                    .ok_or_else(|| {
+                        EngineError::new(format!(
+                            "browser page \"{}\" has no {} history.",
+                            self.page_id,
+                            if forward { "forward" } else { "back" }
+                        ))
+                    })?;
+                let entry_id = entry.id;
+                let target_url = entry.url.clone();
+                if let Ok(mut current) = self.navigation.lock() {
+                    current.state.pending = true;
+                    current.state.committed = false;
+                    current.state.url = Some(target_url);
+                }
+                page.execute(NavigateToHistoryEntryParams::new(entry_id))
+                    .await
+                    .map_err(|error| {
+                        cdp_error("browser could not perform the history operation", error)
+                    })?;
+            }
+            super::history::HistoryAction::Reload => {
+                // Reload is a CDP command rather than a JavaScript evaluation: the execution
+                // context may be destroyed as the old document unloads.
+                let url = page
+                    .url()
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "about:blank".to_string());
+                if let Ok(mut current) = self.navigation.lock() {
+                    current.state.pending = true;
+                    current.state.committed = false;
+                    current.state.url = Some(url);
+                }
+                page.execute(ReloadParams::default())
+                    .await
+                    .map_err(|error| cdp_error("browser could not reload the page", error))?;
+            }
+        }
+        self.wait_for_navigation(Duration::from_millis(timeout_ms))
+            .await;
+        let navigation = navigation_snapshot(&self.navigation);
+        if navigation.pending {
+            // The bounded wait expired mid-unload. Do not read or mark the old document as the
+            // settled result; the registry will emit its truthful `navigating` receipt.
+            return Ok(());
+        }
+        let url = page
+            .url()
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "about:blank".to_string());
+        if navigation.committed {
+            navigation_explicitly_finished(&self.navigation, url);
+        } else if let Ok(mut current) = self.navigation.lock() {
+            // No commit was observed. Keep the receipt conservative instead of inventing a
+            // settled title/url from a document that may still be unloading.
+            current.state.pending = true;
+            current.state.committed = false;
+            current.state.url = Some(url);
+        }
+        Ok(())
     }
 
     /// The recorded refusal, if the current operation has one.
@@ -1340,44 +2860,161 @@ impl ChromiumInstanceHandle {
 
     /// The current page, or the "no live page" sentence (TS `livePage`).
     fn live_page(&self) -> Result<Page, EngineError> {
+        if self.closed.load(Ordering::Acquire) || self.core.closed.load(Ordering::Acquire) {
+            return Err(EngineError::new(
+                "browser has no live page: this instance is no longer open.",
+            ));
+        }
         self.page.lock().map(|page| page.clone()).map_err(|_| {
             EngineError::new("browser has no live page: this instance is no longer open.")
         })
     }
 
-    /// page → context → browser, each best-effort (TS `closeQuietly`).
+    /// page → context → browser, each best-effort (TS `closeQuietly`). The core owns the
+    /// context-wide teardown so a selection adapter cannot accidentally close only its page when
+    /// the registry kills the instance.
     async fn close_inner(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
+        self.core.close_instance().await;
+    }
+}
+
+/// Replace one page's S10 initializer and apply it to the current document. The same CDP script is
+/// retained for subsequent navigations; `runImmediately` stays false so this explicit evaluation
+/// is the only current-document pass.
+async fn install_origin_initializer(
+    page: &Page,
+    parts: &ChromiumPageParts,
+    source: Option<&str>,
+) -> Result<bool, EngineError> {
+    let previous = parts
+        .state_script
+        .lock()
+        .map(|mut slot| slot.take())
+        .unwrap_or(None);
+    if let Some(identifier) = previous {
+        let _ = page
+            .execute(RemoveScriptToEvaluateOnNewDocumentParams::new(identifier))
+            .await;
+    }
+    let Some(source) = source else {
+        return Ok(false);
+    };
+    let response = page
+        .execute(AddScriptToEvaluateOnNewDocumentParams::new(
+            source.to_string(),
+        ))
+        .await
+        .map_err(|_| {
+            EngineError::new("browser could not register the storage-state initializer.")
+        })?;
+    let identifier = response.result.identifier;
+    parts
+        .state_script
+        .lock()
+        .map(|mut slot| *slot = Some(identifier))
+        .map_err(|_| EngineError::new("browser page state is poisoned."))?;
+    let applied = page
+        .evaluate(source.to_string())
+        .await
+        .map_err(|_| EngineError::new("browser could not apply storage state to the live page."))?
+        .value()
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(applied)
+}
+
+/// Create and wire one page in an existing instance context. The opener's scope and viewport are
+/// inherited; all pages use the same safe/file gate cache and browser context.
+async fn create_instance_page(
+    core: &Arc<ChromiumInstanceCore>,
+    page: Page,
+    opener: Option<Arc<ChromiumPageParts>>,
+) -> Result<(String, Arc<ChromiumPageParts>), EngineError> {
+    let scope = opener
+        .as_ref()
+        .and_then(|parts| parts.scope.lock().ok().map(|scope| scope.clone()))
+        .unwrap_or(GateScope::Url);
+    let gate = opener
+        .as_ref()
+        .and_then(|parts| parts.gate.lock().ok().map(|gate| Arc::clone(&gate)))
+        .unwrap_or_else(|| Arc::clone(&core.safe_gate));
+    let viewport = opener
+        .as_ref()
+        .and_then(|parts| parts.viewport.lock().ok().map(|viewport| *viewport))
+        .unwrap_or_default();
+    let target = page.target_id().inner().as_str().to_string();
+    let (page_id, parts) = core.pages.insert_with(|page_id| ChromiumPageParts {
+        id: page_id,
+        page: Arc::new(Mutex::new(page.clone())),
+        scope: Arc::new(Mutex::new(scope)),
+        gate: Arc::new(Mutex::new(gate)),
+        blocked: Arc::new(Mutex::new(None)),
+        events: Arc::new(Mutex::new(OperationEvents::default())),
+        dialog_policy: Arc::new(Mutex::new(DialogPolicy::Dismiss)),
+        navigation: Arc::new(Mutex::new(NavigationStateData::default())),
+        tasks: Arc::new(Mutex::new(Vec::new())),
+        viewport: Arc::new(Mutex::new(viewport)),
+        keep: Arc::new(Mutex::new(target)),
+        state_script: Mutex::new(None),
+        closed: Arc::new(AtomicBool::new(false)),
+    })?;
+
+    let setup = async {
+        let gate_task = install_gate(
+            &page,
+            Arc::clone(&parts.gate),
+            Arc::clone(&parts.blocked),
+            core.cancel.clone(),
+        )
+        .await?;
+        let dialog_task = install_dialog_dismissal(
+            &page,
+            core.cancel.clone(),
+            Arc::clone(&parts.events),
+            Arc::clone(&parts.dialog_policy),
+        )
+        .await?;
+        let navigation_task =
+            install_navigation_tracker(&page, core.cancel.clone(), Arc::clone(&parts.navigation))
+                .await?;
+        let observability_task = install_observability(
+            &page,
+            page_id.clone(),
+            Arc::clone(&core.observability),
+            core.cancel.clone(),
+        )
+        .await;
+        let mut setup_tasks = vec![gate_task, dialog_task, navigation_task];
+        if let Some(task) = observability_task {
+            setup_tasks.push(task);
         }
+        if let Ok(mut tasks) = parts.tasks.lock() {
+            *tasks = setup_tasks;
+        }
+        let origin_source = core
+            .origin_script
+            .lock()
+            .map(|source| source.clone())
+            .unwrap_or(None);
+        install_origin_initializer(&page, &parts, origin_source.as_deref()).await?;
+        apply_viewport(&page, &viewport).await?;
+        apply_color_scheme(&page, ColorScheme::Light).await?;
+        Ok(())
+    }
+    .await;
 
-        self.cancel.cancel();
-
-        if let Ok(mut tasks) = self.tasks.lock() {
+    if let Err(error) = setup {
+        if let Ok(mut tasks) = parts.tasks.lock() {
             for task in tasks.drain(..) {
                 task.abort();
             }
         }
-
-        let page = self.page.lock().map(|page| page.clone()).ok();
-
-        if let Some(page) = page {
-            let _ = tokio::time::timeout(Duration::from_secs(5), page.close()).await;
-        }
-
-        let context_id = self.context_id.clone();
-
-        let _ = self
-            .browser
-            .with_browser(|browser| {
-                async move { browser.dispose_browser_context(context_id).await }.boxed()
-            })
-            .await;
-
-        // The instance owns its browser: close it (the Handler task ends with it).
-        let browser = Arc::clone(&self.browser);
-        browser.close_quiet().await;
+        let _ = core.pages.remove(&page_id);
+        parts.closed.store(true, Ordering::Release);
+        let _ = tokio::time::timeout(Duration::from_secs(5), page.close()).await;
+        return Err(error);
     }
+    Ok((page_id, parts))
 }
 
 impl InstanceHandle for ChromiumInstanceHandle {
@@ -1416,7 +3053,10 @@ impl InstanceHandle for ChromiumInstanceHandle {
                     }
                     None => error,
                 }
-            })
+            })?;
+
+            navigation_explicitly_finished(&self.navigation, url);
+            Ok(())
         }
         .boxed()
     }
@@ -1447,6 +3087,9 @@ impl InstanceHandle for ChromiumInstanceHandle {
                     // context (the PNA workaround), adopted after `set_content`; on failure
                     // the instance stays on its previous document.
                     let previous = self.live_page()?;
+                    // The browser-wide popup pump must not mistake this intentional fresh
+                    // target for a popup while `set_content` is being prepared.
+                    let _swap_guard = InternalPageSwapGuard::new(Arc::clone(&self.internal_page_swap));
 
                     let fresh = self
                         .browser
@@ -1479,12 +3122,70 @@ impl InstanceHandle for ChromiumInstanceHandle {
                         })
                         .await?;
 
+                    if let Ok(mut targets) = self.core.internal_targets.lock() {
+                        targets.insert(fresh.target_id().inner().as_str().to_string());
+                    }
+
                     let document = match base_url {
                         Some(base_url) => inject_base_href(&html, &base_url),
                         None => html.clone(),
                     };
 
+                    let dialog_task = install_dialog_dismissal(
+                        &fresh,
+                        self.cancel.clone(),
+                        Arc::clone(&self.events),
+                        Arc::clone(&self.dialog_policy),
+                    )
+                    .await?;
+                    let navigation_task = install_navigation_tracker(
+                        &fresh,
+                        self.cancel.clone(),
+                        Arc::clone(&self.navigation),
+                    )
+                    .await?;
+                    // The fresh target must inherit the same request gate as the page it
+                    // replaces; otherwise an HTML navigation could bypass the file/URL policy.
+                    let gate_task = install_gate(
+                        &fresh,
+                        Arc::clone(&self.gate),
+                        Arc::clone(&self.blocked),
+                        self.cancel.clone(),
+                    )
+                    .await?;
+                    let observability_task = install_observability(
+                        &fresh,
+                        self.page_id.clone(),
+                        Arc::clone(&self.core.observability),
+                        self.cancel.clone(),
+                    )
+                    .await;
+                    let origin_source = self
+                        .core
+                        .origin_script
+                        .lock()
+                        .map(|source| source.clone())
+                        .unwrap_or(None);
+                    if let Err(error) =
+                        install_origin_initializer(&fresh, &self.parts, origin_source.as_deref()).await
+                    {
+                        dialog_task.abort();
+                        navigation_task.abort();
+                        gate_task.abort();
+                        if let Some(task) = observability_task.as_ref() {
+                            task.abort();
+                        }
+                        let _ = tokio::time::timeout(Duration::from_secs(5), fresh.close()).await;
+                        return Err(error);
+                    }
+
                     if let Err(error) = fresh.set_content(document).await {
+                        dialog_task.abort();
+                        navigation_task.abort();
+                        gate_task.abort();
+                        if let Some(task) = observability_task.as_ref() {
+                            task.abort();
+                        }
                         let _ = tokio::time::timeout(Duration::from_secs(5), fresh.close()).await;
 
                         return Err(cdp_error(
@@ -1493,15 +3194,20 @@ impl InstanceHandle for ChromiumInstanceHandle {
                         ));
                     }
 
-                    let dialog_task =
-                        install_dialog_dismissal(&fresh, self.cancel.clone()).await?;
-
                     if let Ok(mut tasks) = self.tasks.lock() {
+                        tasks.push(gate_task);
                         tasks.push(dialog_task);
+                        tasks.push(navigation_task);
+                        if let Some(task) = observability_task {
+                            tasks.push(task);
+                        }
                     }
 
                     let target = fresh.target_id().inner().as_str().to_string();
 
+                    // Keep the ledger's page cell authoritative for selection adapters and S10
+                    // context-wide reads after the intentional HTML fresh-page swap.
+                    *self.parts.page.lock().expect("page parts") = fresh.clone();
                     *self.page.lock().expect("page") = fresh;
                     *self.keep.lock().expect("keep") = target;
 
@@ -1522,10 +3228,11 @@ impl InstanceHandle for ChromiumInstanceHandle {
                     self.sync_gate();
 
                     let page = self.live_page()?;
+                    let url = file_url_of(&path);
 
                     navigate_and_wait(
                         &page,
-                        &file_url_of(&path),
+                        &url,
                         WaitUntil::Load,
                         Duration::from_millis(timeout_ms),
                         &self.cancel,
@@ -1539,6 +3246,7 @@ impl InstanceHandle for ChromiumInstanceHandle {
                             None => error,
                         }
                     })?;
+                    navigation_explicitly_finished(&self.navigation, url);
                 }
                 OwnedSource::Url => {
                     // The URL door stays `navigate` (TS `:2861-2870`); a source call with a
@@ -1580,6 +3288,233 @@ impl InstanceHandle for ChromiumInstanceHandle {
         self.blocked_now()
     }
 
+    fn operation_events(&self) -> OperationEvents {
+        self.events
+            .lock()
+            .map(|events| events.clone())
+            .unwrap_or_default()
+    }
+
+    fn navigation_state(&self) -> NavigationState {
+        navigation_snapshot(&self.navigation)
+    }
+
+    fn drain_logs(
+        &self,
+        kind: LogKind,
+        max_bytes: Option<usize>,
+    ) -> futures_util::future::BoxFuture<'_, Result<BrowserLogReceipt, EngineError>> {
+        futures_util::future::ready(self.core.observability.drain(kind, max_bytes)).boxed()
+    }
+
+    fn save_state(
+        &self,
+        path: &std::path::Path,
+    ) -> futures_util::future::BoxFuture<'_, Result<BrowserStateSaveReceipt, EngineError>> {
+        let path = path.to_path_buf();
+        async move {
+            // Browser-endpoint Storage commands see every cookie in THIS incognito context, not
+            // merely cookies applicable to the selected page's current URL.
+            let mut cookies = self
+                .browser
+                .with_browser(|browser| {
+                    let context_id = self.context_id.clone();
+                    async move {
+                        browser
+                            .execute(
+                                StorageGetCookiesParams::builder()
+                                    .browser_context_id(context_id)
+                                    .build(),
+                            )
+                            .await
+                            .map(|response| cookies_from_cdp(response.result.cookies))
+                            .map_err(|_| {
+                                EngineError::new("browser could not read context cookies.")
+                            })
+                    }
+                    .boxed()
+                })
+                .await?;
+            cookies.sort_by(|left, right| {
+                (&left.domain, &left.path, &left.name).cmp(&(
+                    &right.domain,
+                    &right.path,
+                    &right.name,
+                ))
+            });
+            let mut state = BrowserStorageState {
+                cookies,
+                origins: Vec::new(),
+            };
+            let mut pages_read = 0;
+            let mut pages_skipped = 0;
+            let mut file_pages_skipped = 0;
+
+            for (_, parts) in self.core.pages.entries() {
+                let page = match parts.page.lock() {
+                    Ok(page) => page.clone(),
+                    Err(_) => {
+                        pages_skipped += 1;
+                        continue;
+                    }
+                };
+                let Ok(Some(url)) = page.url().await else {
+                    pages_skipped += 1;
+                    continue;
+                };
+                let Some(origin) = storage_origin_for_url(&url) else {
+                    // file://, about:, data:, and other unsupported origins are honestly counted
+                    // as skipped; their localStorage is never guessed or stringified.
+                    pages_skipped += 1;
+                    if reqwest::Url::parse(&url)
+                        .map(|parsed| parsed.scheme() == "file")
+                        .unwrap_or(false)
+                    {
+                        file_pages_skipped += 1;
+                    }
+                    continue;
+                };
+                let Ok(result) = page.evaluate(LOCAL_STORAGE_READ_SCRIPT.to_string()).await else {
+                    pages_skipped += 1;
+                    continue;
+                };
+                let entries =
+                    match parse_local_storage_read(result.value().cloned().unwrap_or(Value::Null))?
+                    {
+                        Some(entries) => entries,
+                        None => {
+                            pages_skipped += 1;
+                            continue;
+                        }
+                    };
+                pages_read += 1;
+                if !state.origins.iter().any(|owned| owned.origin == origin) {
+                    state.origins.push(StateOrigin {
+                        origin,
+                        local_storage: entries,
+                    });
+                }
+            }
+
+            state
+                .origins
+                .sort_by(|left, right| left.origin.cmp(&right.origin));
+            write_storage_state(&path, &state)?;
+            Ok(BrowserStateSaveReceipt {
+                path,
+                cookie_count: state.cookies.len(),
+                origin_count: state.origins.len(),
+                local_storage_count: state.local_storage_count(),
+                pages_read,
+                pages_skipped,
+                file_pages_skipped,
+            })
+        }
+        .boxed()
+    }
+
+    fn load_state(
+        &self,
+        path: &std::path::Path,
+    ) -> futures_util::future::BoxFuture<'_, Result<BrowserStateLoadReceipt, EngineError>> {
+        let path = path.to_path_buf();
+        async move {
+            // Parse and validate the entire bounded document BEFORE mutating the live context.
+            let state = read_storage_state(&path)?;
+            let parameters = cookies_to_cdp(&state.cookies)?;
+            let origin_script = if state.origins.is_empty() {
+                None
+            } else {
+                Some(storage_initialization_script(&state)?)
+            };
+
+            self.browser
+                .with_browser(|browser| {
+                    let context_id = self.context_id.clone();
+                    async move {
+                        browser
+                            .execute(
+                                StorageClearCookiesParams::builder()
+                                    .browser_context_id(context_id.clone())
+                                    .build(),
+                            )
+                            .await
+                            .map_err(|_| {
+                                EngineError::new("browser could not clear context cookies.")
+                            })?;
+                        if !parameters.is_empty() {
+                            let params = StorageSetCookiesParams::builder()
+                                .cookies(parameters)
+                                .browser_context_id(context_id)
+                                .build()
+                                .map_err(|_| {
+                                    EngineError::new("browser could not build context cookies.")
+                                })?;
+                            browser.execute(params).await.map_err(|_| {
+                                EngineError::new("browser could not import context cookies.")
+                            })?;
+                        }
+                        Ok(())
+                    }
+                    .boxed()
+                })
+                .await?;
+
+            // New pages created after this point install the same source in create_instance_page.
+            *self
+                .core
+                .origin_script
+                .lock()
+                .map_err(|_| EngineError::new("browser instance state is poisoned."))? =
+                origin_script.clone();
+            let mut pages_applied = 0;
+            for (_, parts) in self.core.pages.entries() {
+                let page = parts
+                    .page
+                    .lock()
+                    .map(|page| page.clone())
+                    .map_err(|_| EngineError::new("browser page state is poisoned."))?;
+                if install_origin_initializer(&page, &parts, origin_script.as_deref()).await? {
+                    pages_applied += 1;
+                }
+            }
+
+            Ok(BrowserStateLoadReceipt {
+                path,
+                cookie_count: state.cookies.len(),
+                origin_count: state.origins.len(),
+                local_storage_count: state.local_storage_count(),
+                pages_applied,
+            })
+        }
+        .boxed()
+    }
+
+    fn wait_for_navigation(&self, timeout: Duration) -> futures_util::future::BoxFuture<'_, ()> {
+        async move {
+            let deadline = std::time::Instant::now() + timeout;
+            // Give dialog/popup pumps a short bounded window even when no navigation is
+            // pending. This is event delivery only, not a substitute for lifecycle tracking.
+            let initial = EVENT_PUMP_SETTLE
+                .min(deadline.saturating_duration_since(std::time::Instant::now()));
+            tokio::time::sleep(initial).await;
+
+            // With no navigation at all, keep watching for the whole bounded window so a
+            // renderer-delayed navigation is not mistaken for an immediate receipt. Once a
+            // navigation has committed and finished loading, the receipt can return early.
+            while std::time::Instant::now() < deadline {
+                let state = navigation_snapshot(&self.navigation);
+                if state.committed && !state.pending {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                tokio::time::sleep(deadline.saturating_duration_since(now).min(NAVIGATION_POLL))
+                    .await;
+            }
+        }
+        .boxed()
+    }
+
     fn on_disconnect(&self, listener: DisconnectListener) {
         if let Ok(mut slot) = self.browser.disconnect.lock() {
             *slot = Some(listener);
@@ -1588,9 +3523,17 @@ impl InstanceHandle for ChromiumInstanceHandle {
 
     fn close(&self) -> futures_util::future::BoxFuture<'_, ()> {
         async move {
-            self.close_inner().await;
+            if self.root {
+                self.close_inner().await;
+            } else {
+                let _ = self.core.close_page(&self.page_id).await;
+            }
         }
         .boxed()
+    }
+
+    fn close_instance(&self) -> futures_util::future::BoxFuture<'_, ()> {
+        async move { self.core.close_instance().await }.boxed()
     }
 
     // -----------------------------------------------------------------------
@@ -1616,15 +3559,15 @@ impl InstanceHandle for ChromiumInstanceHandle {
             // metrics re-applied per capture so consecutive rungs cannot leak one
             // another's DPR (the launch geometry is the instance's context geometry).
             let dpr = match scale {
-                CaptureScale::Device => self.viewport.device_scale_factor,
+                CaptureScale::Device => self.stored_viewport().device_scale_factor,
                 CaptureScale::Css => 1.0,
             };
 
             let page = self.live_page()?;
 
             page.execute(device_metrics(
-                self.viewport.width,
-                self.viewport.height,
+                self.stored_viewport().width,
+                self.stored_viewport().height,
                 dpr,
             ))
             .await
@@ -1660,6 +3603,16 @@ impl InstanceHandle for ChromiumInstanceHandle {
                 .screenshot(builder.build())
                 .await
                 .map_err(|error| cdp_error("browser could not capture the instance page", error))?;
+
+            // Restore the actual emulated geometry after the temporary capture-scale rung.
+            let viewport = self.stored_viewport();
+            let _ = page
+                .execute(device_metrics(
+                    viewport.width,
+                    viewport.height,
+                    viewport.device_scale_factor,
+                ))
+                .await;
 
             Ok(CapturedImage {
                 data,
@@ -1778,15 +3731,84 @@ impl InstanceHandle for ChromiumInstanceHandle {
     ) -> futures_util::future::BoxFuture<'_, Result<(), EngineError>> {
         async move {
             let page = self.live_page()?;
+            let mut viewport = self.stored_viewport();
+            viewport.width = width;
+            viewport.height = height;
+            page.execute(device_metrics(width, height, viewport.device_scale_factor))
+                .await
+                .map_err(|error| cdp_error("browser could not resize the viewport", error))?;
+            if let Ok(mut current) = self.viewport.lock() {
+                *current = viewport;
+            }
 
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn current_viewport(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<ViewportSpec, EngineError>> {
+        async move {
+            // CDP emulation is authoritative for the emulated CSS viewport. The cached value is
+            // the fallback for a wedged renderer and keeps legacy band fallback restoration honest.
+            let page = self.live_page()?;
+            let result = page
+                .evaluate(
+                    "(() => ({ width: window.innerWidth, height: window.innerHeight, deviceScaleFactor: window.devicePixelRatio }))()",
+                )
+                .await;
+            if let Ok(result) = result
+                && let Some(value) = result.value()
+            {
+                let width = value.get("width").and_then(Value::as_f64);
+                let height = value.get("height").and_then(Value::as_f64);
+                let dpr = value
+                    .get("deviceScaleFactor")
+                    .and_then(Value::as_f64);
+                if let (Some(width), Some(height), Some(dpr)) = (width, height, dpr)
+                    && width.is_finite()
+                    && height.is_finite()
+                    && dpr.is_finite()
+                    && width > 0.0
+                    && height > 0.0
+                    && dpr > 0.0
+                {
+                    let actual = ViewportSpec {
+                        width: width.round().clamp(1.0, f64::from(u32::MAX)) as u32,
+                        height: height.round().clamp(1.0, f64::from(u32::MAX)) as u32,
+                        device_scale_factor: dpr,
+                    };
+                    if let Ok(mut current) = self.viewport.lock() {
+                        *current = actual;
+                    }
+                    return Ok(actual);
+                }
+            }
+            Ok(self.stored_viewport())
+        }
+        .boxed()
+    }
+
+    fn resize(
+        &self,
+        viewport: ViewportSpec,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), EngineError>> {
+        async move {
+            super::capture::viewport_within(&viewport).map_err(EngineError::new)?;
+            let page = self.live_page()?;
+            // No context recreation: only Emulation.setDeviceMetricsOverride changes, so cookies,
+            // history, forms and every other page in this context remain alive.
             page.execute(device_metrics(
-                width,
-                height,
-                self.viewport.device_scale_factor,
+                viewport.width,
+                viewport.height,
+                viewport.device_scale_factor,
             ))
             .await
             .map_err(|error| cdp_error("browser could not resize the viewport", error))?;
-
+            if let Ok(mut current) = self.viewport.lock() {
+                *current = viewport;
+            }
             Ok(())
         }
         .boxed()
@@ -1810,6 +3832,44 @@ impl InstanceHandle for ChromiumInstanceHandle {
         .boxed()
     }
 
+    fn scroll_offset(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<(f64, f64), EngineError>> {
+        async move {
+            let page = self.live_page()?;
+            read_scroll_offset(&page, "browser could not read the instance scroll offset").await
+        }
+        .boxed()
+    }
+
+    fn snapshot(
+        &self,
+        spec: &SnapshotSpec,
+    ) -> futures_util::future::BoxFuture<'_, Result<SnapshotPage, InteractionFailure>> {
+        let spec = spec.clone();
+        let timeout_ms = self.timeout_ms;
+
+        async move {
+            let page = self.live_page().map_err(InteractionFailure::Other)?;
+            snapshot_result(&page, &spec, timeout_ms).await
+        }
+        .boxed()
+    }
+
+    fn scroll(
+        &self,
+        spec: &ScrollSpec,
+    ) -> futures_util::future::BoxFuture<'_, Result<ScrollReport, InteractionFailure>> {
+        let spec = spec.clone();
+        let timeout_ms = self.timeout_ms;
+
+        async move {
+            let page = self.live_page().map_err(InteractionFailure::Other)?;
+            scroll_result(&page, &spec, timeout_ms).await
+        }
+        .boxed()
+    }
+
     fn click(
         &self,
         selector: &str,
@@ -1817,69 +3877,68 @@ impl InstanceHandle for ChromiumInstanceHandle {
         click_count: u32,
         timeout_ms: u64,
     ) -> futures_util::future::BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.click_with_dialog(
+            selector,
+            button,
+            click_count,
+            timeout_ms,
+            DialogPolicy::Dismiss,
+        )
+    }
+
+    fn click_with_dialog(
+        &self,
+        selector: &str,
+        button: MouseButton,
+        click_count: u32,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), InteractionFailure>> {
         // Owned before the block, as `navigate_url` documents.
         let selector = selector.to_string();
 
         async move {
+            let deadline = OperationDeadline::new(timeout_ms);
             // THE PER-OP WINDOW (TS `handle.click` opens it): a click that triggers a
             // navigation runs the gate, and a gate abort on THAT navigation is this
             // call's news even though the click itself succeeded.
             self.begin_op();
+            if deadline.is_expired() {
+                return Err(deadline.interaction_timeout());
+            }
+            if let Ok(mut policy) = self.dialog_policy.lock() {
+                *policy = dialog;
+            }
 
             let page = self.live_page().map_err(InteractionFailure::Other)?;
 
             // THE ACTIONABILITY WAIT: the hit-target centre the mouse event lands on.
-            let (x, y) = wait_actionable(&page, &selector, timeout_ms)
+            let (x, y) = wait_actionable_with_deadline(&page, &selector, deadline)
                 .await
                 .map_err(InteractionFailure::from)?;
 
-            let (cdp_button, buttons) = match button {
-                MouseButton::Left => (CdpMouseButton::Left, 1),
-                MouseButton::Right => (CdpMouseButton::Right, 2),
-                MouseButton::Middle => (CdpMouseButton::Middle, 4),
-            };
-
-            let cmd = DispatchMouseEventParams::builder()
-                .x(x)
-                .y(y)
-                .button(cdp_button)
-                .buttons(buttons)
-                .click_count(i64::from(click_count));
-
-            page.move_mouse(Point { x, y }).await.map_err(|error| {
-                InteractionFailure::Other(cdp_error("browser could not move the mouse", error))
+            let commands = click_command_plan(x, y, button, click_count).map_err(|error| {
+                InteractionFailure::Other(cdp_error("browser could not build the click", error))
             })?;
 
-            page.execute(
-                cmd.clone()
-                    .r#type(DispatchMouseEventType::MousePressed)
-                    .build()
+            within_deadline(&deadline, page.move_mouse(Point { x, y }))
+                .await?
+                .map_err(|error| {
+                    InteractionFailure::Other(cdp_error("browser could not move the mouse", error))
+                })?;
+
+            // Each pair is awaited in order and shares the original monotonic operation deadline;
+            // no second full timeout or dialog window is introduced for the double-click leg.
+            for command in commands {
+                within_deadline(&deadline, page.execute(command))
+                    .await?
                     .map_err(|error| {
                         InteractionFailure::Other(cdp_error(
-                            "browser could not build the click",
+                            "browser could not dispatch the click",
                             error,
                         ))
-                    })?,
-            )
-            .await
-            .map_err(|error| {
-                InteractionFailure::Other(cdp_error("browser could not dispatch the click", error))
-            })?;
-
-            page.execute(
-                cmd.r#type(DispatchMouseEventType::MouseReleased)
-                    .build()
-                    .map_err(|error| {
-                        InteractionFailure::Other(cdp_error(
-                            "browser could not build the click",
-                            error,
-                        ))
-                    })?,
-            )
-            .await
-            .map_err(|error| {
-                InteractionFailure::Other(cdp_error("browser could not dispatch the click", error))
-            })?;
+                    })?;
+            }
 
             Ok(())
         }
@@ -1892,69 +3951,23 @@ impl InstanceHandle for ChromiumInstanceHandle {
         text: &str,
         timeout_ms: u64,
     ) -> futures_util::future::BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.type_into_with_dialog(selector, text, timeout_ms, DialogPolicy::Dismiss)
+    }
+
+    fn type_into_with_dialog(
+        &self,
+        selector: &str,
+        text: &str,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), InteractionFailure>> {
         // Owned before the block, as `navigate_url` documents.
         let selector = selector.to_string();
         let text = text.to_string();
 
         async move {
-            // THE PER-OP WINDOW opens here and the Enter leg shares it (TS runs both in
-            // ONE `handle.type` call).
-            self.begin_op();
-
-            let page = self.live_page().map_err(InteractionFailure::Other)?;
-
-            focus_and_wait(&page, &selector, timeout_ms).await?;
-
-            // THE KEYSTROKES: raw CDP per character (keyDown carrying `text` + keyUp),
-            // which is `pressSequentially` semantics — a real keydown/input/keyup pair
-            // per character — for EVERY Unicode scalar, not only the keys chromiumoxide's
-            // layout table knows.
-            for character in text.chars() {
-                let key = character.to_string();
-
-                page.execute(
-                    DispatchKeyEventParams::builder()
-                        .r#type(DispatchKeyEventType::KeyDown)
-                        .key(key.clone())
-                        .text(key.clone())
-                        .build()
-                        .map_err(|error| {
-                            InteractionFailure::Other(cdp_error(
-                                "browser could not build the keystroke",
-                                error,
-                            ))
-                        })?,
-                )
+            self.type_text_inner(Some(selector), text, timeout_ms, dialog)
                 .await
-                .map_err(|error| {
-                    InteractionFailure::Other(cdp_error(
-                        "browser could not dispatch the keystroke",
-                        error,
-                    ))
-                })?;
-
-                page.execute(
-                    DispatchKeyEventParams::builder()
-                        .r#type(DispatchKeyEventType::KeyUp)
-                        .key(key)
-                        .build()
-                        .map_err(|error| {
-                            InteractionFailure::Other(cdp_error(
-                                "browser could not build the keystroke",
-                                error,
-                            ))
-                        })?,
-                )
-                .await
-                .map_err(|error| {
-                    InteractionFailure::Other(cdp_error(
-                        "browser could not dispatch the keystroke",
-                        error,
-                    ))
-                })?;
-            }
-
-            Ok(())
         }
         .boxed()
     }
@@ -1964,59 +3977,537 @@ impl InstanceHandle for ChromiumInstanceHandle {
         selector: &str,
         timeout_ms: u64,
     ) -> futures_util::future::BoxFuture<'_, Result<(), InteractionFailure>> {
-        // Owned before the block, as `navigate_url` documents.
         let selector = selector.to_string();
 
         async move {
-            // NO begin_op: the Enter leg shares the keystrokes' window (the model sees
-            // one call), so a refusal the typing recorded must survive the Enter.
+            // NO begin_op: Enter shares the typing operation's refusal/event window.
+            let deadline = OperationDeadline::new(timeout_ms);
+            if deadline.is_expired() {
+                return Err(deadline.interaction_timeout());
+            }
             let page = self.live_page().map_err(InteractionFailure::Other)?;
+            // A non-empty selector retains the legacy same-selector focus without a second D1
+            // scroll. The empty selector is the focused-Enter sentinel: typing may have moved
+            // focus (for example through Tab), so do not resolve or change it again.
+            if !selector.is_empty() {
+                focus_and_wait(&page, &selector, &deadline, false).await?;
+            }
+            let plan = KeySpec {
+                key: "Enter".to_string(),
+                modifiers: Default::default(),
+            }
+            .event_plan()
+            .map_err(InteractionFailure::Other)?;
 
-            // Enter goes to the SAME selector (TS `handle.type`: a form the agent typed
-            // into is the one that submits). chromiumoxide 0.9's `Page` carries no key
-            // helper (`press_key` lives on the legacy `PageHandle`), so the Enter is a
-            // raw CDP keyDown/keyUp pair with the protocol's own Enter fields.
-            focus_and_wait(&page, &selector, timeout_ms).await?;
+            within_deadline(&deadline, dispatch_key_plan(&page, &plan)).await?
+        }
+        .boxed()
+    }
 
-            page.execute(
-                DispatchKeyEventParams::builder()
-                    .r#type(DispatchKeyEventType::KeyDown)
-                    .key("Enter")
-                    .code("Enter")
-                    .text("\r")
-                    .windows_virtual_key_code(13)
-                    .native_virtual_key_code(13)
-                    .build()
-                    .map_err(|error| {
-                        InteractionFailure::Other(cdp_error("browser could not build Enter", error))
-                    })?,
+    fn press_key(
+        &self,
+        spec: &KeySpec,
+        timeout_ms: u64,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), InteractionFailure>> {
+        let spec = spec.clone();
+
+        async move {
+            let deadline = OperationDeadline::new(timeout_ms);
+            self.begin_op();
+            if deadline.is_expired() {
+                return Err(deadline.interaction_timeout());
+            }
+            let page = self.live_page().map_err(InteractionFailure::Other)?;
+            let plan = spec.event_plan().map_err(InteractionFailure::Other)?;
+
+            within_deadline(&deadline, dispatch_key_plan(&page, &plan)).await?
+        }
+        .boxed()
+    }
+
+    fn type_text(
+        &self,
+        spec: &TypeTextSpec,
+        timeout_ms: u64,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), InteractionFailure>> {
+        let spec = spec.clone();
+
+        async move {
+            self.type_text_inner(spec.selector, spec.text, timeout_ms, DialogPolicy::Dismiss)
+                .await
+        }
+        .boxed()
+    }
+
+    fn hover(
+        &self,
+        spec: &HoverSpec,
+        timeout_ms: u64,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), InteractionFailure>> {
+        let spec = spec.clone();
+
+        async move {
+            let deadline = OperationDeadline::new(timeout_ms);
+            self.begin_op();
+            if deadline.is_expired() {
+                return Err(deadline.interaction_timeout());
+            }
+            let page = self.live_page().map_err(InteractionFailure::Other)?;
+            let (x, y) = wait_actionable_with_deadline(&page, &spec.selector, deadline)
+                .await
+                .map_err(InteractionFailure::from)?;
+            let event = hover_event(x, y).map_err(InteractionFailure::Other)?;
+
+            within_deadline(
+                &deadline,
+                dispatch_mouse_events(&page, std::slice::from_ref(&event)),
             )
-            .await
-            .map_err(|error| {
-                InteractionFailure::Other(cdp_error("browser could not press Enter", error))
-            })?;
+            .await?
+        }
+        .boxed()
+    }
 
-            page.execute(
-                DispatchKeyEventParams::builder()
-                    .r#type(DispatchKeyEventType::KeyUp)
-                    .key("Enter")
-                    .code("Enter")
-                    .windows_virtual_key_code(13)
-                    .native_virtual_key_code(13)
-                    .build()
-                    .map_err(|error| {
-                        InteractionFailure::Other(cdp_error("browser could not build Enter", error))
-                    })?,
-            )
-            .await
-            .map_err(|error| {
-                InteractionFailure::Other(cdp_error("browser could not press Enter", error))
-            })?;
+    fn drag(
+        &self,
+        spec: &DragSpec,
+        timeout_ms: u64,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), InteractionFailure>> {
+        let spec = spec.clone();
 
+        async move {
+            let deadline = OperationDeadline::new(timeout_ms);
+            self.begin_op();
+            if deadline.is_expired() {
+                return Err(deadline.interaction_timeout());
+            }
+            spec.validate().map_err(InteractionFailure::Other)?;
+            let page = self.live_page().map_err(InteractionFailure::Other)?;
+            let source = wait_actionable_with_deadline(&page, &spec.source, deadline)
+                .await
+                .map_err(InteractionFailure::from)?;
+
+            // Press before waiting for the target so a below-fold target cannot leave the source
+            // unpressed while actionability scrolls. Every early exit releases the left button.
+            let initial = drag_event_plan(source, source, 1).map_err(InteractionFailure::Other)?;
+            let initial_result =
+                within_deadline(&deadline, dispatch_mouse_events(&page, &initial[..2]))
+                    .await
+                    .and_then(|result| result);
+            if let Err(error) = initial_result {
+                let _ = dispatch_mouse_events(&page, &initial[3..]).await;
+                return Err(error);
+            }
+
+            let target = match wait_actionable_with_deadline(&page, &spec.target, deadline).await {
+                Ok(target) => target,
+                Err(failure) => {
+                    let _ = dispatch_mouse_events(&page, &initial[3..]).await;
+                    return Err(InteractionFailure::from(failure));
+                }
+            };
+            let plan = match drag_event_plan(source, target, spec.steps) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    let _ = dispatch_mouse_events(&page, &initial[3..]).await;
+                    return Err(InteractionFailure::Other(error));
+                }
+            };
+
+            // Skip the already-dispatched source hover/press. The final plan event is the release.
+            for event in plan.iter().skip(2) {
+                let event_result = within_deadline(
+                    &deadline,
+                    dispatch_mouse_events(&page, std::slice::from_ref(event)),
+                )
+                .await
+                .and_then(|result| result);
+                if let Err(error) = event_result {
+                    // Release at the last attempted point so even a failed move cannot strand the
+                    // left button or drop at a stale source coordinate.
+                    let release = DragEvent {
+                        kind: DragEventKind::MouseReleased,
+                        x: event.x,
+                        y: event.y,
+                        button: Some(MouseButton::Left),
+                        buttons: 0,
+                        click_count: 1,
+                    };
+                    let _ = dispatch_mouse_events(&page, std::slice::from_ref(&release)).await;
+                    return Err(error);
+                }
+            }
             Ok(())
         }
         .boxed()
     }
+
+    fn set_popup_posture(
+        &self,
+        posture: PopupPosture,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), EngineError>> {
+        async move {
+            if let Ok(mut current) = self.core.popup_posture.lock() {
+                *current = posture;
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn popup_posture(&self) -> PopupPosture {
+        self.core
+            .popup_posture
+            .lock()
+            .map(|posture| *posture)
+            .unwrap_or_default()
+    }
+
+    fn popup_opened(&self) -> Vec<PopupOpened> {
+        self.core
+            .popup_opened
+            .lock()
+            .map(|opened| opened.clone())
+            .unwrap_or_default()
+    }
+
+    fn pages(&self) -> futures_util::future::BoxFuture<'_, Result<Vec<PageInfo>, EngineError>> {
+        let core = Arc::clone(&self.core);
+        async move {
+            let primary = core.pages.primary_id();
+            let entries = core.pages.entries();
+            let mut pages = Vec::with_capacity(entries.len());
+            for (id, parts) in entries {
+                let page = parts
+                    .page
+                    .lock()
+                    .map(|page| page.clone())
+                    .map_err(|_| EngineError::new("browser page state is poisoned"))?;
+                let url = page
+                    .url()
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "about:blank".to_string());
+                let title = page.get_title().await.ok().flatten().unwrap_or_default();
+                pages.push(PageInfo {
+                    primary: primary.as_deref() == Some(id.as_str()),
+                    id,
+                    url,
+                    title,
+                });
+            }
+            Ok(pages)
+        }
+        .boxed()
+    }
+
+    fn page(
+        &self,
+        page_id: &str,
+    ) -> futures_util::future::BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>> {
+        let page_id = page_id.to_string();
+        let core = Arc::clone(&self.core);
+        async move {
+            let parts = core
+                .pages
+                .get(&page_id)
+                .map_err(PageLookupError::into_engine_error)?;
+            Ok(Box::new(Self::from_parts(core, parts, false)) as Box<dyn InstanceHandle>)
+        }
+        .boxed()
+    }
+
+    fn open_page(
+        &self,
+        source: &PageSource,
+        timeout_ms: u64,
+    ) -> futures_util::future::BoxFuture<'_, Result<PageInfo, EngineError>> {
+        let source = source.clone();
+        let core = Arc::clone(&self.core);
+        let opener = Arc::clone(&self.parts);
+        async move {
+            if core.closed.load(Ordering::Acquire) {
+                return Err(EngineError::new("browser instance is closed."));
+            }
+            let _swap_guard = InternalPageSwapGuard::new(Arc::clone(&core.internal_page_swap));
+            let context_id = core.context_id.clone();
+            let page = core
+                .browser
+                .with_browser(|browser| {
+                    async move {
+                        browser
+                            .new_page(
+                                CreateTargetParams::builder()
+                                    .url("about:blank")
+                                    .browser_context_id(context_id)
+                                    .build()
+                                    .map_err(|error| {
+                                        cdp_error(
+                                            "browser could not build the target params",
+                                            error,
+                                        )
+                                    })?,
+                            )
+                            .await
+                            .map_err(|error| {
+                                cdp_error("browser could not open an instance page", error)
+                            })
+                    }
+                    .boxed()
+                })
+                .await?;
+            if let Ok(mut targets) = core.internal_targets.lock() {
+                targets.insert(page.target_id().inner().as_str().to_string());
+            }
+            let (page_id, parts) = create_instance_page(&core, page, Some(opener)).await?;
+            let handle = Self::from_parts(Arc::clone(&core), Arc::clone(&parts), false);
+            let navigation = match &source {
+                PageSource::Url(url) => handle.navigate_url(url, timeout_ms).await,
+                _ => handle.navigate_source(&source, timeout_ms).await,
+            };
+            if let Err(error) = navigation {
+                let _ = core.close_page(&page_id).await;
+                return Err(error);
+            }
+            let url = handle
+                .url()
+                .await
+                .unwrap_or_else(|_| "about:blank".to_string());
+            let title = handle.title().await.unwrap_or_default();
+            Ok(PageInfo {
+                id: page_id,
+                url,
+                title,
+                primary: false,
+            })
+        }
+        .boxed()
+    }
+
+    fn close_page(
+        &self,
+        page_id: &str,
+    ) -> futures_util::future::BoxFuture<'_, Result<PageCloseOutcome, EngineError>> {
+        let page_id = page_id.to_string();
+        let core = Arc::clone(&self.core);
+        async move { core.close_page(&page_id).await }.boxed()
+    }
+
+    fn back(
+        &self,
+        timeout_ms: u64,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), EngineError>> {
+        async move {
+            self.history_action(super::history::HistoryAction::Back, timeout_ms)
+                .await
+        }
+        .boxed()
+    }
+
+    fn forward(
+        &self,
+        timeout_ms: u64,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), EngineError>> {
+        async move {
+            self.history_action(super::history::HistoryAction::Forward, timeout_ms)
+                .await
+        }
+        .boxed()
+    }
+
+    fn reload(
+        &self,
+        timeout_ms: u64,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), EngineError>> {
+        async move {
+            self.history_action(super::history::HistoryAction::Reload, timeout_ms)
+                .await
+        }
+        .boxed()
+    }
+
+    fn attach_file(
+        &self,
+        spec: &FileInputSpec,
+        timeout_ms: u64,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), InteractionFailure>> {
+        let spec = spec.clone();
+
+        async move {
+            let deadline = OperationDeadline::new(timeout_ms);
+            self.begin_op();
+            if deadline.is_expired() {
+                return Err(deadline.interaction_timeout());
+            }
+            let canonical = spec.validate().map_err(InteractionFailure::Other)?;
+            ensure_local_cdp_filesystem(self.remote_filesystem)
+                .map_err(InteractionFailure::Other)?;
+            let path = canonical.to_str().ok_or_else(|| {
+                InteractionFailure::Other(EngineError::new(
+                    "browser file input path is not UTF-8 and cannot be sent over CDP.",
+                ))
+            })?;
+            let page = self.live_page().map_err(InteractionFailure::Other)?;
+            let document = within_deadline(
+                &deadline,
+                page.execute(GetDocumentParams::builder().depth(-1).pierce(true).build()),
+            )
+            .await?
+            .map_err(|error| interaction_cdp("browser could not read the file-input DOM", error))?
+            .result
+            .root;
+            let node = within_deadline(
+                &deadline,
+                resolve_dom_node(&page, &document, &spec.selector),
+            )
+            .await??;
+            let file_input = node.local_name == "input"
+                && node
+                    .attributes
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .chunks_exact(2)
+                    .any(|pair| pair[0] == "type" && pair[1] == "file");
+            if !file_input {
+                return Err(InteractionFailure::Other(EngineError::new(
+                    "browser file attachment selector must match an <input type=\"file\">.",
+                )));
+            }
+
+            let params = SetFileInputFilesParams::builder()
+                .files(vec![path.to_string()])
+                .node_id(node.node_id)
+                .build()
+                .map_err(|error| {
+                    InteractionFailure::Other(EngineError::new(format!(
+                        "browser could not build file attachment: {error}"
+                    )))
+                })?;
+
+            within_deadline(&deadline, page.execute(params))
+                .await?
+                .map_err(|error| {
+                    interaction_cdp("browser could not attach the file input", error)
+                })?;
+            Ok(())
+        }
+        .boxed()
+    }
+}
+
+/// Convert one pure key event to chromiumoxide's CDP params without losing text/control semantics.
+pub fn key_event_params(event: &KeyEvent) -> Result<DispatchKeyEventParams, String> {
+    let kind = match event.kind {
+        KeyEventKind::KeyDown => DispatchKeyEventType::KeyDown,
+        KeyEventKind::RawKeyDown => DispatchKeyEventType::RawKeyDown,
+        KeyEventKind::KeyUp => DispatchKeyEventType::KeyUp,
+    };
+    let mut builder = DispatchKeyEventParams::builder()
+        .r#type(kind)
+        .key(event.key.clone())
+        .code(event.code.clone())
+        .modifiers(event.modifiers)
+        .windows_virtual_key_code(event.windows_virtual_key_code)
+        .native_virtual_key_code(event.native_virtual_key_code);
+    if let Some(text) = &event.text {
+        builder = builder.text(text.clone());
+    }
+    builder.build()
+}
+
+/// Dispatch an ordered key plan; keyUp never carries text.
+pub async fn dispatch_key_plan(page: &Page, plan: &KeyEventPlan) -> Result<(), InteractionFailure> {
+    for event in &plan.events {
+        let params = key_event_params(event)
+            .map_err(|error| InteractionFailure::Other(EngineError::new(error)))?;
+        page.execute(params)
+            .await
+            .map_err(|error| interaction_cdp("browser could not dispatch the key event", error))?;
+    }
+    Ok(())
+}
+
+/// Convert one pure mouse event to CDP params with its exact button mask.
+pub fn mouse_event_params(event: &DragEvent) -> Result<DispatchMouseEventParams, String> {
+    let kind = match event.kind {
+        DragEventKind::MouseMoved => DispatchMouseEventType::MouseMoved,
+        DragEventKind::MousePressed => DispatchMouseEventType::MousePressed,
+        DragEventKind::MouseReleased => DispatchMouseEventType::MouseReleased,
+    };
+    let mut builder = DispatchMouseEventParams::builder()
+        .r#type(kind)
+        .x(event.x)
+        .y(event.y)
+        .buttons(event.buttons)
+        .click_count(event.click_count);
+    if let Some(button) = event.button {
+        builder = builder.button(match button {
+            MouseButton::Left => CdpMouseButton::Left,
+            MouseButton::Right => CdpMouseButton::Right,
+            MouseButton::Middle => CdpMouseButton::Middle,
+        });
+    }
+    builder.build()
+}
+
+/// Build the complete awaited click pairs used by `click_with_dialog`. A double click is two
+/// independent pressed/released pairs with counts 1 then 2; every other count remains one pair.
+/// Presses retain the selected button mask and every release explicitly clears all buttons.
+pub fn click_command_plan(
+    x: f64,
+    y: f64,
+    button: MouseButton,
+    click_count: u32,
+) -> Result<Vec<DispatchMouseEventParams>, String> {
+    let (cdp_button, pressed_buttons) = match button {
+        MouseButton::Left => (CdpMouseButton::Left, 1),
+        MouseButton::Right => (CdpMouseButton::Right, 2),
+        MouseButton::Middle => (CdpMouseButton::Middle, 4),
+    };
+    let counts = if click_count == 2 {
+        [1, 2]
+    } else {
+        [click_count, 0]
+    };
+    let pair_count = if click_count == 2 { 2 } else { 1 };
+    let mut plan = Vec::with_capacity(pair_count * 2);
+    for index in 0..pair_count {
+        let count = i64::from(counts[index]);
+        let pressed = DispatchMouseEventParams::builder()
+            .r#type(DispatchMouseEventType::MousePressed)
+            .x(x)
+            .y(y)
+            .button(cdp_button.clone())
+            .buttons(pressed_buttons)
+            .click_count(count)
+            .build()?;
+        let released = DispatchMouseEventParams::builder()
+            .r#type(DispatchMouseEventType::MouseReleased)
+            .x(x)
+            .y(y)
+            .button(cdp_button.clone())
+            .buttons(0)
+            .click_count(count)
+            .build()?;
+        plan.push(pressed);
+        plan.push(released);
+    }
+    Ok(plan)
+}
+
+/// Dispatch mouse events in plan order.
+pub async fn dispatch_mouse_events(
+    page: &Page,
+    events: &[DragEvent],
+) -> Result<(), InteractionFailure> {
+    for event in events {
+        let params = mouse_event_params(event)
+            .map_err(|error| InteractionFailure::Other(EngineError::new(error)))?;
+        page.execute(params).await.map_err(|error| {
+            interaction_cdp("browser could not dispatch the mouse event", error)
+        })?;
+    }
+    Ok(())
 }
 
 /// THE FOCUS LEG shared by the typing verbs: wait the selector to an actionable state
@@ -2026,22 +4517,47 @@ impl InstanceHandle for ChromiumInstanceHandle {
 async fn focus_and_wait(
     page: &Page,
     selector: &str,
-    timeout_ms: u64,
+    deadline: &OperationDeadline,
+    allow_scroll: bool,
 ) -> Result<(), InteractionFailure> {
-    wait_actionable(page, selector, timeout_ms)
-        .await
-        .map_err(InteractionFailure::from)?;
+    poll_actionability_with_deadline(
+        |script| {
+            let page = page.clone();
 
-    page.find_element(selector)
-        .await
-        .map_err(|error| {
-            InteractionFailure::Other(cdp_error("browser could not resolve the field", error))
-        })?
-        .focus()
-        .await
-        .map_err(|error| {
-            InteractionFailure::Other(cdp_error("browser could not focus the field", error))
-        })?;
+            async move {
+                page.evaluate(script)
+                    .await
+                    .map(|result| result.value().cloned().unwrap_or(Value::Null))
+                    .map_err(|error| error.to_string())
+            }
+            .boxed()
+        },
+        selector,
+        *deadline,
+        allow_scroll,
+    )
+    .await
+    .map_err(InteractionFailure::from)?;
+
+    // The focus evaluation is a separate CDP stage: it gets only the remaining monotonic budget
+    // and is never started after the actionability poll has exhausted that budget.
+    let focused = within_deadline(
+        deadline,
+        page.evaluate(actionability_focus_script(selector)),
+    )
+    .await?
+    .map_err(|error| {
+        InteractionFailure::Other(cdp_error("browser could not resolve the field", error))
+    })?
+    .value()
+    .and_then(Value::as_bool)
+    .unwrap_or(false);
+
+    if !focused {
+        return Err(InteractionFailure::Other(EngineError::new(
+            "browser could not resolve the field",
+        )));
+    }
 
     Ok(())
 }
@@ -2122,6 +4638,10 @@ impl ChromiumInstanceLauncher {
 
         // The pump writes the slot the handle reads: one `BlockedSlot` serves both.
         let blocked: BlockedSlot = Arc::new(Mutex::new(None));
+        let events: EventSlot = Arc::new(Mutex::new(OperationEvents::default()));
+        let dialog_policy: DialogPolicySlot = Arc::new(Mutex::new(DialogPolicy::Dismiss));
+        let navigation: NavigationSlot = Arc::new(Mutex::new(NavigationStateData::default()));
+        let internal_page_swap = Arc::new(AtomicBool::new(false));
 
         let gate_task = install_gate(
             &page,
@@ -2130,14 +4650,67 @@ impl ChromiumInstanceLauncher {
             cancel.clone(),
         )
         .await?;
-        let dialog_task = install_dialog_dismissal(&page, cancel.clone()).await?;
-        let popup_task =
-            install_popup_closer(Arc::clone(browser), Arc::clone(&keep), cancel.clone()).await?;
+        let dialog_task = install_dialog_dismissal(
+            &page,
+            cancel.clone(),
+            Arc::clone(&events),
+            Arc::clone(&dialog_policy),
+        )
+        .await?;
+        let core = Arc::new(ChromiumInstanceCore {
+            browser: Arc::clone(browser),
+            context_id: context_id.clone(),
+            safe_gate: Arc::clone(&safe_gate),
+            posture: self.posture.clone(),
+            file_gates: Arc::new(Mutex::new(HashMap::new())),
+            pages: PageRegistry::new(),
+            popup_posture: Mutex::new(PopupPosture::Close),
+            popup_opened: Mutex::new(Vec::new()),
+            active_events: Mutex::new(Some(Arc::clone(&events))),
+            internal_page_swap: Arc::clone(&internal_page_swap),
+            internal_targets: Mutex::new(HashSet::new()),
+            observability: Arc::new(BrowserObservability::default()),
+            origin_script: Mutex::new(None),
+            cancel: cancel.clone(),
+            closed: AtomicBool::new(false),
+            remote_filesystem: self.options.endpoint.is_some(),
+            timeout_ms: spec.timeout_ms,
+        });
+        if let Ok(mut targets) = core.internal_targets.lock() {
+            targets.insert(page.target_id().inner().as_str().to_string());
+        }
+        // Allocate the stable id BEFORE the first navigation so S8 events from that navigation
+        // already carry the same page id later exposed by `pages`/`select_page`.
+        let (page_id, parts) = core.pages.insert_with(|page_id| ChromiumPageParts {
+            id: page_id,
+            page: Arc::new(Mutex::new(page.clone())),
+            scope: Arc::new(Mutex::new(GateScope::Url)),
+            gate: Arc::clone(&gate),
+            blocked: Arc::clone(&blocked),
+            events: Arc::clone(&events),
+            dialog_policy: Arc::clone(&dialog_policy),
+            navigation: Arc::clone(&navigation),
+            tasks: Arc::new(Mutex::new(Vec::new())),
+            viewport: Arc::new(Mutex::new(spec.viewport)),
+            keep: Arc::clone(&keep),
+            state_script: Mutex::new(None),
+            closed: Arc::new(AtomicBool::new(false)),
+        })?;
+        let popup_task = install_instance_popup_manager(Arc::clone(&core), cancel.clone()).await?;
+        let navigation_task =
+            install_navigation_tracker(&page, cancel.clone(), Arc::clone(&navigation)).await?;
+        let observability_task = install_observability(
+            &page,
+            page_id,
+            Arc::clone(&core.observability),
+            cancel.clone(),
+        )
+        .await;
 
         apply_viewport(&page, &spec.viewport).await?;
         apply_color_scheme(&page, ColorScheme::Light).await?;
 
-        // THE FIRST NAVIGATION happens with the gate already installed (TS `:2784-2795`).
+        // THE FIRST NAVIGATION happens with the gate and observability already installed.
         if let Some(url) = &spec.url {
             navigate_and_wait(
                 &page,
@@ -2147,27 +4720,17 @@ impl ChromiumInstanceLauncher {
                 &cancel,
             )
             .await?;
+            navigation_explicitly_finished(&navigation, url.as_str().to_string());
         }
 
-        let tasks = vec![gate_task, dialog_task, popup_task];
-
-        Ok(ChromiumInstanceHandle {
-            browser: Arc::clone(browser),
-            context_id,
-            page: Mutex::new(page),
-            scope: Mutex::new(GateScope::Url),
-            gate,
-            safe_gate,
-            posture: self.posture.clone(),
-            file_gates: Mutex::new(HashMap::new()),
-            blocked,
-            tasks: Mutex::new(tasks),
-            cancel,
-            closed: AtomicBool::new(false),
-            keep,
-            viewport: spec.viewport,
-            timeout_ms: spec.timeout_ms,
-        })
+        let mut tasks = vec![gate_task, dialog_task, popup_task, navigation_task];
+        if let Some(task) = observability_task {
+            tasks.push(task);
+        }
+        if let Ok(mut slot) = parts.tasks.lock() {
+            *slot = tasks;
+        }
+        Ok(ChromiumInstanceHandle::from_parts(core, parts, true))
     }
 }
 
@@ -2219,7 +4782,17 @@ pub async fn wait_actionable(
     selector: &str,
     timeout_ms: u64,
 ) -> Result<(f64, f64), ActionabilityFailure> {
-    poll_actionability(
+    wait_actionable_with_deadline(page, selector, OperationDeadline::new(timeout_ms)).await
+}
+
+/// Deadline-aware actionability used by click/type/hover/drag so a later CDP stage receives only
+/// the unexpired portion of the original operation budget.
+pub(crate) async fn wait_actionable_with_deadline(
+    page: &Page,
+    selector: &str,
+    deadline: OperationDeadline,
+) -> Result<(f64, f64), ActionabilityFailure> {
+    poll_actionability_with_deadline(
         |script| {
             let page = page.clone();
 
@@ -2232,7 +4805,8 @@ pub async fn wait_actionable(
             .boxed()
         },
         selector,
-        timeout_ms,
+        deadline,
+        true,
     )
     .await
 }

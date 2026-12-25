@@ -88,13 +88,28 @@ pub struct HarnessRegistry {
     /// card (which environment tools this host can ACTUALLY run) is decided by the catalogue stage
     /// that reads them, and because a session merge starts from this pair.
     settings: HarnessRuntimeSettings,
+    /// Host-required definition names. The built-in `chat` policy is the default; a native chat
+    /// deployment replaces this list with its complete required set before any route can delete.
+    required: Vec<String>,
+    /// Forward-compatible preset metadata retained beside the strongly typed descriptor.
+    ///
+    /// `HarnessDescriptor` intentionally has no catch-all field. The durable record does, so the
+    /// native host keeps unknown extension keys here and merges them back on every projection;
+    /// executable descriptor fields still come only from `entries`.
+    record_extras: std::collections::BTreeMap<String, serde_json::Map<String, Value>>,
 }
 
 impl HarnessRegistry {
     /// A registry seeded from the shipped presets, with `deleted` suppressed.
     #[must_use]
     pub fn shipped(settings: &HarnessRuntimeSettings, deleted: Vec<String>) -> Self {
-        let tombstones = normalize_names(deleted);
+        // A required card is host policy, not a durable deletion decision. Filter stale tombstones
+        // BEFORE seeding so `chat` always survives restart and the next save drops the stale name
+        // (`registry.ts` `requiredPresets` / `restoreDeletedBuiltins`).
+        let tombstones: Vec<String> = normalize_names(deleted)
+            .into_iter()
+            .filter(|name| !presets::is_required_preset(name))
+            .collect();
 
         Self {
             entries: presets::shipped_presets()
@@ -103,6 +118,11 @@ impl HarnessRegistry {
                 .collect(),
             deleted: tombstones,
             settings: settings.clone(),
+            required: presets::REQUIRED_PRESET_NAMES
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+            record_extras: std::collections::BTreeMap::new(),
         }
     }
 
@@ -140,7 +160,8 @@ impl HarnessRegistry {
                 if record.builtin {
                     // A built-in row this build does not ship is an injected/fixture preset; its
                     // sessions still restore from their own frozen record (`registry.ts:832-834`,
-                    // `:863`).
+                    // `:863`). Its metadata cannot resurrect an entry this catalogue excludes.
+                    registry.record_extras.remove(&record.name);
                     continue;
                 }
 
@@ -181,8 +202,28 @@ impl HarnessRegistry {
                     agents,
                 )?;
 
+                // A user row brings its forward-compatible metadata with it. Empty extras clear a
+                // stale slot just like an empty descriptor map clears an older override.
+                if record.extra.is_empty() {
+                    registry.record_extras.remove(&record.name);
+                } else {
+                    registry
+                        .record_extras
+                        .insert(record.name.clone(), record.extra.clone());
+                }
+
                 continue;
             };
+
+            // Replay the record's inert extension channel even when the executable fields compare
+            // equal; `preset_records_equal` deliberately ignores `extra`.
+            if record.extra.is_empty() {
+                registry.record_extras.remove(&record.name);
+            } else {
+                registry
+                    .record_extras
+                    .insert(record.name.clone(), record.extra.clone());
+            }
 
             let existing_record = existing.to_record();
 
@@ -272,13 +313,152 @@ impl HarnessRegistry {
         Ok(registry)
     }
 
+    /// Restores one composed native chat deployment without discarding unrelated durable state.
+    ///
+    /// The composed catalogue supplies the host's ordering and required definitions. Sender
+    /// descriptors (and every required name) are authoritative, so an older saved row cannot
+    /// weaken the required chat prompt or replace a native custom card. Shipped seed entries that
+    /// were not supplied by the sender still replay their saved overrides. User-created rows whose
+    /// names are absent from the composed catalogue are appended in their saved order; shipped
+    /// identities excluded by `include_shipped` or a tombstone are not resurrected by that replay.
+    ///
+    /// The existing [`Self::from_records`] restore/create path remains the validator for every
+    /// non-authoritative saved row. Sessions are deliberately not read or rewritten here: their
+    /// frozen definitions continue to restore through `Store::restore_all` even when a manifest no
+    /// longer lists their harness. Unknown preset metadata travels through `record_extras` rather
+    /// than being interpreted as executable behavior.
+    pub fn from_native(
+        settings: &HarnessRuntimeSettings,
+        deployment: &crate::deployment::NativeDeployment,
+        saved_records: Vec<HarnessPresetRecord>,
+        agents: &AgentCatalogue,
+    ) -> Result<Self, ApiError> {
+        // Required names and sender-supplied descriptors win over durable rows. A shipped seed has
+        // an empty document; a sender placeholder has its original object, so the two are distinguishable
+        // without adding another field to the accepted A40 composition type.
+        let authoritative_names: Vec<String> = deployment
+            .presets
+            .iter()
+            .filter(|preset| {
+                deployment
+                    .required_presets
+                    .contains(&preset.descriptor.name)
+                    || !preset.native_builtin
+                    || !preset.document.is_empty()
+            })
+            .map(|preset| preset.descriptor.name.clone())
+            .chain(deployment.required_presets.iter().cloned())
+            .collect();
+
+        let composed_names: Vec<String> = deployment
+            .presets
+            .iter()
+            .map(|preset| preset.descriptor.name.clone())
+            .collect();
+        let shipped_names: Vec<String> = presets::shipped_presets()
+            .into_iter()
+            .map(|preset| preset.name)
+            .collect();
+
+        // Only non-authoritative rows go through the ordinary restore/create replay. In particular,
+        // an obsolete saved chat row cannot overwrite the exact Rust built-in chat definition. Rows
+        // for shipped identities that the manifest excluded are inert: replaying them could reject
+        // an old roster even though include_shipped:false (or a tombstone) already removed that card.
+        let replay_records: Vec<HarnessPresetRecord> = saved_records
+            .into_iter()
+            .filter(|record| {
+                !authoritative_names.contains(&record.name)
+                    && (composed_names.contains(&record.name)
+                        || !shipped_names.contains(&record.name))
+            })
+            .collect();
+        let mut registry = Self::from_records(
+            settings,
+            replay_records,
+            deployment.deleted_builtins.clone(),
+            agents,
+        )?;
+
+        let composed_records: std::collections::BTreeMap<String, HarnessPresetRecord> = deployment
+            .preset_records()
+            .into_iter()
+            .map(|record| (record.name.clone(), record))
+            .collect();
+        // Start with the A40 descriptor projection so the host consumes the completed composition
+        // API rather than maintaining a second descriptor mapper.
+        let mut merged: Vec<HarnessDescriptor> = deployment.descriptors();
+
+        // Keep the composed order. Non-authoritative shipped seeds use the restored override when
+        // one exists; authoritative names always use the composed descriptor itself.
+        for (index, preset) in deployment.presets.iter().enumerate() {
+            let name = preset.descriptor.name.clone();
+            let authoritative = authoritative_names.contains(&name);
+            if !authoritative {
+                let fallback = merged[index].clone();
+                merged[index] = registry.get(&name).cloned().unwrap_or(fallback);
+            }
+
+            let composed_extra = composed_records
+                .get(&name)
+                .map(|record| record.extra.clone())
+                .unwrap_or_default();
+            if authoritative {
+                if composed_extra.is_empty() {
+                    registry.record_extras.remove(&name);
+                } else {
+                    registry.record_extras.insert(name.clone(), composed_extra);
+                }
+            } else if !registry.record_extras.contains_key(&name) && !composed_extra.is_empty() {
+                // A seed with no saved row still has a reportable inert metadata channel.
+                registry.record_extras.insert(name.clone(), composed_extra);
+            }
+        }
+
+        // Append only user-created definitions that the deployment did not replace. A saved row
+        // whose identity is a shipped preset must not undo include_shipped:false or a durable
+        // tombstone, even when that row was marked as a custom row by an older writer.
+        for entry in registry.entries.drain(..) {
+            if composed_names.contains(&entry.name) || shipped_names.contains(&entry.name) {
+                continue;
+            }
+            merged.push(entry);
+        }
+        registry.entries = merged;
+
+        // Required custom names are protected just like required chat. All other tombstones, including
+        // names absent from this manifest, survive the restore unchanged.
+        registry
+            .deleted
+            .retain(|name| !deployment.required_presets.contains(name));
+        registry.required = deployment.required_presets.clone();
+
+        // Drop metadata belonging to entries excluded by the merge, while retaining every unrelated
+        // user row's extension channel for the next durable projection.
+        let final_names: Vec<String> = registry
+            .entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        registry
+            .record_extras
+            .retain(|name, _| final_names.contains(name));
+
+        Ok(registry)
+    }
+
     /// The durable projection of the catalogue: every entry, in listing order
     /// (`registry.ts:616-639`, applied to `list()`).
     #[must_use]
     pub fn to_records(&self) -> Vec<HarnessPresetRecord> {
         self.entries
             .iter()
-            .map(HarnessDescriptor::to_record)
+            .map(|entry| {
+                let mut record = entry.to_record();
+                if let Some(extra) = self.record_extras.get(&entry.name) {
+                    record.extra.extend(extra.clone());
+                }
+                record
+            })
             .collect()
     }
 
@@ -286,7 +466,16 @@ impl HarnessRegistry {
     /// rather than preset rows.
     #[must_use]
     pub fn to_descriptor_records(&self) -> Vec<HarnessDescriptorRecord> {
-        self.entries.iter().map(descriptor_record_of).collect()
+        self.entries
+            .iter()
+            .map(|entry| {
+                let mut record = descriptor_record_of(entry);
+                if let Some(extra) = self.record_extras.get(&entry.name) {
+                    record.extra.extend(extra.clone());
+                }
+                record
+            })
+            .collect()
     }
 
     /// The built-in names the operator deleted, in deletion order (`deletedBuiltins`,
@@ -294,6 +483,12 @@ impl HarnessRegistry {
     #[must_use]
     pub fn deleted_names(&self) -> Vec<String> {
         self.deleted.clone()
+    }
+
+    /// The host-required names enforced by [`Self::delete`].
+    #[must_use]
+    pub fn required_presets(&self) -> &[String] {
+        &self.required
     }
 
     /// Every entry name, in listing order (`list().map(name)`, `registry.ts:1356`).
@@ -595,6 +790,9 @@ impl HarnessRegistry {
         };
 
         self.entries.push(definition.clone());
+        // A newly created definition starts without foreign metadata from an older row with the
+        // same name; native restore reattaches the current record's extras immediately afterwards.
+        self.record_extras.remove(&name);
 
         // Taking a deleted built-in's NAME is an explicit decision to have that harness again, so
         // the tombstone goes with it (`registry.ts:1103-1109`).
@@ -849,7 +1047,19 @@ impl HarnessRegistry {
             }
         };
 
+        // THE HOST'S REQUIRED CARD. The unknown-name 404 above deliberately runs first, matching
+        // `registry.ts` `remove`: a typo is still a typo, while deleting the deployment's own chat
+        // card is a 409 and writes no tombstone.
+        if self.required.iter().any(|required| required == name)
+            || presets::is_required_preset(name)
+        {
+            return Err(ApiError::conflict(format!(
+                "Harness \"{name}\" is required by this deployment and cannot be deleted."
+            )));
+        }
+
         let removed = self.entries.remove(position);
+        self.record_extras.remove(name);
 
         // Only a built-in needs a tombstone, because only a built-in comes back on the next start
         // (`registry.ts:1286-1290`).
@@ -1037,9 +1247,9 @@ pub fn definition_from_descriptor_record(record: &HarnessDescriptorRecord) -> Ha
 /// specific layer wins, which is also the order the runtime composes the prompt in, so a row cannot
 /// name a layer whose text the next session will not actually run.
 ///
-/// `chars` counts CHARACTERS of the text this member actually runs: the override when this harness
-/// states one, otherwise the effective profile's instruction (which is the global override's text
-/// when the operator stated one).
+/// `chars` counts UTF-16 units of the text this member actually runs: the trimmed nonblank override
+/// when this harness states one, otherwise the effective profile's instruction (which is the global
+/// override's text when the operator stated one). Blank stored overrides fall through to that profile.
 #[must_use]
 pub fn instruction_summary_of(
     definition: &HarnessDescriptor,
@@ -1049,15 +1259,21 @@ pub fn instruction_summary_of(
         .agents
         .iter()
         .map(|member| {
-            let override_text = definition.agent_instructions.get(member);
-            let profile = agents.effective(member);
+            // A stored blank is the same as an absent override. The nonblank value is trimmed once
+            // here so the summary measures the exact prompt the read and restart paths return.
+            let override_text = definition
+                .agent_instructions
+                .get(member)
+                .map(|text| text.trim())
+                .filter(|text| !text.is_empty());
+            let profile = agents.effective(member).or_else(|| agents.shipped(member));
 
             // `chars` is a UTF-16 length, because TypeScript's `instruction.length` counts UTF-16 code
             // units and the wire states the unit (`projector::display_chars`, the one helper for that
             // count - `api.ts:2803` / `:2831` and `harness-api.ts`'s `chars` members).
             let chars = u64::try_from(override_text.map_or_else(
                 || {
-                    profile.map_or(0, |profile| {
+                    profile.as_ref().map_or(0, |profile| {
                         crate::projector::display_chars(&profile.instruction)
                     })
                 },
@@ -1099,16 +1315,29 @@ pub fn instruction_text_of(
 ) -> (String, Vec<String>, MemberInstructionSource) {
     let profile = agents.effective(agent).or_else(|| agents.shipped(agent));
 
-    let override_text = definition.agent_instructions.get(agent);
+    // A nonblank harness override is the COMPLETE prompt. Trim only its outer whitespace and do
+    // not append the profile's guideline block (`agents/index.ts` T6). A blank stored value is the
+    // same as no override and falls through to the effective global/catalogue profile.
+    let override_text = definition
+        .agent_instructions
+        .get(agent)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
 
     let instruction = override_text
-        .cloned()
+        .clone()
         .or_else(|| profile.as_ref().map(|profile| profile.instruction.clone()))
         .unwrap_or_default();
 
-    let guidelines = profile
-        .map(|profile| profile.guidelines)
-        .unwrap_or_default();
+    // Guidelines belong only to the default/global profile path. The global instruction is already
+    // merged into `profile.instruction`, so that path keeps its established composition unchanged.
+    let guidelines = if override_text.is_some() {
+        Vec::new()
+    } else {
+        profile
+            .map(|profile| profile.guidelines)
+            .unwrap_or_default()
+    };
 
     let source = if override_text.is_some() {
         MemberInstructionSource::Harness

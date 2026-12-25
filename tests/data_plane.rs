@@ -641,7 +641,7 @@ fn repair_closes_running_turns_and_dangling_calls() {
             ui: Vec::new(),
             media: Vec::new(),
             duration_ms: None,
-            pending: Vec::new(),
+            pending: None,
             thread: None,
         },
     ]);
@@ -1740,7 +1740,7 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
     // order - the subject FIRST, then the other specialists in catalogue order WITHOUT the Manager
     // (only the Manager card may delegate to the Manager), then `summarizer`. `ranks` is the subject
     // at A and every delegate at B, so `delegate` is registered; the two single-member cards state
-    // ONE rank at B, which is what keeps `delegate` off their tool lists.
+    // ONE rank at A, which is what keeps `delegate` off their tool lists.
     let expected: [(&str, Vec<String>); 8] = [
         ("general", names(&["general"])),
         (
@@ -1816,15 +1816,16 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
                 "summarizer",
             ]),
         ),
-        ("chat", names(&["general"])),
+        ("chat", names(&["instruct"])),
     ];
 
     for (name, roster) in expected {
         let definition = registry.get(name).expect("the preset is shipped");
         let delegating = roster.len() > 1;
 
-        // `chat` is the one card whose entry is NOT its own id: it runs the `general` profile.
-        let entry = if name == "chat" { "general" } else { name };
+        // `chat` is the one card whose entry is NOT its own id: it runs the trusted `instruct`
+        // profile while keeping the public harness name `chat`.
+        let entry = if name == "chat" { "instruct" } else { name };
 
         assert_eq!(definition.entry, entry, "entry of {name}");
         assert_eq!(definition.agents, roster, "roster of {name}");
@@ -2359,6 +2360,117 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
             "planner",
             "debugger"
         ]
+    );
+}
+
+/// WP-08.1/WP-08.2: the required chat card keeps its exact runtime shape through deletion refusal,
+/// stale tombstones, and both legacy and current registry restores.
+#[test]
+fn chat_preset_is_required_and_restores_without_losing_its_instruction_override() {
+    let agents = AgentCatalogue::builtin();
+    let registry = HarnessRegistry::shipped(&settings(), Vec::new());
+    let chat = registry.get("chat").expect("the required card ships");
+    let expected_prompt = "You are a helpful assistant in a one-on-one chat. Answer the user directly and concisely, in the language they wrote in. When a request is ambiguous, state the reading you are taking rather than asking a follow-up for every detail. Never invent a fact you cannot support, and say plainly when you do not know.";
+
+    assert_eq!(presets::CHAT_SYSTEM_PROMPT, expected_prompt);
+    assert_eq!(chat.entry, "instruct");
+    assert_eq!(chat.agents, names(&["instruct"]));
+    assert_eq!(
+        chat.ranks,
+        std::collections::BTreeMap::from([("instruct".to_string(), contract::AgentRank::A,)])
+    );
+    assert!(chat.tools.is_empty());
+    assert!(chat.environment_tools.is_empty());
+    assert_eq!(
+        chat.agent_instructions,
+        std::collections::BTreeMap::from([("instruct".to_string(), expected_prompt.to_string(),)])
+    );
+    assert_eq!(chat.core_tools(), names(&["toolRequest", "tasks"]));
+
+    let mut required = registry.clone();
+    let refusal = required.delete("chat").expect_err("chat cannot be deleted");
+
+    assert_eq!(refusal.status, 409);
+    assert_eq!(
+        refusal.message,
+        "Harness \"chat\" is required by this deployment and cannot be deleted."
+    );
+    assert!(required.get("chat").is_some());
+    assert!(!required.deleted_names().contains(&"chat".to_string()));
+
+    // A tombstone left by an older deployment is not allowed to remove the required card. The
+    // ordinary planner tombstone still follows the normal restart rule.
+    let stale =
+        HarnessRegistry::shipped(&settings(), vec!["chat".to_string(), "planner".to_string()]);
+
+    assert!(stale.get("chat").is_some());
+    assert!(stale.get("planner").is_none());
+    assert_eq!(stale.deleted_names(), names(&["planner"]));
+
+    // The pre-uplift row used `general` and had no override. It is recognisable as a shipped
+    // default, so restart refreshes it to the current instruct/prompt card instead of replaying the
+    // stale executable shape over the new template.
+    let legacy = presets::legacy_preset_definitions()
+        .get("chat")
+        .expect("the legacy chat snapshot")
+        .clone();
+    let old_row = persistence::HarnessPresetRecord {
+        name: "chat".to_string(),
+        title: legacy.title.clone(),
+        description: legacy.description.clone(),
+        requires_endpoint: legacy.requires_endpoint,
+        entry: Some(legacy.entry.clone()),
+        ranks: Some(legacy.ranks.clone()),
+        agents: legacy.agents.clone(),
+        tools: legacy.tools.clone(),
+        environment_tools: None,
+        builtin: true,
+        editable: true,
+        template: Some(legacy.template.clone()),
+        ..persistence::HarnessPresetRecord::default()
+    };
+    let refreshed = HarnessRegistry::from_records(
+        &settings(),
+        vec![old_row],
+        vec!["chat".to_string()],
+        &agents,
+    )
+    .expect("the stale tombstone and legacy row restore");
+
+    assert_eq!(refreshed.get("chat"), registry.get("chat"));
+    assert!(refreshed.deleted_names().is_empty());
+
+    // A current record round-trips byte-for-byte, including the chat instruction map. A genuine
+    // operator override is likewise replayed rather than mistaken for a legacy shipped default.
+    let current_records = registry.to_records();
+    let restored = HarnessRegistry::from_records(
+        &settings(),
+        current_records,
+        vec!["chat".to_string()],
+        &agents,
+    )
+    .expect("the current registry restores");
+
+    assert_eq!(restored.to_records(), registry.to_records());
+
+    let mut customised = (*chat).clone();
+    customised.agent_instructions.insert(
+        "instruct".to_string(),
+        "A conversation-specific complete prompt.".to_string(),
+    );
+    let customised_row = customised.to_record();
+    let customised_restored =
+        HarnessRegistry::from_records(&settings(), vec![customised_row], Vec::new(), &agents)
+            .expect("the customised card restores");
+
+    assert_eq!(
+        customised_restored
+            .get("chat")
+            .expect("the customised card")
+            .agent_instructions
+            .get("instruct")
+            .map(String::as_str),
+        Some("A conversation-specific complete prompt.")
     );
 }
 
@@ -3324,9 +3436,8 @@ fn every_shipped_card_resolves_every_roster_member() {
                 ]
             ),
             // The tool-less card is NOT named after a profile: its entry and only roster member are the
-            // trusted `general` profile (`presets.rs:347-355`), which is exactly why this card used to
-            // break the roster check before `general` was ported.
-            ("chat".to_string(), vec!["general".to_string()]),
+            // trusted `instruct` profile (`presets.rs`), while its public harness name stays `chat`.
+            ("chat".to_string(), vec!["instruct".to_string()]),
         ],
         "the eight cards, in listing order, with the roster each one declares"
     );
@@ -3456,7 +3567,7 @@ fn instruction_resolution_follows_harness_global_then_catalogue() {
                 default_model: None,
                 agent_instructions: Some(std::collections::BTreeMap::from([(
                     "instruct".to_string(),
-                    "Harness-specific prompt.".to_string(),
+                    " \nHarness-specific prompt.\nSecond line. \t".to_string(),
                 )])),
                 agent_colors: None,
             },
@@ -3469,11 +3580,11 @@ fn instruction_resolution_follows_harness_global_then_catalogue() {
         .expect("a member read");
 
     assert_eq!(source, "harness");
-    assert_eq!(instruction, "Harness-specific prompt.");
+    assert_eq!(instruction, "Harness-specific prompt.\nSecond line.");
     assert_eq!(
         guidelines,
-        catalogue.effective("instruct").expect("known").guidelines,
-        "an override replaces the identity sentence only"
+        Vec::<String>::new(),
+        "a nonblank harness override is the complete prompt; guidelines stay on the default/global path"
     );
 
     let index = registry
@@ -4047,7 +4158,7 @@ fn result_event(id: &str, content: &str, is_error: bool) -> HarnessEvent {
         ui: Vec::new(),
         media: Vec::new(),
         duration_ms: Some(4),
-        pending: Vec::new(),
+        pending: None,
         thread: None,
     }
 }

@@ -51,7 +51,7 @@ use tokio::net::TcpListener;
 use crate::api;
 use crate::contract;
 use crate::error::ApiError;
-use crate::runtime;
+use crate::runtime::{self, RuntimeRoot};
 use crate::static_files::{self, StaticMirror};
 
 /// The non-contract half of one listener: the built UI mirror, and nothing else.
@@ -91,16 +91,28 @@ impl Delivery {
 /// The frozen state one router carries: the root it dispatches against plus the built mirror.
 #[derive(Clone)]
 struct Surface {
-    database_root: PathBuf,
+    /// Durable path or independent memory identity used by every dispatcher and the facade.
+    database_root: RuntimeRoot,
     /// The built UI mirror, already rooted at a normalised directory (`static.ts:31-32`).
     mirror: Option<StaticMirror>,
     /// True when this listener serves ANYTHING outside the mount, which is what picks the terminal
     /// 404: the reference's plain `Not found` here, the dispatcher's mount sentence otherwise.
     serves_outside: bool,
+    /// Selects the chat-first provider environment while reusing the same dispatcher and static
+    /// mirror. The generic surface keeps the process's ordinary Harness environment.
+    chat: bool,
+    /// The actual bound listener port reported by the chat-assistant health document. Keeping this
+    /// beside the root leaves the later memory-root handle independent of listener identity.
+    chat_port: u16,
 }
 
 impl Surface {
-    fn new(database_root: PathBuf, delivery: &Delivery) -> Self {
+    fn with_profile(
+        database_root: RuntimeRoot,
+        delivery: &Delivery,
+        chat: bool,
+        chat_port: u16,
+    ) -> Self {
         Self {
             database_root,
             // Built once, like `createStaticHandler(root)` (`static.ts:31`): the root is normalised at
@@ -110,6 +122,39 @@ impl Surface {
                 .as_ref()
                 .map(|root| StaticMirror::new(root.clone())),
             serves_outside: delivery.serves_outside_mount(),
+            chat,
+            chat_port,
+        }
+    }
+
+    /// Dispatches the public facade without preparing the Harness runtime. In particular, the
+    /// early `/health` arm stays store-independent; only facade data operations reach the shared
+    /// chat dispatcher through `handle_chat_request`.
+    async fn facade(&self, request: Request) -> Response {
+        let mount = crate::chat_assistant::ChatAssistantMount::new(
+            self.database_root.clone(),
+            self.chat_port,
+        );
+
+        crate::chat_assistant::handle_request(&mount, request).await
+    }
+
+    /// Dispatches REST through the selected runtime configuration. Chat pre-builds the root with
+    /// `runtime_for_with`; the subsequent dispatcher lookup then reuses that exact cached runtime.
+    async fn rest(&self, request: Request) -> Response {
+        if self.chat {
+            handle_chat_request(self.database_root.clone(), request).await
+        } else {
+            api::handle_request(self.database_root.clone().into_path(), request).await
+        }
+    }
+
+    /// Dispatches the WebSocket upgrade through the same selected runtime as REST.
+    async fn stream(&self, request: Request) -> Response {
+        if self.chat {
+            handle_chat_stream(self.database_root.clone(), request).await
+        } else {
+            api::handle_stream(self.database_root.clone().into_path(), request).await
         }
     }
 }
@@ -154,6 +199,12 @@ const CORS_ALLOW_ALL: &str = "*";
 /// The allow-headers value: the wildcard plus the one header the Fetch spec refuses to wildcard.
 const CORS_ALLOW_HEADERS: &str = "*, Authorization";
 
+/// The response headers a browser may read from the harness REST and stream surfaces.
+///
+/// This is intentionally an explicit list rather than `*`: clients use the epoch for stale-read
+/// rejection and the revision for page/replay reconciliation, and the contract names both headers.
+pub const HARNESS_EXPOSE_HEADERS: &str = "X-Harness-Epoch, X-Harness-Revision";
+
 /// Adds the listener's cross-origin headers to `response`, replacing anything a handler set for
 /// them so the advertised policy is the transport's and no route can quietly narrow it.
 #[must_use]
@@ -171,11 +222,11 @@ fn with_cors_headers(mut response: Response) -> Response {
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(CORS_ALLOW_HEADERS),
     );
-    // `*` exposes every response header (the epoch, the revision, `content-length`, ...) without
-    // having to enumerate them; it is valid because the policy never allows credentials.
+    // Name the two harness identity headers explicitly. A wildcard would also expose implementation
+    // headers and would hide the epoch/revision contract from clients that enumerate this value.
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static(CORS_ALLOW_ALL),
+        HeaderValue::from_static(HARNESS_EXPOSE_HEADERS),
     );
     // PNA is answered `true` rather than echoed: a client that did not ask ignores it, and a client
     // that did (a public page fetching a LAN address) must not re-negotiate after a redirect.
@@ -183,6 +234,8 @@ fn with_cors_headers(mut response: Response) -> Response {
         PRIVATE_NETWORK_ALLOW_HEADER,
         HeaderValue::from_static("true"),
     );
+    // A wildcard origin cannot be combined with credentials; never leave a route-authored value.
+    headers.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
 
     response
 }
@@ -200,7 +253,20 @@ fn is_cors_preflight(request: &Request) -> bool {
 
 /// The outermost layer of the standalone router: a preflight `204` before routing, otherwise the
 /// routed response with [`with_cors_headers`] applied.
-async fn cors_policy(request: Request, next: Next) -> Response {
+///
+/// The chat profile is supplied explicitly so a generic router never adopts the facade's policy
+/// merely because a request happens to use the `/v1/chat-assistant` path. The facade answers EVERY
+/// OPTIONS in its namespace (including a bare OPTIONS without `Access-Control-Request-Method`),
+/// so its fixed method union and validated header echo must be returned before the generic outer
+/// decorator can replace them with the harness wildcard values.
+async fn cors_policy(State(chat): State<bool>, request: Request, next: Next) -> Response {
+    if chat
+        && crate::chat_assistant::is_chat_assistant_path(request.uri().path())
+        && crate::chat_assistant::is_cors_preflight(&request)
+    {
+        return crate::chat_assistant::answer_cors_preflight(request.headers());
+    }
+
     if is_cors_preflight(&request) {
         // Body-less by definition, and no media type is claimed: the CORS answer IS the response.
         return with_cors_headers(StatusCode::NO_CONTENT.into_response());
@@ -229,7 +295,7 @@ async fn cors_policy(request: Request, next: Next) -> Response {
 /// No `#[must_use]` on this factory: `axum::Router` is itself `#[must_use]` (axum-0.8.9
 /// `src/routing/router.rs`), and restating it is `clippy::double_must_use` - the same rule
 /// `packages/typecrate/services/src/server/mod.rs:289-291` documents for its own `app()`.
-pub fn router(database_root: PathBuf) -> Router {
+pub fn router(database_root: impl Into<RuntimeRoot>) -> Router {
     // The API-only shape: the mount plus the same CORS layer every listener carries. Which 404
     // answers an out-of-mount path is unchanged (the dispatcher's mount sentence), and this is the
     // shape the standalone executable binds before it adds a mirror. The `typecrate-services`
@@ -251,14 +317,66 @@ pub fn router(database_root: PathBuf) -> Router {
 /// The mount keeps its registrations, so a request under `/v1/harness` never reaches the mirror -
 /// which is what keeps `GET /v1/harness/health` a dispatcher answer even on a listener whose mirror
 /// happens to contain a `v1` directory.
-pub fn router_with(database_root: PathBuf, delivery: Delivery) -> Router {
-    let mount = contract::HARNESS_API_ROOT;
+pub fn router_with(database_root: impl Into<RuntimeRoot>, delivery: Delivery) -> Router {
+    router_with_profile(
+        database_root.into(),
+        delivery,
+        false,
+        crate::listen::DEFAULT_PORT,
+    )
+}
 
-    Router::new()
+/// The chat profile of [`router_with`]: the Harness mount, stream, static mirror and public
+/// `/v1/chat-assistant` facade share one listener, with `CHAT_ASSISTANT_*` provider mapping applied
+/// when each root is first built.
+///
+/// The declared default port is used only for direct router construction. Servers with an already
+/// bound socket use [`chat_router_with_port`] so `/v1/chat-assistant/health` reports the actual port,
+/// including an OS-assigned port from `--port 0`/`auto`.
+pub fn chat_router_with(database_root: impl Into<RuntimeRoot>, delivery: Delivery) -> Router {
+    chat_router_with_port(database_root, delivery, crate::listen::CHAT_DEFAULT_PORT)
+}
+
+/// Builds the chat router with the listener's actual bound port for facade health identity.
+pub fn chat_router_with_port(
+    database_root: impl Into<RuntimeRoot>,
+    delivery: Delivery,
+    chat_port: u16,
+) -> Router {
+    router_with_profile(database_root.into(), delivery, true, chat_port)
+}
+
+/// API-only chat router, the counterpart of [`router`].
+pub fn chat_router(database_root: impl Into<RuntimeRoot>) -> Router {
+    chat_router_with(database_root, Delivery::default())
+}
+
+fn router_with_profile(
+    database_root: RuntimeRoot,
+    delivery: Delivery,
+    chat: bool,
+    chat_port: u16,
+) -> Router {
+    let mount = contract::HARNESS_API_ROOT;
+    let facade_mount = crate::chat_assistant::CHAT_ASSISTANT_ROOT;
+
+    let router = Router::new()
         .route(mount, any(rest))
         .route(contract::HARNESS_WS_STREAM_PATH, any(stream))
-        .route(&format!("{mount}/{{*rest}}"), any(rest))
-        // One fallback for everything outside the mount. Registering the mirror as a `get(...)`
+        .route(&format!("{mount}/{{*rest}}"), any(rest));
+
+    // The facade is chat-only. Register it beside the Harness mount on the SAME router so REST,
+    // SSE and the WebSocket stream retain the existing dispatcher, static mirror and CORS layer.
+    let router = if chat {
+        router
+            .route(facade_mount, any(facade))
+            .route(&format!("{facade_mount}/{{*rest}}"), any(facade))
+    } else {
+        router
+    };
+
+    router
+        // One fallback for everything outside the API mounts. Registering the mirror as a `get(...)`
         // route instead would make axum answer a `POST /index.html` with its own 405, while the
         // reference answers that request with the plain 404 (`static.ts:72` declines a write verb and
         // `start.ts:409` then sends `Not found`). One handler keeps the verb answers the reference's.
@@ -272,16 +390,103 @@ pub fn router_with(database_root: PathBuf, delivery: Delivery) -> Router {
         // limit's own rejection and every handler answer. `.layer` after `.with_state` would erase
         // the state type this router does not mention; the order above is the one that keeps
         // `cors_policy` above everything.
-        .layer(middleware::from_fn(cors_policy))
-        .with_state(Surface::new(database_root, &delivery))
+        // The boolean is middleware-local state, not the Surface router state: generic and chat
+        // routers share this function without changing their public factory signatures.
+        .layer(middleware::from_fn_with_state(chat, cors_policy))
+        .with_state(Surface::with_profile(
+            database_root,
+            &delivery,
+            chat,
+            chat_port,
+        ))
 }
 
 async fn rest(State(surface): State<Surface>, request: Request) -> Response {
-    api::handle_request(surface.database_root, request).await
+    surface.rest(request).await
 }
 
 async fn stream(State(surface): State<Surface>, request: Request) -> Response {
-    api::handle_stream(surface.database_root, request).await
+    surface.stream(request).await
+}
+
+async fn facade(State(surface): State<Surface>, request: Request) -> Response {
+    surface.facade(request).await
+}
+
+/// Builds (or reuses) the chat runtime for `database_root` with the mapped provider settings.
+///
+/// `runtime_for_with` is the existing injected-configuration seam: the first chat request owns the
+/// chat environment, while the generic listener can independently build its own root from
+/// `HARNESS_*`. Later requests reuse the cached runtime and do not construct another engine.
+///
+/// # Errors
+///
+/// Returns the ordinary Harness configuration/support refusal before the dispatcher sees the request.
+pub fn prepare_chat_runtime(database_root: &Path) -> Result<(), ApiError> {
+    prepare_chat_runtime_root(&RuntimeRoot::from_path(database_root))
+}
+
+/// Parses and composes the chat deployment manifest for one root without opening its store.
+///
+/// Standalone and Services call this before their first bind; data requests call the same idempotent
+/// preparation through [`prepare_chat_runtime_root`]. Generic Harness entry points never read the
+/// chat manifest variable.
+pub fn prepare_chat_deployment_root(database_root: &RuntimeRoot) -> Result<(), ApiError> {
+    runtime::prepare_chat_deployment(database_root)
+}
+
+/// Prepares a chat runtime for either root representation with the mapped provider settings.
+pub fn prepare_chat_runtime_root(database_root: &RuntimeRoot) -> Result<(), ApiError> {
+    prepare_chat_deployment_root(database_root)?;
+    let environment = crate::environment::harness_runtime_env();
+    let config = crate::listen::chat_server_config(&environment)?;
+
+    runtime::runtime_for_chat_root(database_root, config).map(|_| ())
+}
+
+/// The chat-first REST adapter used by both the standalone chat router and the services bridge.
+pub async fn handle_chat_request(
+    database_root: impl Into<RuntimeRoot>,
+    request: Request,
+) -> Response {
+    let database_root = database_root.into();
+    if let Err(error) = prepare_chat_runtime_root(&database_root) {
+        return runtime_error(error);
+    }
+
+    api::handle_request(database_root.into_path(), request).await
+}
+
+/// The chat-first WebSocket adapter, sharing the same cached runtime as [`handle_chat_request`].
+pub async fn handle_chat_stream(
+    database_root: impl Into<RuntimeRoot>,
+    request: Request,
+) -> Response {
+    let database_root = database_root.into();
+    if let Err(error) = prepare_chat_runtime_root(&database_root) {
+        return runtime_error(error);
+    }
+
+    api::handle_stream(database_root.into_path(), request).await
+}
+
+/// Writes a runtime-preparation refusal with the dispatcher's error envelope and no epoch/revision
+/// headers. The outer CORS layer still decorates it like every other response.
+fn runtime_error(error: ApiError) -> Response {
+    let ApiError { status, message } = error;
+    let body = serde_json::json!({ "error": { "message": message } });
+    let text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
+
+    Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        )
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))
+        .header(header::CONTENT_LENGTH, text.len().to_string())
+        .body(Body::from(text))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// Every path outside the API mount, in the reference's order.
@@ -293,7 +498,7 @@ async fn delivery_fallback(State(surface): State<Surface>, request: Request) -> 
     // must not turn it into the entry document. The router only registers the exact mount and
     // `{mount}/{*rest}`, so this is where the remaining prefix-shaped paths are routed.
     if path.starts_with(contract::HARNESS_API_ROOT) {
-        return api::handle_request(surface.database_root, request).await;
+        return surface.rest(request).await;
     }
 
     // 1. The mirror owns everything outside the mount (`handler.ts:277`), for the two verbs it
@@ -312,7 +517,7 @@ async fn delivery_fallback(State(surface): State<Surface>, request: Request) -> 
     }
 
     // 3. No delivery surface at all: the dispatcher's mount sentence, unchanged from before.
-    api::handle_request(surface.database_root, request).await
+    surface.rest(request).await
 }
 
 /// `start.ts:165-174`: 404, `text/plain; charset=utf-8`, body `Not found`, and no mention of the
@@ -378,20 +583,54 @@ where
 /// listener (`start.ts:416-419` attaches the upgrade to the ONE server that answers the REST mount).
 pub async fn serve_on_with<F>(
     listener: TcpListener,
-    database_root: PathBuf,
+    database_root: impl Into<RuntimeRoot>,
     delivery: Delivery,
     shutdown: F,
 ) -> std::io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let closing = database_root.clone();
+    serve_on_profile_with(listener, database_root.into(), delivery, shutdown, false).await
+}
 
-    axum::serve(listener, router_with(database_root, delivery))
+/// [`serve_on_with`] with the chat runtime profile and the same graceful-shutdown ordering.
+pub async fn serve_chat_on_with<F>(
+    listener: TcpListener,
+    database_root: impl Into<RuntimeRoot>,
+    delivery: Delivery,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_on_profile_with(listener, database_root.into(), delivery, shutdown, true).await
+}
+
+async fn serve_on_profile_with<F>(
+    listener: TcpListener,
+    database_root: RuntimeRoot,
+    delivery: Delivery,
+    shutdown: F,
+    chat: bool,
+) -> std::io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let closing = database_root.clone();
+    let router = if chat {
+        // Read the socket's bound port, not the requested `0`/`auto` sentinel, before the listener
+        // is moved into axum. This is the identity the facade health document must publish.
+        let chat_port = listener.local_addr()?.port();
+        chat_router_with_port(database_root, delivery, chat_port)
+    } else {
+        router_with(database_root, delivery)
+    };
+
+    axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             shutdown.await;
 
-            begin_shutdown(&closing);
+            begin_shutdown_root(&closing);
         })
         .await
 }
@@ -404,12 +643,24 @@ where
 /// the part an embedder may want to order differently — the `typecrate-services` gateway owns its own
 /// listener, so it calls this from its own process-exit path rather than from `serve_on`.
 pub fn begin_shutdown(database_root: &Path) {
-    let Some(active) = runtime::cached_runtime(database_root) else {
+    begin_shutdown_root(&RuntimeRoot::from_path(database_root));
+}
+
+/// Begins shutdown for one durable or memory runtime identity. Cached `Arc` clones keep in-flight
+/// requests alive; no root directory is removed by this operation.
+pub fn begin_shutdown_root(database_root: &RuntimeRoot) {
+    let Some(active) = runtime::cached_runtime_root(database_root) else {
         return;
     };
 
     active.store.begin_shutdown();
     active.close_streams(STREAM_SHUTDOWN_CODE);
+    if active.store.is_memory() {
+        // Memory has no durable checkpoint, but its live host view still synchronizes before the
+        // cache identity is pruned. In-flight Arcs remain alive; only the cache entry is removed.
+        let _ = active.save();
+        runtime::evict_runtime_root(database_root);
+    }
 }
 
 /// [`begin_shutdown`] for EVERY root this process cached, for a host that serves several roots and
@@ -418,7 +669,13 @@ pub fn begin_shutdown_all() {
     for active in runtime::cached_runtimes() {
         active.store.begin_shutdown();
         active.close_streams(STREAM_SHUTDOWN_CODE);
+        if active.store.is_memory() {
+            let _ = active.save();
+        }
     }
+    // The final flush remains responsible for durable checkpoints. Memory cache identities and
+    // streams are already closed here, so prune them without changing durable cache ownership.
+    runtime::evict_memory_runtimes();
 }
 
 /// The close code a graceful host shutdown sends (`stream/protocol.ts`'s `GOING_AWAY` arm: 1001,
@@ -437,12 +694,51 @@ pub const STREAM_SHUTDOWN_CODE: u16 = 1001;
 ///
 /// A root with no runtime yet has nothing to flush: no request ever created state to lose.
 pub fn flush(database_root: &Path) -> Result<(), ApiError> {
-    let Some(active) = runtime::cached_runtime(database_root) else {
+    flush_root(&RuntimeRoot::from_path(database_root))
+}
+
+/// Flushes one runtime identity. Memory runtimes still drain their streams and host state, but
+/// `HarnessRuntime::save` skips the durable document and agent overlay writes.
+pub fn flush_root(database_root: &RuntimeRoot) -> Result<(), ApiError> {
+    let Some(active) = runtime::cached_runtime_root(database_root) else {
         return Ok(());
     };
 
     // `begin_shutdown` already ran in `serve_on`'s arm for a standalone listener; repeating it is
     // what makes this callable on its own (an embedder that never went through `serve_on`), and both
     // steps are idempotent.
-    active.shutdown()
+    let result = active.shutdown();
+    if active.store.is_memory() {
+        // The durable checkpoint is unchanged. A memory root has no document to flush, so its cache
+        // entry and switch state can be pruned after the live host view has been synchronized.
+        runtime::evict_runtime_root(database_root);
+    }
+    result
+}
+
+/// Flushes every cached runtime after all listeners have drained.
+///
+/// Services can serve the generic root and the chat child root from one process. `begin_shutdown_all`
+/// closes their streams first; this final checkpoint must then visit both roots, not just the root
+/// named by the default listener. Failures are aggregated so one bad root cannot hide another.
+///
+/// # Errors
+///
+/// Returns an internal error containing every root's checkpoint failure message.
+pub fn flush_all() -> Result<(), ApiError> {
+    let failures: Vec<String> = runtime::cached_runtimes()
+        .iter()
+        .filter_map(|active| active.shutdown().err())
+        .map(|error| error.message)
+        .collect();
+
+    // Memory entries have no durable checkpoint to retain. Prune them after every cached Arc has
+    // had its shutdown/save attempt; durable entries remain cached exactly as before.
+    runtime::evict_memory_runtimes();
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::internal(failures.join("; ")))
+    }
 }

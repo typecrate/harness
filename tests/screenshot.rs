@@ -232,6 +232,14 @@ struct RecState {
     settles: Mutex<Vec<SettleRequest>>,
     measures: AtomicUsize,
     captures: AtomicUsize,
+    capture_specs: Mutex<Vec<CaptureSpec>>,
+    viewports: Mutex<Vec<(u32, u32)>>,
+    scrolls: Mutex<Vec<(f64, f64)>>,
+    scroll_offset: Mutex<(f64, f64)>,
+    scroll_offset_reads: AtomicUsize,
+    scroll_offset_error: Mutex<Option<String>>,
+    /// Return a broken zero-byte capture when set, for the hard-profile/live-remedy pin.
+    empty: bool,
 }
 
 /// A session that records every wait and answers canned facts, for the live-arm and
@@ -241,6 +249,13 @@ struct RecordingSession(Arc<RecState>);
 impl RecordingSession {
     fn new() -> Arc<Self> {
         Arc::new(Self(Arc::new(RecState::default())))
+    }
+
+    fn empty() -> Arc<Self> {
+        Arc::new(Self(Arc::new(RecState {
+            empty: true,
+            ..RecState::default()
+        })))
     }
 
     fn settles(&self) -> Vec<SettleRequest> {
@@ -254,14 +269,56 @@ impl RecordingSession {
     fn captures(&self) -> usize {
         self.0.captures.load(Ordering::SeqCst)
     }
+
+    fn capture_specs(&self) -> Vec<CaptureSpec> {
+        self.0.capture_specs.lock().expect("capture specs").clone()
+    }
+
+    fn viewports(&self) -> Vec<(u32, u32)> {
+        self.0.viewports.lock().expect("viewports").clone()
+    }
+
+    fn scrolls(&self) -> Vec<(f64, f64)> {
+        self.0.scrolls.lock().expect("scrolls").clone()
+    }
+
+    fn script_scroll_offset(&self, x: f64, y: f64) {
+        if let Ok(mut offset) = self.0.scroll_offset.lock() {
+            *offset = (x, y);
+        }
+        if let Ok(mut error) = self.0.scroll_offset_error.lock() {
+            *error = None;
+        }
+    }
+
+    fn script_scroll_offset_error(&self, message: &str) {
+        if let Ok(mut error) = self.0.scroll_offset_error.lock() {
+            *error = Some(message.to_owned());
+        }
+    }
+
+    fn scroll_offset_reads(&self) -> usize {
+        self.0.scroll_offset_reads.load(Ordering::SeqCst)
+    }
 }
 
 impl BrowserSession for RecordingSession {
     fn capture(&self, spec: &CaptureSpec) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
+        self.0
+            .capture_specs
+            .lock()
+            .expect("capture specs")
+            .push(spec.clone());
         let tag = self.0.captures.fetch_add(1, Ordering::SeqCst);
 
+        let data = if self.0.empty {
+            Vec::new()
+        } else {
+            vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, tag as u8]
+        };
+
         ready(Ok(CapturedImage {
-            data: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, tag as u8],
+            data,
             mime: if spec.kind == CaptureSpecKind::Png {
                 "image/png"
             } else {
@@ -287,12 +344,45 @@ impl BrowserSession for RecordingSession {
         .boxed()
     }
 
-    fn set_viewport(&self, _width: u32, _height: u32) -> BoxFuture<'_, Result<(), EngineError>> {
+    fn set_viewport(&self, width: u32, height: u32) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0
+            .viewports
+            .lock()
+            .expect("viewports")
+            .push((width, height));
         ready(Ok(())).boxed()
     }
 
-    fn scroll_to(&self, _x: f64, _y: f64) -> BoxFuture<'_, Result<(), EngineError>> {
+    fn scroll_to(&self, x: f64, y: f64) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.scrolls.lock().expect("scrolls").push((x, y));
+        if let Ok(mut offset) = self.0.scroll_offset.lock() {
+            *offset = (x, y);
+        }
         ready(Ok(())).boxed()
+    }
+
+    fn scroll_offset(&self) -> BoxFuture<'_, Result<(f64, f64), EngineError>> {
+        self.0.scroll_offset_reads.fetch_add(1, Ordering::SeqCst);
+
+        if let Some(message) = self
+            .0
+            .scroll_offset_error
+            .lock()
+            .expect("scroll offset error")
+            .clone()
+        {
+            return ready(Err(EngineError::new(message))).boxed();
+        }
+
+        let offset = *self.0.scroll_offset.lock().expect("scroll offset");
+        let result = if offset.0.is_finite() && offset.1.is_finite() {
+            Ok(offset)
+        } else {
+            Err(EngineError::new(
+                "browser could not read the stub session scroll offset (expected finite numeric scrollX/scrollY in CSS pixels).",
+            ))
+        };
+        ready(result).boxed()
     }
 
     fn url(&self) -> BoxFuture<'_, Result<String, EngineError>> {
@@ -478,6 +568,34 @@ async fn the_file_arm_resolves_against_the_tool_cwd() {
     assert_eq!(
         host.last_request().map(|request| request.source),
         Some(PageSource::File(fixture.directory.join("page.html")))
+    );
+}
+
+#[tokio::test]
+async fn a_file_url_is_normalized_to_the_file_source_with_its_directory_grant() {
+    let fixture = Fixture::new("file-url-arm");
+    let page = fixture.directory.join("my page.html");
+    std::fs::write(&page, "<p>local</p>").expect("a local page");
+    let url = typecrate_harness::tools::browser::capture::file_url_of(&page);
+
+    let host = StubHost::new();
+    let runtime = registry(Some(browser_options(0)));
+    let outcome = call(
+        &runtime,
+        Some(host.clone() as Arc<dyn BrowserHost>),
+        json!({ "url": url }),
+        &fixture.directory,
+    )
+    .await;
+
+    assert!(
+        outcome.ok,
+        "the file URL must open locally: {}",
+        outcome.content
+    );
+    assert_eq!(
+        host.last_request().map(|request| request.source),
+        Some(PageSource::File(page))
     );
 }
 
@@ -787,6 +905,436 @@ async fn a_viewport_capture_never_measures() {
 
     assert!(outcome.ok);
     assert_eq!(session.measures(), 0);
+    assert_eq!(session.scroll_offset_reads(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The public viewport region (S7)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_region_capture_uses_its_exact_viewport_clip_without_moving_the_camera() {
+    let session = RecordingSession::new();
+    let host = StubHost::new();
+    host.script_session(session.clone());
+    session.script_scroll_offset(100.0, 200.0);
+    let runtime = registry(Some(browser_options(0)));
+    let expected_clip = Clip {
+        x: 140.5,
+        y: 260.25,
+        width: 320.5,
+        height: 180.25,
+    };
+
+    let outcome = call(
+        &runtime,
+        Some(host.clone() as Arc<dyn BrowserHost>),
+        json!({
+            "url": "https://example.com/",
+            "region": { "x": 40.5, "y": 60.25, "width": 320.5, "height": 180.25 },
+            "fullPage": false,
+            "delayMs": 0
+        }),
+        Path::new("."),
+    )
+    .await;
+
+    assert!(
+        outcome.ok,
+        "the region capture must succeed: {}",
+        outcome.content
+    );
+    assert_eq!(outcome.attachments.len(), 1);
+    assert_eq!(
+        session.measures(),
+        0,
+        "a region is not a fullPage measurement"
+    );
+    assert_eq!(session.viewports(), Vec::<(u32, u32)>::new());
+    assert_eq!(session.scrolls(), Vec::<(f64, f64)>::new());
+
+    let specs = session.capture_specs();
+    assert_eq!(
+        specs.len(),
+        1,
+        "the first PNG rung meets the profile target"
+    );
+    assert_eq!(specs[0].clip, Some(expected_clip));
+    assert!(!specs[0].full_page);
+    assert_eq!(specs[0].kind, CaptureSpecKind::Png);
+    assert_eq!(specs[0].scale, CaptureScale::Device);
+    assert_eq!(session.scroll_offset_reads(), 1);
+}
+
+#[tokio::test]
+async fn region_capturer_translates_the_viewport_origin_without_scrolling() {
+    let session = RecordingSession::new();
+    let capturer = typecrate_harness::tools::screenshot::RegionCapturer::with_scroll_offset(
+        session.as_ref(),
+        Clip {
+            x: 40.0,
+            y: 60.0,
+            width: 320.0,
+            height: 180.0,
+        },
+        100.0,
+        200.0,
+    );
+
+    capturer
+        .capture(&CaptureSpec {
+            kind: CaptureSpecKind::Png,
+            scale: CaptureScale::Css,
+            quality: None,
+            clip: None,
+            full_page: false,
+        })
+        .await
+        .expect("the translated region capture");
+
+    let specs = session.capture_specs();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(
+        specs[0].clip,
+        Some(Clip {
+            x: 140.0,
+            y: 260.0,
+            width: 320.0,
+            height: 180.0,
+        })
+    );
+    assert!(!specs[0].full_page);
+    assert_eq!(session.viewports(), Vec::<(u32, u32)>::new());
+    assert_eq!(session.scrolls(), Vec::<(f64, f64)>::new());
+}
+
+#[tokio::test]
+async fn region_schema_and_body_refuse_invalid_geometry() {
+    let host = StubHost::new();
+    let runtime = registry(Some(browser_options(0)));
+
+    let negative = call(
+        &runtime,
+        Some(host.clone() as Arc<dyn BrowserHost>),
+        json!({
+            "url": "https://example.com/",
+            "region": { "x": -1, "y": 0, "width": 10, "height": 10 }
+        }),
+        Path::new("."),
+    )
+    .await;
+    assert!(!negative.ok);
+    assert_eq!(
+        negative.content,
+        "Tool \"screenshot\" received arguments that do not match its schema: property \"region.x\" must be at least 0 (got -1)."
+    );
+
+    let zero_width = call(
+        &runtime,
+        Some(host.clone() as Arc<dyn BrowserHost>),
+        json!({
+            "url": "https://example.com/",
+            "region": { "x": 0, "y": 0, "width": 0, "height": 10 }
+        }),
+        Path::new("."),
+    )
+    .await;
+    assert!(!zero_width.ok);
+    assert_eq!(
+        zero_width.content,
+        "Tool \"screenshot\" failed: screenshot \"region.width\" must be a finite number greater than 0 and at most 4096."
+    );
+
+    // An out-of-range JSON exponent is still a JSON number, but it cannot be represented as a
+    // finite f64. The body must reject it rather than letting NaN comparisons pass silently.
+    let non_finite: Value = serde_json::from_str(
+        r#"{"url":"https://example.com/","region":{"x":1e999,"y":0,"width":10,"height":10}}"#,
+    )
+    .expect("the tolerant JSON number parser accepts the exponent");
+    let non_finite = call(
+        &runtime,
+        Some(host.clone() as Arc<dyn BrowserHost>),
+        non_finite,
+        Path::new("."),
+    )
+    .await;
+    assert!(!non_finite.ok);
+    assert_eq!(
+        non_finite.content,
+        "Tool \"screenshot\" failed: screenshot \"region.x\" must be a finite number between 0 and 4096."
+    );
+
+    let missing = call(
+        &runtime,
+        Some(host.clone() as Arc<dyn BrowserHost>),
+        json!({
+            "url": "https://example.com/",
+            "region": { "x": 0, "y": 0, "width": 10 }
+        }),
+        Path::new("."),
+    )
+    .await;
+    assert!(!missing.ok);
+    assert_eq!(
+        missing.content,
+        "Tool \"screenshot\" received arguments that do not match its schema: missing required property \"region.height\"."
+    );
+
+    let too_large = call(
+        &runtime,
+        Some(host.clone() as Arc<dyn BrowserHost>),
+        json!({
+            "url": "https://example.com/",
+            "region": { "x": 0, "y": 0, "width": 4097, "height": 10 }
+        }),
+        Path::new("."),
+    )
+    .await;
+    assert!(!too_large.ok);
+    assert_eq!(
+        too_large.content,
+        "Tool \"screenshot\" received arguments that do not match its schema: property \"region.width\" must be at most 4096 (got 4097)."
+    );
+    assert_eq!(host.opens(), 0, "invalid regions never open a browser");
+}
+
+#[tokio::test]
+async fn region_and_full_page_true_are_a_precise_mutual_exclusion() {
+    let host = StubHost::new();
+    let runtime = registry(Some(browser_options(0)));
+    let outcome = call(
+        &runtime,
+        Some(host.clone() as Arc<dyn BrowserHost>),
+        json!({
+            "url": "https://example.com/",
+            "region": { "x": 0, "y": 0, "width": 100, "height": 100 },
+            "fullPage": true
+        }),
+        Path::new("."),
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.content,
+        "Tool \"screenshot\" failed: screenshot \"region\" and \"fullPage\": true are mutually exclusive; capture either the current viewport region or the full document."
+    );
+    assert_eq!(host.opens(), 0);
+}
+
+#[tokio::test]
+async fn a_region_target_miss_uses_the_best_effort_ladder_and_marks_quality_reduced() {
+    let session = RecordingSession::new();
+    let host = StubHost::new();
+    host.script_session(session.clone());
+    session.script_scroll_offset(5.0, 7.0);
+    let runtime = registry(Some(browser_options(0)));
+    let expected_region = Clip {
+        x: 15.0,
+        y: 27.0,
+        width: 200.0,
+        height: 100.0,
+    };
+
+    let outcome = call(
+        &runtime,
+        Some(host as Arc<dyn BrowserHost>),
+        json!({
+            "url": "https://example.com/",
+            "region": { "x": 10, "y": 20, "width": 200, "height": 100 },
+            "maxBytes": 8,
+            "delayMs": 0
+        }),
+        Path::new("."),
+    )
+    .await;
+
+    assert!(
+        outcome.ok,
+        "the profile-valid fallback must survive: {}",
+        outcome.content
+    );
+    assert_eq!(outcome.attachments.len(), 1);
+    assert_eq!(outcome.attachments[0].size, 9);
+    assert_eq!(
+        outcome.media.as_ref().expect("media")[0]["qualityReduced"],
+        json!(true)
+    );
+    assert_eq!(session.captures(), 10, "the complete encoding ladder ran");
+    let geometries: Vec<(Option<Clip>, bool)> = session
+        .capture_specs()
+        .iter()
+        .map(|spec| (spec.clip, spec.full_page))
+        .collect();
+    assert_eq!(geometries, vec![(Some(expected_region), false); 10]);
+    assert_eq!(session.scroll_offset_reads(), 1);
+    assert_eq!(session.viewports(), Vec::<(u32, u32)>::new());
+    assert_eq!(session.scrolls(), Vec::<(f64, f64)>::new());
+}
+
+#[tokio::test]
+async fn live_browser_id_region_captures_the_instances_current_viewport() {
+    let session = RecordingSession::new();
+    let host = StubHost::new();
+    host.with_instance("browser-1", session.clone());
+    session.script_scroll_offset(100.0, 200.0);
+    let runtime = registry(Some(browser_options(0)));
+    let expected_region = Clip {
+        x: 115.0,
+        y: 225.0,
+        width: 300.0,
+        height: 150.0,
+    };
+
+    let outcome = call(
+        &runtime,
+        Some(host as Arc<dyn BrowserHost>),
+        json!({
+            "browserId": "browser-1",
+            "region": { "x": 15, "y": 25, "width": 300, "height": 150 },
+            "delayMs": 0
+        }),
+        Path::new("."),
+    )
+    .await;
+
+    assert!(
+        outcome.ok,
+        "the live region capture must succeed: {}",
+        outcome.content
+    );
+    assert_eq!(outcome.attachments.len(), 1);
+    assert_eq!(session.measures(), 0);
+    assert_eq!(session.captures(), 1);
+    let specs = session.capture_specs();
+    assert_eq!(specs.len(), 1);
+    assert_eq!(specs[0].clip, Some(expected_region));
+    assert!(!specs[0].full_page);
+    assert_eq!(session.scroll_offset_reads(), 1);
+    assert_eq!(session.viewports(), Vec::<(u32, u32)>::new());
+    assert_eq!(session.scrolls(), Vec::<(f64, f64)>::new());
+}
+
+#[tokio::test]
+async fn one_shot_region_offset_failure_is_the_capture_evaluation_error() {
+    let session = RecordingSession::new();
+    session.script_scroll_offset_error(
+        "screenshot could not read the page scroll offset (scripted evaluation failure)",
+    );
+    let host = StubHost::new();
+    host.script_session(session.clone());
+    let runtime = registry(Some(browser_options(0)));
+
+    let outcome = call(
+        &runtime,
+        Some(host as Arc<dyn BrowserHost>),
+        json!({
+            "url": "https://example.com/",
+            "region": { "x": 0, "y": 0, "width": 100, "height": 100 },
+            "delayMs": 0
+        }),
+        Path::new("."),
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.content,
+        "Tool \"screenshot\" failed: screenshot could not read the page scroll offset (scripted evaluation failure)"
+    );
+    assert_eq!(session.scroll_offset_reads(), 1);
+    assert_eq!(session.captures(), 0);
+    assert_eq!(session.scrolls(), Vec::<(f64, f64)>::new());
+}
+
+#[tokio::test]
+async fn one_shot_region_hard_profile_failure_names_the_region_lever() {
+    let session = RecordingSession::empty();
+    let host = StubHost::new();
+    host.script_session(session.clone());
+    let runtime = registry(Some(browser_options(0)));
+
+    let outcome = call(
+        &runtime,
+        Some(host as Arc<dyn BrowserHost>),
+        json!({
+            "url": "https://example.com/",
+            "region": { "x": 0, "y": 0, "width": 100, "height": 100 },
+            "maxBytes": 8,
+            "delayMs": 0
+        }),
+        Path::new("."),
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.content,
+        "Tool \"screenshot\" failed: screenshot could not emit a valid region image under the attachment limit; make the \"region\" smaller."
+    );
+    assert_eq!(session.captures(), 10);
+    assert_eq!(session.scroll_offset_reads(), 1);
+}
+
+#[tokio::test]
+async fn live_region_offset_failure_is_the_capture_evaluation_error() {
+    let session = RecordingSession::new();
+    session.script_scroll_offset_error(
+        "browser could not read the instance scroll offset (scripted evaluation failure)",
+    );
+    let host = StubHost::new();
+    host.with_instance("browser-1", session.clone());
+    let runtime = registry(Some(browser_options(0)));
+
+    let outcome = call(
+        &runtime,
+        Some(host as Arc<dyn BrowserHost>),
+        json!({
+            "browserId": "browser-1",
+            "region": { "x": 0, "y": 0, "width": 100, "height": 100 },
+            "delayMs": 0
+        }),
+        Path::new("."),
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.content,
+        "Tool \"screenshot\" failed: browser could not read the instance scroll offset (scripted evaluation failure)"
+    );
+    assert_eq!(session.scroll_offset_reads(), 1);
+    assert_eq!(session.captures(), 0);
+    assert_eq!(session.scrolls(), Vec::<(f64, f64)>::new());
+}
+
+#[tokio::test]
+async fn live_region_hard_profile_failure_names_the_region_lever() {
+    let session = RecordingSession::empty();
+    let host = StubHost::new();
+    host.with_instance("browser-1", session.clone());
+    let runtime = registry(Some(browser_options(0)));
+
+    let outcome = call(
+        &runtime,
+        Some(host as Arc<dyn BrowserHost>),
+        json!({
+            "browserId": "browser-1",
+            "region": { "x": 0, "y": 0, "width": 100, "height": 100 },
+            "maxBytes": 8,
+            "delayMs": 0
+        }),
+        Path::new("."),
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.content,
+        "Tool \"screenshot\" failed: screenshot could not fit the live region under \"maxBytes\" (8); no valid image fits the attachment profile. Make the \"region\" smaller or kill the instance and start it again with a smaller \"viewport\"."
+    );
+    assert_eq!(session.captures(), 10);
+    assert_eq!(session.scroll_offset_reads(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -946,14 +1494,65 @@ async fn the_browser_id_arm_captures_the_instance_page() {
     // The instance stays open: no close is this arm's (the page is the instance's).
 }
 
+#[tokio::test]
+async fn live_target_miss_degrades_with_quality_reduced() {
+    let session = RecordingSession::new();
+    let host = StubHost::new();
+    host.with_instance("browser-1", session.clone());
+    let runtime = registry(Some(browser_options(0)));
+    let outcome = call(
+        &runtime,
+        Some(host as Arc<dyn BrowserHost>),
+        json!({ "browserId": "browser-1", "maxBytes": 8, "delayMs": 0 }),
+        Path::new("."),
+    )
+    .await;
+
+    assert!(
+        outcome.ok,
+        "the live profile-valid fallback must succeed: {}",
+        outcome.content
+    );
+    assert_eq!(outcome.content, "");
+    assert_eq!(outcome.attachments[0].size, 9);
+    assert_eq!(
+        outcome.media.as_ref().expect("media")[0]["qualityReduced"],
+        json!(true)
+    );
+    assert_eq!(session.captures(), 10);
+    assert_eq!(session.measures(), 0);
+}
+
+#[tokio::test]
+async fn live_hard_profile_failure_uses_the_live_remedies() {
+    let session = RecordingSession::empty();
+    let host = StubHost::new();
+    host.with_instance("browser-1", session.clone());
+    let runtime = registry(Some(browser_options(0)));
+    let outcome = call(
+        &runtime,
+        Some(host as Arc<dyn BrowserHost>),
+        json!({ "browserId": "browser-1", "maxBytes": 8, "delayMs": 0 }),
+        Path::new("."),
+    )
+    .await;
+
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.content,
+        "Tool \"screenshot\" failed: screenshot could not fit the live page under \"maxBytes\" (8); no valid image fits the attachment profile. Use \"fullPage\": false, choose a smaller \"maxBytes\", or kill the instance and start it again with a smaller \"viewport\"."
+    );
+    assert_eq!(session.captures(), 10);
+}
+
 // ---------------------------------------------------------------------------
 // The target formula and the cap gate
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_configured_max_bytes_becomes_the_target_and_its_own_sentence() {
-    // Config 8: the canned 9-byte capture misses EVERY rung, and the failure names the
-    // argument the caller owns (fit_labels_for_target's target-specific wording, R6).
+async fn a_missed_max_bytes_target_returns_the_best_encoding_with_quality_reduced() {
+    // Config 8: the canned 9-byte capture misses EVERY rung but fits the 20 MiB profile.
+    // Both configured and per-call targets degrade instead of discarding that valid image.
     let host = StubHost::new();
     let runtime = registry(Some(browser_options(8)));
     let outcome = call(
@@ -964,13 +1563,27 @@ async fn a_configured_max_bytes_becomes_the_target_and_its_own_sentence() {
     )
     .await;
 
-    assert!(!outcome.ok);
+    assert!(
+        outcome.ok,
+        "the profile-valid fallback must succeed: {}",
+        outcome.content
+    );
+    assert_eq!(outcome.content, "");
+    assert_eq!(outcome.attachments.len(), 1);
+    assert_eq!(outcome.attachments[0].size, 9);
     assert_eq!(
-        outcome.content,
-        "Tool \"screenshot\" failed: screenshot could not fit the page under \"maxBytes\" (8); raise it or narrow the viewport."
+        outcome.media,
+        Some(json!([{
+            "id": "shot-1",
+            "kind": "image",
+            "name": "screenshot.png",
+            "mime": "image/png",
+            "size": 9,
+            "qualityReduced": true
+        }]))
     );
 
-    // A per-call target overrides the configured one, with the same sentence.
+    // A per-call target overrides the configured one and carries the same marker.
     let outcome = call(
         &runtime,
         Some(host.clone() as Arc<dyn BrowserHost>),
@@ -979,10 +1592,22 @@ async fn a_configured_max_bytes_becomes_the_target_and_its_own_sentence() {
     )
     .await;
 
-    assert!(!outcome.ok);
+    assert!(
+        outcome.ok,
+        "the per-call fallback must succeed: {}",
+        outcome.content
+    );
+    assert_eq!(outcome.attachments[0].size, 9);
     assert_eq!(
-        outcome.content,
-        "Tool \"screenshot\" failed: screenshot could not fit the page under \"maxBytes\" (8); raise it or narrow the viewport."
+        outcome.media,
+        Some(json!([{
+            "id": "shot-1",
+            "kind": "image",
+            "name": "screenshot.png",
+            "mime": "image/png",
+            "size": 9,
+            "qualityReduced": true
+        }]))
     );
 }
 
@@ -1158,7 +1783,7 @@ const RUNG_ORDER: [&str; 10] = [
 #[tokio::test]
 async fn the_ladder_walks_the_rung_order_and_fails_with_the_profile_sentence() {
     let sink = ScriptedSink::new(|_| 100);
-    let error = fit::fit_screenshot(&sink, 50, 1280, 100, false, &fit::default_fit_labels())
+    let error = fit::fit_screenshot_strict(&sink, 50, 1280, 100, false, &fit::default_fit_labels())
         .await
         .expect_err("nothing fits");
 
@@ -1196,6 +1821,50 @@ async fn the_first_rung_that_fits_wins_and_zero_bytes_is_never_a_fit() {
 }
 
 #[tokio::test]
+async fn best_effort_keeps_the_smallest_profile_valid_encoding_and_marks_the_target_miss() {
+    let sink = ScriptedSink::new(|signature| {
+        if signature == "Jpeg/Css/Some(60)/None" {
+            60
+        } else {
+            100
+        }
+    });
+    let labels = fit::fit_labels_for_target(50, 1_000);
+    let fitted = fit::fit_screenshot(&sink, 50, 1280, 100, false, &labels)
+        .await
+        .expect("a profile-valid best effort image");
+
+    assert_eq!(fitted.tiles, 1);
+    assert_eq!(fitted.images.len(), 1);
+    assert_eq!(fitted.images[0].data.len(), 60);
+    assert_eq!(fitted.images[0].mime, "image/jpeg");
+    assert!(fitted.quality_reduced);
+    assert_eq!(sink.log(), RUNG_ORDER);
+}
+
+#[tokio::test]
+async fn best_effort_still_refuses_when_no_image_fits_the_attachment_profile() {
+    let sink = ScriptedSink::new(|_| 1_001);
+    let labels = fit::fit_labels_for_target(50, 1_000);
+    let profile_labels = fit::default_fit_labels();
+    let error = fit::fit_screenshot_best_effort(
+        &sink,
+        50,
+        1_000,
+        1280,
+        100,
+        false,
+        &labels,
+        &profile_labels,
+    )
+    .await
+    .expect_err("an over-profile image is not a fallback");
+
+    assert_eq!(error, fit::FIT_FAILURE_MESSAGE);
+    assert_eq!(sink.log(), RUNG_ORDER);
+}
+
+#[tokio::test]
 async fn full_page_tiling_cuts_equal_bands_and_the_escalation_walks_2_3_4() {
     // Height 100, single capture over target: count 2 fits (bands of 50).
     let sink = ScriptedSink::new(|signature| {
@@ -1205,9 +1874,10 @@ async fn full_page_tiling_cuts_equal_bands_and_the_escalation_walks_2_3_4() {
             50
         }
     });
-    let fitted = fit::fit_screenshot(&sink, 100, 1280, 100, true, &fit::default_fit_labels())
-        .await
-        .expect("two bands fit");
+    let fitted =
+        fit::fit_screenshot_strict(&sink, 100, 1280, 100, true, &fit::default_fit_labels())
+            .await
+            .expect("two bands fit");
 
     assert_eq!(fitted.tiles, 2);
     assert_eq!(fitted.images.len(), 2);
@@ -1230,9 +1900,10 @@ async fn full_page_tiling_cuts_equal_bands_and_the_escalation_walks_2_3_4() {
         // The band's own height decides: 50-tall bands miss, 34-tall bands fit.
         if signature.contains("50.0)") { 150 } else { 50 }
     });
-    let fitted = fit::fit_screenshot(&sink, 100, 1280, 100, true, &fit::default_fit_labels())
-        .await
-        .expect("three bands fit");
+    let fitted =
+        fit::fit_screenshot_strict(&sink, 100, 1280, 100, true, &fit::default_fit_labels())
+            .await
+            .expect("three bands fit");
 
     assert_eq!(fitted.tiles, 3);
     assert_eq!(fitted.images.len(), 3);
@@ -1266,6 +1937,29 @@ async fn a_tall_page_starts_at_the_smallest_count_that_clears_the_ceiling() {
             "Png/Device/None/Some((0.0, 26668.0, 1280.0, 13332.0))",
         ]
     );
+}
+
+#[tokio::test]
+async fn best_effort_tall_capture_marks_the_reduced_complete_tile_set() {
+    let sink = ScriptedSink::new(|_| 100);
+    let labels = fit::default_fit_labels();
+    let fitted =
+        fit::fit_screenshot_best_effort(&sink, 50, 1_000, 1280, 40_000, true, &labels, &labels)
+            .await
+            .expect("the complete reduced tile set");
+
+    assert_eq!(fitted.tiles, 3);
+    assert_eq!(fitted.images.len(), 3);
+    assert!(fitted.quality_reduced);
+    assert_eq!(
+        fitted
+            .images
+            .iter()
+            .map(|image| image.data.len())
+            .collect::<Vec<_>>(),
+        vec![100, 100, 100]
+    );
+    assert_eq!(sink.log().len(), 30);
 }
 
 #[tokio::test]
@@ -1311,6 +2005,21 @@ async fn the_labels_are_the_callers_and_the_target_picks_the_pair() {
         fit::fit_labels_for_target(0, PROFILE),
         fit::default_fit_labels()
     );
+}
+
+#[test]
+fn live_fit_labels_offer_only_remedies_the_live_call_or_restart_can_take() {
+    let labels = fit::fit_labels_for_live(50, 1_000);
+    assert_eq!(
+        labels.fit_failure,
+        "screenshot could not fit the live page under \"maxBytes\" (50); no valid image fits the attachment profile. Use \"fullPage\": false, choose a smaller \"maxBytes\", or kill the instance and start it again with a smaller \"viewport\"."
+    );
+    assert_eq!(labels.tile_cap, fit::LIVE_TILE_CAP_MESSAGE);
+    assert!(!labels.fit_failure.contains("narrow the viewport"));
+
+    let profile = fit::fit_labels_for_live(1_000, 1_000);
+    assert_eq!(profile.fit_failure, fit::LIVE_PROFILE_FIT_FAILURE_MESSAGE);
+    assert_eq!(profile.tile_cap, fit::LIVE_TILE_CAP_MESSAGE);
 }
 
 #[test]

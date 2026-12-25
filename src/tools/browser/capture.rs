@@ -1,9 +1,9 @@
 //! The capture value types and the PURE page-script helpers: `<base>` injection (TS
 //! `playwright.ts:1318-1358`), the settlement/geometry scripts (`:1401-1430`), the file
 //! source policy (extension set, NUL refusal, preflight — `playwright.ts:511-557`), and
-//! the `file://` URL spelling used by the gate's lexical prefix check.
+//! the canonical `file://` URL spelling shared by navigation and the gate's prefix check.
 //!
-//! Everything here is deterministic and browser-free, which is what makes it unit-testable.
+//! No browser is required; existing-path canonicalization uses only the local filesystem.
 
 use std::path::{Path, PathBuf};
 
@@ -67,8 +67,11 @@ pub const DEFAULT_DEVICE_SCALE_FACTOR: f64 = 1.0;
 pub const TIMEOUT_MS_MIN: u64 = 1_000;
 /// The op-timeout ceiling.
 pub const TIMEOUT_MS_MAX: u64 = 120_000;
-/// The default op timeout (TS `DEFAULT_INSTANCE_TIMEOUT_MS`).
+/// The default launch/screenshot op timeout (TS `DEFAULT_INSTANCE_TIMEOUT_MS`).
 pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// The default click/type interaction budget. Launch and screenshot deliberately keep the
+/// longer [`DEFAULT_TIMEOUT_MS`]; a user-scale action should not wait 30 seconds for a typo.
+pub const DEFAULT_INTERACTION_TIMEOUT_MS: u64 = 10_000;
 
 /// Validate a viewport against the tool schema bounds; `Ok(())` or the refusal sentence.
 pub fn viewport_within(spec: &ViewportSpec) -> Result<(), String> {
@@ -397,8 +400,9 @@ fn encode_absolute_path(absolute: &Path) -> String {
     for component in absolute.components() {
         match component {
             std::path::Component::RootDir => out.push('/'),
-            // `..` survives as a literal segment (the TS `pathToFileURL` keeps them too);
-            // `.` carries no segment.
+            // Existing paths are canonicalized before encoding. This arm is the compatibility
+            // fallback for nonexistent paths, whose original error behavior must not change;
+            // `.` still carries no segment.
             std::path::Component::ParentDir => {
                 if !out.ends_with('/') {
                     out.push('/');
@@ -457,11 +461,22 @@ fn absolute_of(path: &Path) -> PathBuf {
     }
 }
 
-/// The `file://` URL spelling of a DIRECTORY, for the gate's LEXICAL prefix check (TS
-/// `url.pathToFileURL(dir).href`, trailing slash kept).
+/// Match Chromium's normalized file URL and the gate's real directory boundary. Canonicalizing
+/// only existing paths resolves `.`/`..` and symlink directories while preserving the established
+/// lexical spelling (and therefore the existing missing-file error) for nonexistent inputs.
+fn normalized_file_path(path: &Path) -> PathBuf {
+    let absolute = absolute_of(path);
+    std::fs::canonicalize(&absolute).unwrap_or(absolute)
+}
+
+/// The `file://` URL spelling of a DIRECTORY, for the gate's canonical prefix check. The trailing
+/// slash is kept so a sibling such as `pages-other` cannot satisfy the `pages/` grant.
 #[must_use]
 pub fn directory_to_file_url(directory: &Path) -> String {
-    let mut url = format!("file://{}", encode_absolute_path(&absolute_of(directory)));
+    let mut url = format!(
+        "file://{}",
+        encode_absolute_path(&normalized_file_path(directory))
+    );
 
     if !url.ends_with('/') {
         url.push('/');
@@ -502,5 +517,8 @@ pub fn percent_decode_path(path: &str) -> Option<String> {
 /// there is no Rust-side read cap — spec §5 step 7).
 #[must_use]
 pub fn file_url_of(path: &Path) -> String {
-    format!("file://{}", encode_absolute_path(&absolute_of(path)))
+    format!(
+        "file://{}",
+        encode_absolute_path(&normalized_file_path(path))
+    )
 }

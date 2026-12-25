@@ -49,7 +49,7 @@ use typecrate_harness::events;
 use typecrate_harness::listen::{self, ListenConfig, ListenFlags, ListenPort};
 use typecrate_harness::manifest;
 use typecrate_harness::package_root;
-use typecrate_harness::runtime;
+use typecrate_harness::runtime::{self, RuntimeRoot};
 use typecrate_harness::server;
 
 /// Exit code for a clean Ctrl+C/SIGTERM shutdown.
@@ -156,6 +156,40 @@ reference's own launchers set process.exitCode = 1 for all three and never use 2
 The process stops on Ctrl+C (and SIGTERM on unix) after draining in-flight
 requests and writing its final durable document.";
 
+/// Chat's standalone profile uses the same listener and dispatcher with chat-owned defaults.
+const CHAT_HELP: &str = "\
+chat-server - the standalone chat listener and /v1/harness control plane
+
+USAGE:
+    cargo run --bin chat-server -- [COMMAND] [OPTIONS]
+    chat-server [COMMAND] [OPTIONS]
+
+COMMANDS:
+    (none) | serve        Bind and serve until Ctrl+C or SIGTERM.
+    parity               Serve for a probe and print PARITY-LISTEN {json}.
+    parity-manifest      Write the Harness surface manifest and exit.
+
+OPTIONS:
+    -h, --help               Print this help and exit.
+        --host <host>        Bind host. Default 127.0.0.1.
+        --port <port|auto>   Port, 0..=65535, or auto. Default 5182; parity defaults to auto.
+        --database-root <dir>
+                             Durable chat root. Default @underload/chat/temporary/harness.
+                             An explicitly blank value requests in-memory storage.
+        --static-root <dir>  Serve the built chat UI from this absolute directory.
+        --no-static          Disable the static mirror, including the built-dist default.
+
+ENVIRONMENT (flag -> CHAT_ASSISTANT_* -> HARNESS_* -> default):
+    CHAT_ASSISTANT_PORT | CHAT_ASSISTANT_HOST | CHAT_ASSISTANT_DATABASE_ROOT
+    CHAT_ASSISTANT_STATIC_ROOT
+    CHAT_ASSISTANT_PROVIDER_URL  -> HARNESS_BASE_URL
+    CHAT_ASSISTANT_API_KEY       -> HARNESS_API_KEY -> OPENAI_API_KEY
+    CHAT_ASSISTANT_MODEL         -> HARNESS_MODEL
+
+The listener serves /v1/harness, /v1/harness/stream, /v1/chat-assistant and the existing
+static mirror. Harness REST/stream and the facade share one listener and one runtime cache.
+";
+
 /// The resolved configuration the process runs on.
 #[derive(Debug)]
 struct Config {
@@ -166,8 +200,35 @@ struct Config {
     listen: ListenConfig,
     /// The delivery half of the router: the static mirror, which is all the reference has.
     delivery: server::Delivery,
-    database_root: PathBuf,
+    /// `None` is the explicit in-memory spelling for either profile. A missing flag still resolves
+    /// to the profile's durable default; only an explicitly blank value produces `None`.
+    database_root: Option<PathBuf>,
+    /// Which standalone configuration profile this process is running.
+    profile: Profile,
     help: bool,
+}
+
+/// The two standalone profiles share flags, binding, router and shutdown machinery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Generic,
+    Chat,
+}
+
+impl Profile {
+    fn program(self) -> &'static str {
+        match self {
+            Self::Generic => "typecrate-harness-server",
+            Self::Chat => "chat-server",
+        }
+    }
+
+    fn help(self) -> &'static str {
+        match self {
+            Self::Generic => HELP,
+            Self::Chat => CHAT_HELP,
+        }
+    }
 }
 
 /// What the process was asked to do.
@@ -181,40 +242,49 @@ enum Command {
     },
 }
 
+#[allow(dead_code)] // also compiled as a module by `chat-server.rs`
 fn main() {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    std::process::exit(run_profile(Profile::Generic));
+}
 
-    let config = match resolve(&args) {
+/// Entry point used by the dedicated `chat-server` binary target.
+pub fn run_chat_server() -> i32 {
+    run_profile(Profile::Chat)
+}
+
+fn run_profile(profile: Profile) -> i32 {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let program = profile.program();
+
+    let resolved = match profile {
+        Profile::Generic => resolve(&args),
+        Profile::Chat => resolve_profile(Profile::Chat, &args),
+    };
+    let config = match resolved {
         Ok(config) => config,
         Err(message) => {
-            eprintln!("typecrate-harness-server: {message}\n\n{HELP}");
-            std::process::exit(EXIT_FAILURE);
+            eprintln!("{program}: {message}\n\n{}", profile.help());
+            return EXIT_FAILURE;
         }
     };
 
     if config.help {
-        println!("{HELP}");
-        std::process::exit(EXIT_OK);
+        println!("{}", profile.help());
+        return EXIT_OK;
     }
 
     // The manifest is a read of the compiled-in table: it needs no provider, no lane and no socket,
     // so it runs BEFORE the support gate. A probe that wants the table must get it even in a
     // deployment whose environment this build would refuse.
     if let Command::ParityManifest { out } = &config.command {
-        std::process::exit(write_manifest(out, config.delivery.static_root.as_deref()));
+        return write_manifest(out, config.delivery.static_root.as_deref(), profile);
     }
 
-    // THE RUNTIME-SUPPORT GATE, before anything is bound. The TypeScript standalone start aborts on
-    // an unusable runtime setting (`start.ts` -> the config loader throws), and this build has no
-    // worker backend at all, so a `worker` deployment has to fail HERE rather than quietly serve
-    // every turn inline behind the operator's back.
-    //
-    // Exit 1, not 2: the CLI usage was valid - the DEPLOYMENT asked for something this executable
-    // cannot provide - so a supervisor restart does not help and the environment edit does.
-    if let Err(error) = startup_support_check() {
-        eprintln!("typecrate-harness-server: {}", error.message);
-
-        std::process::exit(EXIT_FAILURE);
+    // THE RUNTIME-SUPPORT GATE, before anything is bound. Chat validates the mapped Harness
+    // settings; the generic profile keeps reading the ordinary Harness environment.
+    if let Err(error) = startup_support_check_for(profile) {
+        eprintln!("{program}: {}", error.message);
+        return EXIT_FAILURE;
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -223,34 +293,36 @@ fn main() {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("typecrate-harness-server: could not start the tokio runtime: {error}");
-            std::process::exit(EXIT_FAILURE);
+            eprintln!("{program}: could not start the tokio runtime: {error}");
+            return EXIT_FAILURE;
         }
     };
 
-    std::process::exit(runtime.block_on(run(config)));
+    runtime.block_on(run(config))
 }
 
 /// Writes the surface manifest to a file or to stdout. 0 on success, 1 when the file could not be
 /// written - the same "could not do the thing" class as a refused bind.
-fn write_manifest(out: &Option<PathBuf>, static_root: Option<&std::path::Path>) -> i32 {
+fn write_manifest(
+    out: &Option<PathBuf>,
+    static_root: Option<&std::path::Path>,
+    profile: Profile,
+) -> i32 {
     let text = manifest::manifest_text(static_root);
+    let program = profile.program();
 
     match out.as_deref() {
         Some(path) => match std::fs::write(path, &text) {
             Ok(()) => {
                 eprintln!(
-                    "typecrate-harness-server: wrote the surface manifest to {}",
+                    "{program}: wrote the surface manifest to {}",
                     path.display()
                 );
 
                 EXIT_OK
             }
             Err(error) => {
-                eprintln!(
-                    "typecrate-harness-server: could not write `{}`: {error}",
-                    path.display()
-                );
+                eprintln!("{program}: could not write `{}`: {error}", path.display());
 
                 EXIT_FAILURE
             }
@@ -271,8 +343,12 @@ fn write_manifest(out: &Option<PathBuf>, static_root: Option<&std::path::Path>) 
 /// The provider refusals ride along for free: a bad `HARNESS_BASE_URL` is a startup abort in
 /// TypeScript too, and printing it before the bind is what stops the banner from advertising a
 /// server whose first request would fail.
-fn startup_support_check() -> Result<(), ApiError> {
-    let loaded = config::load_server_config(&environment::harness_runtime_env())?;
+fn startup_support_check_for(profile: Profile) -> Result<(), ApiError> {
+    let environment = environment::harness_runtime_env();
+    let loaded = match profile {
+        Profile::Generic => config::load_server_config(&environment)?,
+        Profile::Chat => listen::chat_server_config(&environment)?,
+    };
 
     runtime::validate_supported_execution(&loaded)
 }
@@ -285,6 +361,8 @@ struct Flags {
     port: Option<String>,
     static_root: Option<PathBuf>,
     database_root: Option<PathBuf>,
+    /// Chat-only explicit API-only switch; it wins over every static-root environment tier.
+    no_static: bool,
     help: bool,
     out: Option<Option<PathBuf>>,
 }
@@ -298,17 +376,52 @@ fn resolve(args: &[OsString]) -> Result<Config, String> {
     resolve_in(&environment::harness_runtime_env(), args)
 }
 
-/// The pure half: one environment map in, one configuration out.
+fn resolve_profile(profile: Profile, args: &[OsString]) -> Result<Config, String> {
+    let help_requested = args.iter().any(|arg| {
+        arg.as_os_str() == "--help" || (profile == Profile::Chat && arg.as_os_str() == "-h")
+    });
+    let default_static = if profile == Profile::Chat && !help_requested {
+        package_root::default_chat_static_root_if_present()
+    } else {
+        None
+    };
+
+    let environment = environment::harness_runtime_env();
+    match profile {
+        Profile::Generic => resolve_profile_in(profile, &environment, args, default_static),
+        Profile::Chat => resolve_chat_in(&environment, args, default_static),
+    }
+}
+
+/// The pure generic half: one environment map in, one configuration out.
 fn resolve_in(
     env: &std::collections::BTreeMap<String, String>,
     args: &[OsString],
 ) -> Result<Config, String> {
+    resolve_profile_in(Profile::Generic, env, args, None)
+}
+
+/// Pure chat resolution with an injected built-UI default, so tests never depend on the checkout's
+/// current `packages/loadscript/chat/dist` state.
+fn resolve_chat_in(
+    env: &std::collections::BTreeMap<String, String>,
+    args: &[OsString],
+    default_static: Option<PathBuf>,
+) -> Result<Config, String> {
+    resolve_profile_in(Profile::Chat, env, args, default_static)
+}
+
+fn resolve_profile_in(
+    profile: Profile,
+    env: &std::collections::BTreeMap<String, String>,
+    args: &[OsString],
+    default_static: Option<PathBuf>,
+) -> Result<Config, String> {
     let (command_name, rest) = split_subcommand(args);
     let command_label = command_name.unwrap_or(SERVE);
-    let flags = parse_flags(rest)?;
+    let flags = parse_flags_for(profile, rest)?;
 
     let command = match command_name {
-        // No subcommand is the form this CLI has always had: bare flags mean `serve`.
         None => Command::Serve,
         Some(SERVE) => Command::Serve,
         Some(PARITY) => Command::Parity,
@@ -321,9 +434,13 @@ fn resolve_in(
     if flags.help {
         return Ok(Config {
             command,
-            listen: help_defaults(),
+            listen: help_defaults_for(profile),
             delivery: server::Delivery::default(),
-            database_root: package_root::default_database_root(),
+            database_root: Some(match profile {
+                Profile::Generic => package_root::default_database_root(),
+                Profile::Chat => package_root::default_chat_database_root(),
+            }),
+            profile,
             help: true,
         });
     }
@@ -334,48 +451,75 @@ fn resolve_in(
         ));
     }
 
-    // A probe wants a port it does not have to negotiate for; an operator's listener keeps the
-    // reference's documented port.
+    // A probe asks for a free port; an operator keeps the profile's documented default.
     let default_port = if command == Command::Parity {
         ListenPort::Auto
     } else {
-        ListenPort::Fixed(listen::DEFAULT_PORT)
+        ListenPort::Fixed(match profile {
+            Profile::Generic => listen::DEFAULT_PORT,
+            Profile::Chat => listen::CHAT_DEFAULT_PORT,
+        })
     };
 
-    let listen = listen::resolve(
-        env,
-        &ListenFlags {
-            port: flags.port.clone(),
-            host: flags.host.clone(),
-            static_root: flags.static_root.clone(),
+    let listen_flags = ListenFlags {
+        port: flags.port.clone(),
+        host: flags.host.clone(),
+        // `--no-static` is an explicit override, so even a malformed lower-priority static root
+        // must not prevent an API-only start.
+        static_root: if profile == Profile::Chat && flags.no_static {
+            None
+        } else {
+            flags.static_root.clone()
         },
-        default_port,
-    )?;
+    };
+    let listener_env = if profile == Profile::Chat && flags.no_static {
+        let mut values = env.clone();
+        values.remove(listen::CHAT_STATIC_ROOT_ENV);
+        values.remove(listen::STATIC_ROOT_ENV);
+        values
+    } else {
+        env.clone()
+    };
+    let listen = match profile {
+        Profile::Generic => listen::resolve(&listener_env, &listen_flags, default_port)?,
+        Profile::Chat => listen::resolve_chat(&listener_env, &listen_flags, default_port)?,
+    };
 
-    // The mirror is OFF unless the operator named a directory (`start.ts:396-402`, and `dev.ts:123`
-    // passes `staticRoot: null`). That is the whole delivery surface: the reference answers no HTML
-    // document of its own, so this launcher has no docs flag either and `Delivery` carries exactly the
-    // one member the reference's `staticRoot` has.
-    let delivery = server::Delivery {
-        static_root: listen.static_root.clone(),
+    // Generic delivery remains opt-in. Chat instead falls back to the built Loadscript UI only
+    // when no explicit static root was supplied, and `--no-static` wins over every tier.
+    let static_root = match profile {
+        Profile::Generic => listen.static_root.clone(),
+        Profile::Chat if flags.no_static => None,
+        Profile::Chat => listen.static_root.clone().or(default_static),
+    };
+    let delivery = server::Delivery { static_root };
+
+    let database_root = match profile {
+        Profile::Generic => match flags.database_root.clone() {
+            Some(root) if root.as_os_str().to_string_lossy().trim().is_empty() => None,
+            Some(root) => Some(root),
+            None => Some(package_root::default_database_root()),
+        },
+        Profile::Chat => listen::resolve_chat_database_root(env, flags.database_root.as_deref()),
     };
 
     Ok(Config {
         command,
         listen,
         delivery,
-        database_root: flags
-            .database_root
-            .clone()
-            .unwrap_or_else(package_root::default_database_root),
+        database_root,
+        profile,
         help: false,
     })
 }
 
 /// The `Config` `--help` returns when nothing else parses: the defaults, with no claim about a bind.
-fn help_defaults() -> ListenConfig {
+fn help_defaults_for(profile: Profile) -> ListenConfig {
     ListenConfig {
-        port: ListenPort::Fixed(listen::DEFAULT_PORT),
+        port: ListenPort::Fixed(match profile {
+            Profile::Generic => listen::DEFAULT_PORT,
+            Profile::Chat => listen::CHAT_DEFAULT_PORT,
+        }),
         host: listen::DEFAULT_HOST.to_owned(),
         static_root: None,
     }
@@ -399,8 +543,9 @@ fn split_subcommand(args: &[OsString]) -> (Option<&str>, &[OsString]) {
     (Some(first), &args[1..])
 }
 
-/// Reads the flag spellings, without validating any value.
-fn parse_flags(args: &[OsString]) -> Result<Flags, String> {
+/// Reads the flag spellings for one standalone profile. Chat gives `-h` to help, as the TypeScript
+/// chat CLI does; the generic listener keeps `-h` as its host shorthand.
+fn parse_flags_for(profile: Profile, args: &[OsString]) -> Result<Flags, String> {
     let mut flags = Flags::default();
     let mut index = 0;
 
@@ -413,12 +558,12 @@ fn parse_flags(args: &[OsString]) -> Result<Flags, String> {
 
         match flag {
             "--help" => flags.help = true,
-            // `-h` is the HOST flag, so the help short form is deliberately absent: a CLI that
-            // reuses `-h` for two things cannot be scripted.
+            "-h" if profile == Profile::Chat => flags.help = true,
             "-h" | "--host" => flags.host = Some(take_text(args, &mut index, flag)?),
             "--port" => flags.port = Some(take_text(args, &mut index, flag)?),
             "--static-root" => flags.static_root = Some(take_path(args, &mut index, flag)?),
             "--database-root" => flags.database_root = Some(take_path(args, &mut index, flag)?),
+            "--no-static" if profile == Profile::Chat => flags.no_static = true,
             "--out" => {
                 // `--out` alone (or `--out -`) is stdout; `--out <path>` is that file.
                 flags.out = Some(next_path(args, &mut index));
@@ -470,10 +615,28 @@ fn next_path(args: &[OsString], index: &mut usize) -> Option<PathBuf> {
 
 /// Binds, prints the banner, serves, then checkpoints the durable document.
 async fn run(config: Config) -> i32 {
+    // Blank roots are true memory mode in either standalone profile. Each process gets a fresh
+    // logical identity; an absent root is never replaced by the durable default.
+    let database_root = match config.database_root.clone() {
+        None => RuntimeRoot::memory(),
+        Some(root) => RuntimeRoot::Durable(root),
+    };
+    let program = config.profile.program();
+
+    // A9's manifest is startup input, not a lazy request setting. Parse and compose it for the chat
+    // root before the single bind and before PARITY-LISTEN; malformed or unsupported JSON therefore
+    // exits nonzero with a stderr diagnostic instead of leaving waitForParity waiting for a line.
+    if config.profile == Profile::Chat {
+        if let Err(error) = server::prepare_chat_deployment_root(&database_root) {
+            eprintln!("{program}: {}", error.message);
+            return EXIT_FAILURE;
+        }
+    }
+
     let address = match config.listen.address() {
         Ok(address) => address,
         Err(message) => {
-            eprintln!("typecrate-harness-server: {message}");
+            eprintln!("{program}: {message}");
 
             return EXIT_FAILURE;
         }
@@ -486,14 +649,14 @@ async fn run(config: Config) -> i32 {
         Ok(listener) => listener,
         Err(error) if error.kind() == ErrorKind::AddrInUse => {
             eprintln!(
-                "typecrate-harness-server: cannot bind {address} - address already in use. \
+                "{program}: cannot bind {address} - address already in use. \
                  Nothing was killed; pass --host/--port or free the port first."
             );
 
             return EXIT_FAILURE;
         }
         Err(error) => {
-            eprintln!("typecrate-harness-server: cannot bind {address}: {error}");
+            eprintln!("{program}: cannot bind {address}: {error}");
 
             return EXIT_FAILURE;
         }
@@ -504,9 +667,7 @@ async fn run(config: Config) -> i32 {
     let local = match listener.local_addr() {
         Ok(local) => local,
         Err(error) => {
-            eprintln!(
-                "typecrate-harness-server: bound {address} but cannot read its address: {error}"
-            );
+            eprintln!("{program}: bound {address} but cannot read its address: {error}");
 
             return EXIT_FAILURE;
         }
@@ -528,7 +689,7 @@ async fn run(config: Config) -> i32 {
         // The terminator is written explicitly: `listening_line` returns a bare line, and a probe
         // reading stdout by line would otherwise wait for a newline that never lands.
         if let Err(error) = stdout.write_all(format!("{line}\n").as_bytes()).await {
-            eprintln!("typecrate-harness-server: could not print the listen line: {error}");
+            eprintln!("{program}: could not print the listen line: {error}");
 
             return EXIT_FAILURE;
         }
@@ -536,7 +697,7 @@ async fn run(config: Config) -> i32 {
         // And the flush is not decoration: a probe connects after ONE line, so the write has to
         // reach the pipe now rather than whenever this long-lived process next writes.
         if let Err(error) = stdout.flush().await {
-            eprintln!("typecrate-harness-server: could not print the listen line: {error}");
+            eprintln!("{program}: could not print the listen line: {error}");
 
             return EXIT_FAILURE;
         }
@@ -553,41 +714,53 @@ async fn run(config: Config) -> i32 {
             println!("  static mirror:  {}", root.display());
         }
 
-        println!("  database root:  {}", config.database_root.display());
+        println!("  database root:  {}", database_root.path().display());
     }
 
-    let outcome = server::serve_on_with(
-        listener,
-        config.database_root.clone(),
-        config.delivery.clone(),
-        shutdown_signal(),
-    )
-    .await;
+    let outcome = if config.profile == Profile::Chat {
+        server::serve_chat_on_with(
+            listener,
+            database_root.clone(),
+            config.delivery.clone(),
+            shutdown_signal(config.profile),
+        )
+        .await
+    } else {
+        server::serve_on_with(
+            listener,
+            database_root.clone(),
+            config.delivery.clone(),
+            shutdown_signal(config.profile),
+        )
+        .await
+    };
 
     // The close order is the TS one (`start.ts:319-340`): stop the listener first, then make the
     // durable state consistent. `flush` is this crate's `dispose()` + `drainIo()`: the store writes
     // every document synchronously inside the mutation that produced it, so what is left at exit is
     // one final checkpoint of the sessions, the registry rows and the saved provider pair.
-    if let Err(error) = server::flush(&config.database_root) {
-        eprintln!(
-            "typecrate-harness-server: the final state write failed: {}",
-            error.message
-        );
+    let flush_result = if config.profile == Profile::Chat {
+        server::flush_all()
+    } else {
+        server::flush_root(&database_root)
+    };
+    if let Err(error) = flush_result {
+        eprintln!("{program}: the final state write failed: {}", error.message);
     }
 
     match outcome {
         Ok(()) => {
             // Parity keeps stdout clean for the probe, so the shutdown notice is a stderr line.
             if config.command == Command::Parity {
-                eprintln!("typecrate-harness-server: shutdown complete");
+                eprintln!("{program}: shutdown complete");
             } else {
-                println!("typecrate-harness-server: shutdown complete");
+                println!("{program}: shutdown complete");
             }
 
             EXIT_OK
         }
         Err(error) => {
-            eprintln!("typecrate-harness-server: server error: {error}");
+            eprintln!("{program}: server error: {error}");
 
             EXIT_FAILURE
         }
@@ -624,10 +797,11 @@ fn banner_stream(local: SocketAddr) -> String {
 /// is what containers send and what a plain `kill <pid>` produces. A signal backend that is
 /// unavailable logs why and then waits forever, so one missing signal source cannot stop the server
 /// from starting.
-async fn shutdown_signal() {
+async fn shutdown_signal(profile: Profile) {
+    let program = profile.program();
     let ctrl_c = async {
         if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("typecrate-harness-server: Ctrl+C unavailable ({error})");
+            eprintln!("{program}: Ctrl+C unavailable ({error})");
             std::future::pending::<()>().await;
         }
     };
@@ -639,7 +813,7 @@ async fn shutdown_signal() {
                 signal.recv().await;
             }
             Err(error) => {
-                eprintln!("typecrate-harness-server: SIGTERM unavailable ({error})");
+                eprintln!("{program}: SIGTERM unavailable ({error})");
                 std::future::pending::<()>().await;
             }
         }
@@ -655,7 +829,7 @@ async fn shutdown_signal() {
         () = terminate => {}
     }
 
-    eprintln!("typecrate-harness-server: shutdown signal received, draining");
+    eprintln!("{program}: shutdown signal received, draining");
 }
 
 #[cfg(test)]
@@ -697,7 +871,7 @@ mod tests {
         assert_eq!(resolved.listen.port, ListenPort::Fixed(5181));
         assert_eq!(
             resolved.database_root,
-            package_root::default_database_root()
+            Some(package_root::default_database_root())
         );
         assert!(!resolved.help);
         // A bare listener serves no mirror (`start.ts:396-402`) and defaults to `serve`; the
@@ -705,6 +879,12 @@ mod tests {
         assert_eq!(resolved.delivery.static_root, None);
         assert!(!resolved.delivery.serves_outside_mount());
         assert_eq!(resolved.command, Command::Serve);
+    }
+
+    #[test]
+    fn blank_database_roots_are_memory_not_the_durable_default() {
+        assert_eq!(config(&["--database-root", ""]).database_root, None);
+        assert_eq!(config(&["--database-root", "   "]).database_root, None);
     }
 
     /// The port refusal is the launchers sentence (`dev.ts:104`, `cli/index.ts:379`):
@@ -1030,6 +1210,124 @@ mod tests {
         assert_eq!(
             parsed["delivery_surface"]["static_mirror"]["root"],
             serde_json::json!("/srv/ui/dist")
+        );
+    }
+
+    fn chat_env(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn chat_profile_defaults_to_5182_and_the_chat_package_root() {
+        let resolved =
+            resolve_chat_in(&empty_env(), &owned(&[]), None).expect("chat defaults resolve");
+
+        assert_eq!(resolved.profile, Profile::Chat);
+        assert_eq!(resolved.listen.port, ListenPort::Fixed(5182));
+        assert_eq!(
+            resolved.listen.address().unwrap().to_string(),
+            "127.0.0.1:5182"
+        );
+        assert_eq!(
+            resolved.database_root,
+            Some(package_root::default_chat_database_root())
+        );
+        assert_eq!(resolved.delivery.static_root, None);
+        // The generic profile remains on its original default and root.
+        assert_eq!(config(&[]).listen.port, ListenPort::Fixed(5181));
+    }
+
+    #[test]
+    fn chat_profile_flags_and_environment_keep_their_own_tiers() {
+        let values = chat_env(&[
+            (listen::CHAT_PORT_ENV, "6001"),
+            (listen::PORT_ENV, "5181"),
+            (listen::CHAT_HOST_ENV, "0.0.0.0"),
+            (listen::CHAT_DATABASE_ROOT_ENV, "/chat/env"),
+            (listen::CHAT_STATIC_ROOT_ENV, "/chat/static"),
+        ]);
+        let from_env = resolve_chat_in(&values, &owned(&[]), None).expect("chat env");
+        assert_eq!(from_env.listen.port, ListenPort::Fixed(6001));
+        assert_eq!(from_env.listen.host, "0.0.0.0");
+        assert_eq!(from_env.database_root, Some(PathBuf::from("/chat/env")));
+        assert_eq!(
+            from_env.delivery.static_root,
+            Some(PathBuf::from("/chat/static"))
+        );
+
+        let from_flags = resolve_chat_in(
+            &values,
+            &owned(&[
+                "--port",
+                "7000",
+                "--host",
+                "10.0.0.5",
+                "--database-root",
+                "/chat/flag",
+                "--static-root",
+                "/chat/flag-static",
+            ]),
+            None,
+        )
+        .expect("chat flags");
+        assert_eq!(from_flags.listen.port, ListenPort::Fixed(7000));
+        assert_eq!(from_flags.listen.host, "10.0.0.5");
+        assert_eq!(from_flags.database_root, Some(PathBuf::from("/chat/flag")));
+        assert_eq!(
+            from_flags.delivery.static_root,
+            Some(PathBuf::from("/chat/flag-static"))
+        );
+    }
+
+    #[test]
+    fn chat_static_default_no_static_and_explicit_root_are_distinct() {
+        let built = PathBuf::from("/built/loadscript/chat/dist");
+        let with_build = resolve_chat_in(&empty_env(), &owned(&[]), Some(built.clone()))
+            .expect("built chat UI resolves");
+        assert_eq!(with_build.delivery.static_root, Some(built.clone()));
+
+        let no_static = resolve_chat_in(
+            &chat_env(&[(listen::CHAT_STATIC_ROOT_ENV, "/env/static")]),
+            &owned(&["--no-static"]),
+            Some(built),
+        )
+        .expect("no-static resolves");
+        assert_eq!(no_static.delivery.static_root, None);
+        let no_static_bad_roots = resolve_chat_in(
+            &chat_env(&[(listen::CHAT_STATIC_ROOT_ENV, "relative/env")]),
+            &owned(&["--no-static", "--static-root", "relative/flag"]),
+            None,
+        )
+        .expect("no-static ignores malformed lower-priority roots");
+        assert_eq!(no_static_bad_roots.delivery.static_root, None);
+
+        let explicit = resolve_chat_in(
+            &empty_env(),
+            &owned(&["--static-root", "/flag/static"]),
+            None,
+        )
+        .expect("explicit static root resolves");
+        assert_eq!(
+            explicit.delivery.static_root,
+            Some(PathBuf::from("/flag/static"))
+        );
+    }
+
+    #[test]
+    fn chat_help_uses_chat_defaults_and_short_help_flag() {
+        let resolved =
+            resolve_chat_in(&empty_env(), &owned(&["-h"]), None).expect("chat help short-circuits");
+        assert!(resolved.help);
+        assert_eq!(resolved.listen.port, ListenPort::Fixed(5182));
+        assert!(CHAT_HELP.contains("CHAT_ASSISTANT_PROVIDER_URL"));
+        assert!(CHAT_HELP.contains("--no-static"));
+        assert!(CHAT_HELP.contains("5182"));
+        assert_eq!(
+            resolve_in(&empty_env(), &owned(&["--no-static"])).unwrap_err(),
+            "unknown option `--no-static`"
         );
     }
 }

@@ -8,21 +8,41 @@
 //! and the canned answers, so a test asserts exact values.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use super::actionability::OperationDeadline;
 
 use futures_util::future::{BoxFuture, FutureExt, ready};
 
-use super::capture::{CaptureSpecKind, PageSource, ViewportSpec};
+use super::capture::{CaptureSpecKind, PageSource, ViewportSpec, viewport_within};
+use super::keyboard::{KeyEventPlan, KeySpec, TypeTextSpec, text_event_plan};
+use super::logs::{BrowserLogReceipt, BrowserObservability, LogKind};
+use super::pages::{
+    PageCloseOutcome, PageInfo, PageLookupError, PageRegistry, PopupOpened, PopupPosture,
+};
+use super::pointer::{DragEvent, DragSpec, HoverSpec, drag_event_plan};
 use super::pool::{PooledBrowser, launch_key};
+use super::scroll::{ScrollReport, ScrollSpec, ScrollState, scroll_destination};
+use super::snapshot::{SnapshotPage, SnapshotSpec, page_utf8};
+use super::state::{
+    BrowserStateLoadReceipt, BrowserStateSaveReceipt, BrowserStorageState, read_storage_state,
+    storage_origin_for_url, write_storage_state,
+};
+use super::upload::{FileInputSpec, validate_file_input_paths};
 use super::{
     BrowserEngine, BrowserSession, BrowserSession as _Session, CaptureSpec, CapturedImage,
-    DisconnectListener, DocumentSize, EngineError, InstanceHandle, InstanceLauncher,
-    InteractionFailure, LaunchSpec, MouseButton, OpenRequest, SettleRequest,
+    DialogPolicy, DisconnectListener, DocumentSize, EngineError, InstanceHandle, InstanceLauncher,
+    InteractionFailure, LaunchSpec, MouseButton, NavigationState, OpenRequest, OperationEvents,
+    SettleRequest, scroll_offset_result,
 };
 
 /// An immediately-ready future, boxed once so every stub method reads as a value.
 fn done<T: Send + 'static>(value: T) -> BoxFuture<'static, T> {
     ready(value).boxed()
+}
+
+fn viewport_within_for_stub(spec: &ViewportSpec) -> Result<(), EngineError> {
+    viewport_within(spec).map_err(EngineError::new)
 }
 
 /// One canned capture answer: the PNG signature plus one payload byte, so a test can pin
@@ -54,6 +74,15 @@ pub struct StubSession {
     pub captures: AtomicUsize,
     /// How many closes ran (idempotence is observable: every call counts).
     pub closes: AtomicUsize,
+    /// Scripted main-frame document origin `(scrollX, scrollY)` in CSS pixels.
+    pub scroll_offset: std::sync::Mutex<(f64, f64)>,
+    /// Canned full observation text returned for either snapshot mode/selector.
+    pub snapshot_content: std::sync::Mutex<String>,
+    pub snapshot_error: std::sync::Mutex<Option<EngineError>>,
+    /// Complete scripted geometry for explicit S2 scrolling.
+    pub scroll_state: std::sync::Mutex<ScrollState>,
+    /// Actual emulated geometry, updated by band fallback resizes.
+    viewport: std::sync::Mutex<ViewportSpec>,
 }
 
 impl StubSession {
@@ -61,9 +90,56 @@ impl StubSession {
     #[must_use]
     pub fn new(request: OpenRequest) -> Self {
         Self {
-            request,
+            request: request.clone(),
             captures: AtomicUsize::new(0),
             closes: AtomicUsize::new(0),
+            scroll_offset: std::sync::Mutex::new((0.0, 0.0)),
+            snapshot_content: std::sync::Mutex::new(String::new()),
+            snapshot_error: std::sync::Mutex::new(None),
+            scroll_state: std::sync::Mutex::new(ScrollState {
+                viewport_width: f64::from(request.viewport.width),
+                viewport_height: f64::from(request.viewport.height),
+                scroll_width: f64::from(request.viewport.width),
+                scroll_height: f64::from(request.viewport.height),
+                ..ScrollState::default()
+            }),
+            viewport: std::sync::Mutex::new(request.viewport),
+        }
+    }
+
+    fn stored_viewport(&self) -> ViewportSpec {
+        self.viewport
+            .lock()
+            .map(|viewport| *viewport)
+            .unwrap_or_default()
+    }
+
+    /// Script the full text used by subsequent text and ARIA snapshot calls.
+    pub fn script_snapshot(&self, content: &str) {
+        if let Ok(mut current) = self.snapshot_content.lock() {
+            *current = content.to_string();
+        }
+    }
+
+    pub fn script_snapshot_error(&self, error: EngineError) {
+        if let Ok(mut scripted) = self.snapshot_error.lock() {
+            *scripted = Some(error);
+        }
+    }
+
+    pub fn script_scroll_state(&self, state: ScrollState) {
+        if let Ok(mut current) = self.scroll_state.lock() {
+            *current = state;
+        }
+        if let Ok(mut offset) = self.scroll_offset.lock() {
+            *offset = (state.x, state.y);
+        }
+    }
+
+    /// Script the main-frame origin returned by the next read-only offset call.
+    pub fn script_scroll_offset(&self, x: f64, y: f64) {
+        if let Ok(mut offset) = self.scroll_offset.lock() {
+            *offset = (x, y);
         }
     }
 }
@@ -96,18 +172,90 @@ impl BrowserSession for StubSession {
     }
 
     fn measure(&self) -> BoxFuture<'_, Result<DocumentSize, EngineError>> {
+        let viewport = self.stored_viewport();
         done(Ok(DocumentSize {
-            width: 1280,
-            height: 720,
+            width: u64::from(viewport.width),
+            height: u64::from(viewport.height),
         }))
     }
 
-    fn set_viewport(&self, _width: u32, _height: u32) -> BoxFuture<'_, Result<(), EngineError>> {
+    fn set_viewport(&self, width: u32, height: u32) -> BoxFuture<'_, Result<(), EngineError>> {
+        let mut viewport = self.stored_viewport();
+        viewport.width = width;
+        viewport.height = height;
+        if let Ok(mut current) = self.viewport.lock() {
+            *current = viewport;
+        }
+        if let Ok(mut state) = self.scroll_state.lock() {
+            state.viewport_width = f64::from(width);
+            state.viewport_height = f64::from(height);
+        }
         done(Ok(()))
     }
 
-    fn scroll_to(&self, _x: f64, _y: f64) -> BoxFuture<'_, Result<(), EngineError>> {
+    fn current_viewport(&self) -> BoxFuture<'_, Result<ViewportSpec, EngineError>> {
+        done(Ok(self.stored_viewport()))
+    }
+
+    fn scroll_to(&self, x: f64, y: f64) -> BoxFuture<'_, Result<(), EngineError>> {
+        if let Ok(mut offset) = self.scroll_offset.lock() {
+            *offset = (x, y);
+        }
+        if let Ok(mut state) = self.scroll_state.lock() {
+            state.x = x;
+            state.y = y;
+        }
         done(Ok(()))
+    }
+
+    fn scroll_offset(&self) -> BoxFuture<'_, Result<(f64, f64), EngineError>> {
+        let (x, y) = self
+            .scroll_offset
+            .lock()
+            .map(|offset| *offset)
+            .unwrap_or((0.0, 0.0));
+        done(scroll_offset_result(
+            x,
+            y,
+            "browser could not read the stub session scroll offset",
+        ))
+    }
+
+    fn snapshot(&self, spec: &SnapshotSpec) -> BoxFuture<'_, Result<SnapshotPage, EngineError>> {
+        if let Err(error) = spec.validate() {
+            return done(Err(error));
+        }
+        if let Ok(error) = self.snapshot_error.lock()
+            && let Some(error) = error.clone()
+        {
+            return done(Err(error));
+        }
+        let content = self
+            .snapshot_content
+            .lock()
+            .map(|content| content.clone())
+            .unwrap_or_default();
+        done(page_utf8(&content, spec.max_bytes, spec.offset))
+    }
+
+    fn scroll(&self, spec: &ScrollSpec) -> BoxFuture<'_, Result<ScrollReport, EngineError>> {
+        let result = (|| {
+            let state = self
+                .scroll_state
+                .lock()
+                .map(|state| *state)
+                .map_err(|_| EngineError::new("browser stub scroll state is poisoned"))?;
+            let (x, y) = scroll_destination(spec, state)?;
+            let next = ScrollState { x, y, ..state }.clamped().validate()?;
+            if let Ok(mut current) = self.scroll_state.lock() {
+                *current = next;
+            }
+            if let Ok(mut offset) = self.scroll_offset.lock() {
+                *offset = (next.x, next.y);
+            }
+            Ok(next.report())
+        })();
+        done(result)
     }
 
     fn url(&self) -> BoxFuture<'_, Result<String, EngineError>> {
@@ -209,6 +357,32 @@ pub struct StubHandle {
     /// triggered (TS `beginOp` clears, the pump writes DURING the op, and the result
     /// reads it back). [`StubHandle::script_blocked_during`] sets it.
     pub blocked_during: std::sync::Mutex<Option<String>>,
+    /// Current per-operation dialog/popup news and the scripted news applied by `record_window`.
+    pub events: std::sync::Mutex<OperationEvents>,
+    pub events_during: std::sync::Mutex<Option<OperationEvents>>,
+    /// Current/scripted navigation state used to pin post-interaction report ordering.
+    pub navigation: std::sync::Mutex<NavigationState>,
+    pub navigation_during: std::sync::Mutex<Option<NavigationState>>,
+    /// The policy selected by the latest click/type call; the next operation resets it.
+    pub dialog_policy: std::sync::Mutex<DialogPolicy>,
+    /// Optional document changes applied during an operation, after the pre-op URL read.
+    pub url_during: std::sync::Mutex<Option<String>>,
+    pub title_during: std::sync::Mutex<Option<String>>,
+    /// Read/wait counters used by deterministic registry ordering tests.
+    pub url_reads: AtomicUsize,
+    pub title_reads: AtomicUsize,
+    pub navigation_waits: AtomicUsize,
+    pub reads_while_pending: AtomicUsize,
+    /// Deterministic paused-clock advances and timeout arguments for whole-operation budget tests.
+    pub type_advance_ms: AtomicU64,
+    pub enter_advance_ms: AtomicU64,
+    pub type_timeouts: std::sync::Mutex<Vec<u64>>,
+    pub enter_timeouts: std::sync::Mutex<Vec<u64>>,
+    /// Scripted main-frame document origin `(scrollX, scrollY)` in CSS pixels.
+    pub scroll_offset: std::sync::Mutex<(f64, f64)>,
+    /// Canned full observation and complete explicit-scroll geometry.
+    pub snapshot_content: std::sync::Mutex<String>,
+    pub scroll_state: std::sync::Mutex<ScrollState>,
     /// The scripted interaction failure (W4): every click/type/Enter answers it while set.
     pub interaction_error: std::sync::Mutex<Option<InteractionFailure>>,
     /// One recorded click per call: (selector, button, click_count).
@@ -217,16 +391,79 @@ pub struct StubHandle {
     pub typed: std::sync::Mutex<Vec<(String, String)>>,
     /// One recorded selector per Enter leg.
     pub entered: std::sync::Mutex<Vec<String>>,
+    /// Pure command plans and optional-selector typing for S3 command-path assertions.
+    pub key_plans: std::sync::Mutex<Vec<KeyEventPlan>>,
+    pub typed_plans: std::sync::Mutex<Vec<KeyEventPlan>>,
+    pub focused_typed: std::sync::Mutex<Vec<(Option<String>, String)>>,
+    /// Recorded S9 requests and pure pointer plans.
+    pub hovers: std::sync::Mutex<Vec<String>>,
+    pub drags: std::sync::Mutex<Vec<DragSpec>>,
+    pub drag_plans: std::sync::Mutex<Vec<Vec<DragEvent>>>,
+    pub attachments: std::sync::Mutex<Vec<(String, std::path::PathBuf)>>,
     /// Captures recorded (also the next capture's byte tag, as [`StubSession`]).
     pub captures: AtomicUsize,
+    /// Shared instance ledger/context. `None` only for a standalone `StubHandle::new` value;
+    /// launcher-created handles always have a core and stable page id.
+    core: Option<Arc<StubCore>>,
+    /// Per-instance rings shared with every page through `core`; standalone handles own one ring.
+    observability: Arc<BrowserObservability>,
+    /// Standalone stub storage fallback; launcher-created handles use `StubCore::storage` instead.
+    standalone_storage: std::sync::Mutex<BrowserStorageState>,
+    page_id: String,
+    root: bool,
+    /// Cached actual emulated geometry, including DPR changes from live resize.
+    viewport: std::sync::Mutex<ViewportSpec>,
+    /// Independent joint-session history for this page. The index points at the current URL.
+    history: std::sync::Mutex<Vec<String>>,
+    history_index: std::sync::Mutex<usize>,
+    pub reloads: AtomicUsize,
+    closed: AtomicBool,
+}
+
+/// Stub browser context shared by every page. Cookies/auth live here, while URL/title/history
+/// and viewport live on each `StubHandle`, giving deterministic cross-page isolation tests.
+struct StubCore {
+    pages: PageRegistry<StubHandle>,
+    popup_posture: std::sync::Mutex<PopupPosture>,
+    popup_opened: std::sync::Mutex<Vec<PopupOpened>>,
+    closed: AtomicBool,
+    auth: std::sync::Mutex<String>,
+    observability: Arc<BrowserObservability>,
+    storage: std::sync::Mutex<BrowserStorageState>,
+}
+
+impl StubCore {
+    fn new() -> Self {
+        Self {
+            pages: PageRegistry::new(),
+            popup_posture: std::sync::Mutex::new(PopupPosture::Close),
+            popup_opened: std::sync::Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+            auth: std::sync::Mutex::new(String::new()),
+            observability: Arc::new(BrowserObservability::default()),
+            storage: std::sync::Mutex::new(BrowserStorageState::default()),
+        }
+    }
 }
 
 impl StubHandle {
-    /// A handle over one id.
+    /// A standalone handle over one id. Use `StubLauncher` for the shared multi-page ledger.
     #[must_use]
     pub fn new(id: impl Into<String>) -> Self {
+        Self::build(id.into(), "page-1".to_string(), None, true)
+    }
+
+    fn with_core(id: String, page_id: String, core: Arc<StubCore>, root: bool) -> Self {
+        Self::build(id, page_id, Some(core), root)
+    }
+
+    fn build(id: String, page_id: String, core: Option<Arc<StubCore>>, root: bool) -> Self {
+        let observability = core
+            .as_ref()
+            .map(|core| Arc::clone(&core.observability))
+            .unwrap_or_default();
         Self {
-            id: id.into(),
+            id,
             url: std::sync::Mutex::new("about:blank".to_string()),
             title: std::sync::Mutex::new(String::new()),
             navigations: AtomicUsize::new(0),
@@ -234,12 +471,205 @@ impl StubHandle {
             listener: std::sync::Mutex::new(None),
             blocked: std::sync::Mutex::new(None),
             blocked_during: std::sync::Mutex::new(None),
+            events: std::sync::Mutex::new(OperationEvents::default()),
+            events_during: std::sync::Mutex::new(None),
+            navigation: std::sync::Mutex::new(NavigationState::default()),
+            navigation_during: std::sync::Mutex::new(None),
+            dialog_policy: std::sync::Mutex::new(DialogPolicy::Dismiss),
+            url_during: std::sync::Mutex::new(None),
+            title_during: std::sync::Mutex::new(None),
+            url_reads: AtomicUsize::new(0),
+            title_reads: AtomicUsize::new(0),
+            navigation_waits: AtomicUsize::new(0),
+            reads_while_pending: AtomicUsize::new(0),
+            type_advance_ms: AtomicU64::new(0),
+            enter_advance_ms: AtomicU64::new(0),
+            type_timeouts: std::sync::Mutex::new(Vec::new()),
+            enter_timeouts: std::sync::Mutex::new(Vec::new()),
+            scroll_offset: std::sync::Mutex::new((0.0, 0.0)),
+            snapshot_content: std::sync::Mutex::new(String::new()),
+            scroll_state: std::sync::Mutex::new(ScrollState {
+                viewport_width: 1280.0,
+                viewport_height: 720.0,
+                scroll_width: 1280.0,
+                scroll_height: 720.0,
+                ..ScrollState::default()
+            }),
             interaction_error: std::sync::Mutex::new(None),
             clicks: std::sync::Mutex::new(Vec::new()),
             typed: std::sync::Mutex::new(Vec::new()),
             entered: std::sync::Mutex::new(Vec::new()),
+            key_plans: std::sync::Mutex::new(Vec::new()),
+            typed_plans: std::sync::Mutex::new(Vec::new()),
+            focused_typed: std::sync::Mutex::new(Vec::new()),
+            hovers: std::sync::Mutex::new(Vec::new()),
+            drags: std::sync::Mutex::new(Vec::new()),
+            drag_plans: std::sync::Mutex::new(Vec::new()),
+            attachments: std::sync::Mutex::new(Vec::new()),
             captures: AtomicUsize::new(0),
+            core,
+            observability,
+            standalone_storage: std::sync::Mutex::new(BrowserStorageState::default()),
+            page_id,
+            root,
+            viewport: std::sync::Mutex::new(ViewportSpec::default()),
+            history: std::sync::Mutex::new(vec!["about:blank".to_string()]),
+            history_index: std::sync::Mutex::new(0),
+            reloads: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
         }
+    }
+
+    fn page_identifier(&self) -> &str {
+        &self.page_id
+    }
+
+    /// Return the raw stub page for deterministic test inspection (the production trait remains
+    /// the object-safe selection adapter).
+    #[must_use]
+    pub fn page_handle(&self, page_id: &str) -> Option<Arc<StubHandle>> {
+        self.core.as_ref()?.pages.get(page_id).ok()
+    }
+
+    fn stored_viewport(&self) -> ViewportSpec {
+        self.viewport
+            .lock()
+            .map(|viewport| *viewport)
+            .unwrap_or_default()
+    }
+
+    fn push_history(&self, url: String) {
+        if let Ok(mut history) = self.history.lock()
+            && let Ok(mut index) = self.history_index.lock()
+        {
+            let next = *index + 1;
+            history.truncate(next);
+            history.push(url);
+            *index = history.len() - 1;
+        }
+    }
+
+    fn set_current_url(&self, url: String) {
+        if let Ok(mut current) = self.url.lock() {
+            *current = url.clone();
+        }
+        self.push_history(url);
+    }
+
+    /// Shared stub authentication/cookie state. Every page sees the same value while their
+    /// document state remains independent.
+    pub fn set_auth(&self, value: &str) {
+        if let Some(core) = &self.core
+            && let Ok(mut auth) = core.auth.lock()
+        {
+            *auth = value.to_string();
+        }
+    }
+
+    #[must_use]
+    pub fn auth(&self) -> String {
+        self.core
+            .as_ref()
+            .and_then(|core| core.auth.lock().ok().map(|auth| auth.clone()))
+            .unwrap_or_default()
+    }
+
+    fn current_storage(&self) -> BrowserStorageState {
+        if let Some(core) = &self.core {
+            return core
+                .storage
+                .lock()
+                .map(|storage| storage.clone())
+                .unwrap_or_default();
+        }
+        self.standalone_storage
+            .lock()
+            .map(|storage| storage.clone())
+            .unwrap_or_default()
+    }
+
+    fn replace_storage(&self, state: BrowserStorageState) {
+        if let Some(core) = &self.core {
+            if let Ok(mut storage) = core.storage.lock() {
+                *storage = state;
+            }
+        } else if let Ok(mut storage) = self.standalone_storage.lock() {
+            *storage = state;
+        }
+    }
+
+    /// Script a complete context snapshot for deterministic S10 save/load tests.
+    pub fn script_storage_state(&self, state: BrowserStorageState) {
+        self.replace_storage(state);
+    }
+
+    #[must_use]
+    pub fn storage_state(&self) -> BrowserStorageState {
+        self.current_storage()
+    }
+
+    /// Append one deterministic entry to this instance's shared S8 ring.
+    pub fn record_log(&self, kind: LogKind, message: &str, url: Option<String>) {
+        self.observability
+            .record(kind, self.page_identifier(), message, url);
+    }
+
+    /// Deterministic popup simulation for unit/live-contract tests. Keep mode returns the new
+    /// page; Close mode records D5's popupClosed receipt and returns `None`.
+    pub async fn open_popup(
+        &self,
+        url: &str,
+        title: &str,
+    ) -> Result<Option<PageInfo>, EngineError> {
+        let Some(core) = self.core.as_ref() else {
+            return Err(EngineError::new(
+                "standalone stub has no shared page context.",
+            ));
+        };
+        if core.closed.load(Ordering::Acquire) {
+            return Err(EngineError::new("browser instance is closed."));
+        }
+        let posture = core
+            .popup_posture
+            .lock()
+            .map(|posture| *posture)
+            .unwrap_or_default();
+        if posture == PopupPosture::Close {
+            if let Ok(mut events) = self.events.lock() {
+                if events.popup_closed.len() < super::MAX_POPUP_REPORTS {
+                    events.popup_closed.push(url.to_string());
+                }
+            }
+            return Ok(None);
+        }
+
+        let viewport = self.stored_viewport();
+        let (_, page) = core.pages.insert_with(|page_id| {
+            StubHandle::with_core(
+                format!("stub-popup-{page_id}"),
+                page_id,
+                Arc::clone(core),
+                false,
+            )
+        })?;
+        page.set_current_url(url.to_string());
+        if let Ok(mut current) = page.title.lock() {
+            *current = title.to_string();
+        }
+        if let Ok(mut current) = page.viewport.lock() {
+            *current = viewport;
+        }
+        if let Ok(mut opened) = core.popup_opened.lock() {
+            if opened.len() < super::MAX_POPUP_REPORTS {
+                opened.push(PopupOpened::new(page.page_identifier(), url));
+            }
+        }
+        Ok(Some(PageInfo {
+            id: page.page_identifier().to_string(),
+            url: url.to_string(),
+            title: title.to_string(),
+            primary: core.pages.primary_id().as_deref() == Some(page.page_identifier()),
+        }))
     }
 
     /// Fire the disconnect listener (the test's "Chromium died").
@@ -274,6 +704,61 @@ impl StubHandle {
         }
     }
 
+    /// Script dialog/popup news for the next window-opening operation.
+    pub fn script_operation_events(&self, events: OperationEvents) {
+        if let Ok(mut scripted) = self.events_during.lock() {
+            *scripted = Some(events);
+        }
+    }
+
+    /// Script navigation state for the next window-opening operation.
+    pub fn script_navigation(&self, state: NavigationState) {
+        if let Ok(mut scripted) = self.navigation_during.lock() {
+            *scripted = Some(state);
+        }
+    }
+
+    /// Script a document change that becomes visible during the next operation.
+    pub fn script_document(&self, url: &str, title: &str) {
+        if let Ok(mut current) = self.url_during.lock() {
+            *current = Some(url.to_string());
+        }
+        if let Ok(mut current) = self.title_during.lock() {
+            *current = Some(title.to_string());
+        }
+    }
+
+    /// Script the main-frame origin returned by the next read-only offset call.
+    pub fn script_scroll_offset(&self, x: f64, y: f64) {
+        if let Ok(mut offset) = self.scroll_offset.lock() {
+            *offset = (x, y);
+        }
+    }
+
+    /// Advance the stub's Tokio clock by deterministic stage durations. Tests use a paused Tokio
+    /// clock, so the registry sees the exact remaining budget at the optional Enter leg.
+    pub fn script_operation_advance(&self, type_ms: u64, enter_ms: u64) {
+        self.type_advance_ms.store(type_ms, Ordering::SeqCst);
+        self.enter_advance_ms.store(enter_ms, Ordering::SeqCst);
+    }
+
+    /// Script the full observation returned by subsequent snapshot calls.
+    pub fn script_snapshot(&self, content: &str) {
+        if let Ok(mut current) = self.snapshot_content.lock() {
+            *current = content.to_string();
+        }
+    }
+
+    /// Script complete geometry for deterministic S2 destination/report assertions.
+    pub fn script_scroll_state(&self, state: ScrollState) {
+        if let Ok(mut current) = self.scroll_state.lock() {
+            *current = state;
+        }
+        if let Ok(mut offset) = self.scroll_offset.lock() {
+            *offset = (state.x, state.y);
+        }
+    }
+
     /// The scripted interaction failure, if one is set.
     #[must_use]
     pub fn interaction_error_answer(&self) -> Option<InteractionFailure> {
@@ -283,11 +768,183 @@ impl StubHandle {
             .and_then(|scripted| scripted.clone())
     }
 
+    fn history_step(&self, forward: bool) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.begin_op();
+        let result = (|| {
+            let history = self
+                .history
+                .lock()
+                .map(|history| history.clone())
+                .map_err(|_| EngineError::new("browser stub history is poisoned"))?;
+            let mut index = self
+                .history_index
+                .lock()
+                .map_err(|_| EngineError::new("browser stub history index is poisoned"))?;
+            let next = if forward {
+                index.saturating_add(1)
+            } else {
+                index.checked_sub(1).ok_or_else(|| {
+                    EngineError::new(format!(
+                        "browser page \"{}\" has no back history.",
+                        self.page_identifier()
+                    ))
+                })?
+            };
+            if next >= history.len() {
+                return Err(EngineError::new(if forward {
+                    format!(
+                        "browser page \"{}\" has no forward history.",
+                        self.page_identifier()
+                    )
+                } else {
+                    format!(
+                        "browser page \"{}\" has no back history.",
+                        self.page_identifier()
+                    )
+                }));
+            }
+            *index = next;
+            let url = history[next].clone();
+            if let Ok(mut current) = self.url.lock() {
+                *current = url.clone();
+            }
+            self.navigations.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut navigation) = self.navigation.lock() {
+                *navigation = NavigationState {
+                    pending: false,
+                    committed: true,
+                    url: Some(url),
+                };
+            }
+            Ok(())
+        })();
+        done(result)
+    }
+
+    fn type_text_impl(
+        &self,
+        selector: Option<String>,
+        text: String,
+        dialog: DialogPolicy,
+        record_focused: bool,
+    ) -> Result<(), InteractionFailure> {
+        self.begin_op();
+        if let Ok(mut policy) = self.dialog_policy.lock() {
+            *policy = dialog;
+        }
+        let plan = text_event_plan(&text).map_err(InteractionFailure::Other)?;
+        if let Ok(mut plans) = self.typed_plans.lock() {
+            plans.push(plan);
+        }
+        // The optional-selector API records its selector (including `None` for focus). The legacy
+        // `type_into` API opted out of this log and retains only its separate explicit `typed` log.
+        if record_focused && let Ok(mut typed) = self.focused_typed.lock() {
+            typed.push((selector.clone(), text.clone()));
+        }
+        // Preserve the legacy explicitly-selected log consumed by A4/A10 registry tests.
+        if let Some(selector) = selector
+            && let Ok(mut typed) = self.typed.lock()
+        {
+            typed.push((selector, text));
+        }
+        self.record_window();
+        match self.interaction_error_answer() {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }
+    }
+
+    /// Async stub typing stage with a deterministic paused-clock advance. The advance models time
+    /// spent in actionability/focus/dispatch; no log or action is written after budget exhaustion.
+    async fn type_text_with_deadline(
+        &self,
+        selector: Option<String>,
+        text: String,
+        dialog: DialogPolicy,
+        timeout_ms: u64,
+        record_focused: bool,
+    ) -> Result<(), InteractionFailure> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        if let Ok(mut timeouts) = self.type_timeouts.lock() {
+            timeouts.push(timeout_ms);
+        }
+        if deadline.is_expired() {
+            return Err(deadline.interaction_timeout());
+        }
+        let advance = self.type_advance_ms.load(Ordering::SeqCst);
+        if advance > 0 {
+            // Tokio's paused clock advances one extra millisecond when a sleep timer wakes.
+            // Subtract that wake-up tick so the scripted stage models exactly `advance` milliseconds.
+            tokio::time::sleep(std::time::Duration::from_millis(advance.saturating_sub(1))).await;
+        }
+        if deadline.is_expired() {
+            return Err(deadline.interaction_timeout());
+        }
+        self.type_text_impl(selector, text, dialog, record_focused)
+    }
+
+    /// Async Enter stage. It deliberately does not call `begin_op`, preserving the shared typing
+    /// refusal/event window while honoring the remaining operation budget.
+    async fn press_enter_with_deadline(
+        &self,
+        selector: &str,
+        timeout_ms: u64,
+    ) -> Result<(), InteractionFailure> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        if let Ok(mut timeouts) = self.enter_timeouts.lock() {
+            timeouts.push(timeout_ms);
+        }
+        if deadline.is_expired() {
+            return Err(deadline.interaction_timeout());
+        }
+        let advance = self.enter_advance_ms.load(Ordering::SeqCst);
+        if advance > 0 {
+            // Keep the Enter stage on the same exact paused-clock budget as the typing stage.
+            tokio::time::sleep(std::time::Duration::from_millis(advance.saturating_sub(1))).await;
+        }
+        if deadline.is_expired() {
+            return Err(deadline.interaction_timeout());
+        }
+
+        // The empty selector is the focused-Enter sentinel; the stub records it without
+        // introducing a selector focus or a second operation window.
+        if let Ok(mut entered) = self.entered.lock() {
+            entered.push(selector.to_string());
+        }
+        if let Ok(plan) = (KeySpec {
+            key: "Enter".to_string(),
+            modifiers: Default::default(),
+        })
+        .event_plan()
+            && let Ok(mut plans) = self.key_plans.lock()
+        {
+            plans.push(plan);
+        }
+        match self.interaction_error_answer() {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }
+    }
+
     /// THE BEGIN-OP DISCIPLINE (TS `beginOp`): window-opening verbs clear the slot; the
     /// Enter leg deliberately does not (one window for the whole typing verb).
     fn begin_op(&self) {
+        if let Some(core) = &self.core
+            && let Ok(mut opened) = core.popup_opened.lock()
+        {
+            opened.clear();
+        }
         if let Ok(mut blocked) = self.blocked.lock() {
             *blocked = None;
+        }
+        if let Ok(mut events) = self.events.lock() {
+            *events = OperationEvents::default();
+        }
+        if let Ok(mut navigation) = self.navigation.lock() {
+            *navigation = NavigationState::default();
+        }
+        if let Ok(mut policy) = self.dialog_policy.lock() {
+            *policy = DialogPolicy::Dismiss;
         }
     }
 
@@ -300,6 +957,30 @@ impl StubHandle {
             && let Ok(mut blocked) = self.blocked.lock()
         {
             *blocked = Some(rule);
+        }
+        if let Ok(mut scripted) = self.events_during.lock()
+            && let Some(events) = scripted.take()
+            && let Ok(mut current) = self.events.lock()
+        {
+            *current = events;
+        }
+        if let Ok(mut scripted) = self.navigation_during.lock()
+            && let Some(state) = scripted.take()
+            && let Ok(mut current) = self.navigation.lock()
+        {
+            *current = state;
+        }
+        if let Ok(mut scripted) = self.url_during.lock()
+            && let Some(url) = scripted.take()
+            && let Ok(mut current) = self.url.lock()
+        {
+            *current = url;
+        }
+        if let Ok(mut scripted) = self.title_during.lock()
+            && let Some(title) = scripted.take()
+            && let Ok(mut current) = self.title.lock()
+        {
+            *current = title;
         }
     }
 }
@@ -320,8 +1001,11 @@ impl InstanceHandle for StubHandle {
         self.navigations.fetch_add(1, Ordering::SeqCst);
         self.begin_op();
 
-        if let Ok(mut current) = self.url.lock() {
-            *current = url.to_string();
+        self.set_current_url(url.to_string());
+        if let Ok(mut navigation) = self.navigation.lock() {
+            navigation.pending = false;
+            navigation.committed = true;
+            navigation.url = Some(url.to_string());
         }
 
         self.record_window();
@@ -337,12 +1021,16 @@ impl InstanceHandle for StubHandle {
         self.navigations.fetch_add(1, Ordering::SeqCst);
         self.begin_op();
 
-        if let Ok(mut current) = self.url.lock() {
-            *current = match source {
-                PageSource::Url(url) => url.clone(),
-                PageSource::Html { .. } => "about:blank".to_string(),
-                PageSource::File(path) => format!("file://{}", path.display()),
-            };
+        let navigated_url = match source {
+            PageSource::Url(url) => url.clone(),
+            PageSource::Html { .. } => "about:blank".to_string(),
+            PageSource::File(path) => format!("file://{}", path.display()),
+        };
+        self.set_current_url(navigated_url.clone());
+        if let Ok(mut navigation) = self.navigation.lock() {
+            navigation.pending = false;
+            navigation.committed = true;
+            navigation.url = Some(navigated_url);
         }
 
         self.record_window();
@@ -351,23 +1039,118 @@ impl InstanceHandle for StubHandle {
     }
 
     fn url(&self) -> BoxFuture<'_, Result<String, EngineError>> {
-        done(Ok(self
-            .url
-            .lock()
-            .map(|url| url.clone())
-            .unwrap_or_default()))
+        async move {
+            self.url_reads.fetch_add(1, Ordering::SeqCst);
+            if self.navigation_state().pending {
+                self.reads_while_pending.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(self.url.lock().map(|url| url.clone()).unwrap_or_default())
+        }
+        .boxed()
     }
 
     fn title(&self) -> BoxFuture<'_, Result<String, EngineError>> {
-        done(Ok(self
-            .title
-            .lock()
-            .map(|title| title.clone())
-            .unwrap_or_default()))
+        async move {
+            self.title_reads.fetch_add(1, Ordering::SeqCst);
+            if self.navigation_state().pending {
+                self.reads_while_pending.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(self
+                .title
+                .lock()
+                .map(|title| title.clone())
+                .unwrap_or_default())
+        }
+        .boxed()
     }
 
     fn blocked_navigation(&self) -> Option<String> {
         self.blocked.lock().ok().and_then(|blocked| blocked.clone())
+    }
+
+    fn operation_events(&self) -> OperationEvents {
+        self.events
+            .lock()
+            .map(|events| events.clone())
+            .unwrap_or_default()
+    }
+
+    fn navigation_state(&self) -> NavigationState {
+        self.navigation
+            .lock()
+            .map(|state| state.clone())
+            .unwrap_or_default()
+    }
+
+    fn drain_logs(
+        &self,
+        kind: LogKind,
+        max_bytes: Option<usize>,
+    ) -> BoxFuture<'_, Result<BrowserLogReceipt, EngineError>> {
+        done(self.observability.drain(kind, max_bytes))
+    }
+
+    fn save_state(
+        &self,
+        path: &std::path::Path,
+    ) -> BoxFuture<'_, Result<BrowserStateSaveReceipt, EngineError>> {
+        let result = (|| {
+            let state = self.current_storage();
+            write_storage_state(path, &state)?;
+            Ok(BrowserStateSaveReceipt {
+                path: path.to_path_buf(),
+                cookie_count: state.cookies.len(),
+                origin_count: state.origins.len(),
+                local_storage_count: state.local_storage_count(),
+                pages_read: self.core.as_ref().map(|core| core.pages.len()).unwrap_or(1),
+                pages_skipped: 0,
+                file_pages_skipped: 0,
+            })
+        })();
+        done(result)
+    }
+
+    fn load_state(
+        &self,
+        path: &std::path::Path,
+    ) -> BoxFuture<'_, Result<BrowserStateLoadReceipt, EngineError>> {
+        let result = (|| {
+            let state = read_storage_state(path)?;
+            let matches = |url: &str| {
+                storage_origin_for_url(url)
+                    .is_some_and(|origin| state.origins.iter().any(|owned| owned.origin == origin))
+            };
+            let mut pages_applied = 0;
+            if let Some(core) = &self.core {
+                for (_, page) in core.pages.entries() {
+                    let url = page.url.lock().map(|url| url.clone()).unwrap_or_default();
+                    if matches(&url) {
+                        pages_applied += 1;
+                    }
+                }
+            } else {
+                let url = self.url.lock().map(|url| url.clone()).unwrap_or_default();
+                if matches(&url) {
+                    pages_applied = 1;
+                }
+            }
+            self.replace_storage(state.clone());
+            Ok(BrowserStateLoadReceipt {
+                path: path.to_path_buf(),
+                cookie_count: state.cookies.len(),
+                origin_count: state.origins.len(),
+                local_storage_count: state.local_storage_count(),
+                pages_applied,
+            })
+        })();
+        done(result)
+    }
+
+    fn wait_for_navigation(&self, _timeout: std::time::Duration) -> BoxFuture<'_, ()> {
+        async move {
+            self.navigation_waits.fetch_add(1, Ordering::SeqCst);
+        }
+        .boxed()
     }
 
     fn on_disconnect(&self, listener: DisconnectListener) {
@@ -377,9 +1160,203 @@ impl InstanceHandle for StubHandle {
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        self.closes.fetch_add(1, Ordering::SeqCst);
+        if self.root {
+            self.close_instance()
+        } else {
+            let page_id = self.page_identifier().to_string();
+            async move {
+                let _ = self.close_page(&page_id).await;
+            }
+            .boxed()
+        }
+    }
 
-        done(())
+    fn close_instance(&self) -> BoxFuture<'_, ()> {
+        async move {
+            let Some(core) = self.core.as_ref() else {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+                self.closed.store(true, Ordering::Release);
+                return;
+            };
+            if core.closed.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            for page in core.pages.clear() {
+                page.closed.store(true, Ordering::Release);
+                page.closes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        .boxed()
+    }
+
+    fn close_page(&self, page_id: &str) -> BoxFuture<'_, Result<PageCloseOutcome, EngineError>> {
+        let page_id = page_id.to_string();
+        async move {
+            let core = self
+                .core
+                .as_ref()
+                .ok_or_else(|| EngineError::new("standalone stub has no shared page context."))?;
+            let removal = core
+                .pages
+                .remove(&page_id)
+                .map_err(PageLookupError::into_engine_error)?;
+            removal.removed.closed.store(true, Ordering::Release);
+            removal.removed.closes.fetch_add(1, Ordering::SeqCst);
+            if removal.instance_closed {
+                self.close_instance().await;
+            }
+            Ok(PageCloseOutcome {
+                page_id: removal.page_id,
+                primary_page_id: removal.primary_page_id,
+                instance_closed: removal.instance_closed,
+            })
+        }
+        .boxed()
+    }
+
+    fn set_popup_posture(&self, posture: PopupPosture) -> BoxFuture<'_, Result<(), EngineError>> {
+        let result = self
+            .core
+            .as_ref()
+            .ok_or_else(|| EngineError::new("standalone stub has no shared page context."))
+            .map(|core| {
+                if let Ok(mut current) = core.popup_posture.lock() {
+                    *current = posture;
+                }
+            });
+        done(result)
+    }
+
+    fn popup_posture(&self) -> PopupPosture {
+        self.core
+            .as_ref()
+            .and_then(|core| core.popup_posture.lock().ok().map(|posture| *posture))
+            .unwrap_or_default()
+    }
+
+    fn popup_opened(&self) -> Vec<PopupOpened> {
+        self.core
+            .as_ref()
+            .and_then(|core| core.popup_opened.lock().ok().map(|opened| opened.clone()))
+            .unwrap_or_default()
+    }
+
+    fn pages(&self) -> BoxFuture<'_, Result<Vec<PageInfo>, EngineError>> {
+        let Some(core) = self.core.as_ref().map(Arc::clone) else {
+            let info = PageInfo {
+                id: self.page_identifier().to_string(),
+                url: self.url.lock().map(|url| url.clone()).unwrap_or_default(),
+                title: self
+                    .title
+                    .lock()
+                    .map(|title| title.clone())
+                    .unwrap_or_default(),
+                primary: true,
+            };
+            return done(Ok(vec![info]));
+        };
+        async move {
+            let primary = core.pages.primary_id();
+            let mut pages = Vec::with_capacity(core.pages.len());
+            for (id, page) in core.pages.entries() {
+                let url = page.url().await.unwrap_or_default();
+                let title = page.title().await.unwrap_or_default();
+                pages.push(PageInfo {
+                    id: id.clone(),
+                    url,
+                    title,
+                    primary: primary.as_deref() == Some(id.as_str()),
+                });
+            }
+            Ok(pages)
+        }
+        .boxed()
+    }
+
+    fn page(&self, page_id: &str) -> BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>> {
+        let result = self
+            .core
+            .as_ref()
+            .ok_or_else(|| EngineError::new("standalone stub has no shared page context."))
+            .and_then(|core| {
+                core.pages
+                    .get(page_id)
+                    .map(|page| Box::new(SharedStubHandle(page)) as Box<dyn InstanceHandle>)
+                    .map_err(PageLookupError::into_engine_error)
+            });
+        done(result)
+    }
+
+    fn open_page(
+        &self,
+        source: &PageSource,
+        _timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<PageInfo, EngineError>> {
+        let source = source.clone();
+        let viewport = self.stored_viewport();
+        async move {
+            let core = self
+                .core
+                .as_ref()
+                .ok_or_else(|| EngineError::new("standalone stub has no shared page context."))?
+                .clone();
+            if core.closed.load(Ordering::Acquire) {
+                return Err(EngineError::new("browser instance is closed."));
+            }
+            let (page_id, page) = core.pages.insert_with(|page_id| {
+                StubHandle::with_core(
+                    format!("stub-page-{page_id}"),
+                    page_id,
+                    Arc::clone(&core),
+                    false,
+                )
+            })?;
+            if let Ok(mut current) = page.viewport.lock() {
+                *current = viewport;
+            }
+            let navigation = match &source {
+                PageSource::Url(url) => page.navigate_url(url, _timeout_ms).await,
+                _ => page.navigate_source(&source, _timeout_ms).await,
+            };
+            if let Err(error) = navigation {
+                let _ = core.pages.remove(&page_id);
+                return Err(error);
+            }
+            Ok(PageInfo {
+                id: page_id.clone(),
+                url: page.url.lock().map(|url| url.clone()).unwrap_or_default(),
+                title: page
+                    .title
+                    .lock()
+                    .map(|title| title.clone())
+                    .unwrap_or_default(),
+                primary: false,
+            })
+        }
+        .boxed()
+    }
+
+    fn back(&self, _timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.history_step(false)
+    }
+
+    fn forward(&self, _timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.history_step(true)
+    }
+
+    fn reload(&self, _timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.begin_op();
+        let url = self.url.lock().map(|url| url.clone()).unwrap_or_default();
+        self.navigations.fetch_add(1, Ordering::SeqCst);
+        self.reloads.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut navigation) = self.navigation.lock() {
+            *navigation = NavigationState {
+                pending: false,
+                committed: true,
+                url: Some(url),
+            };
+        }
+        done(Ok(()))
     }
 
     // THE W4 EXTENSION — canned capture/geometry answers and scripted interaction legs.
@@ -401,18 +1378,109 @@ impl InstanceHandle for StubHandle {
     }
 
     fn measure(&self) -> BoxFuture<'_, Result<DocumentSize, EngineError>> {
+        let viewport = self.stored_viewport();
         done(Ok(DocumentSize {
-            width: 1280,
-            height: 720,
+            width: u64::from(viewport.width),
+            height: u64::from(viewport.height),
         }))
     }
 
-    fn set_viewport(&self, _width: u32, _height: u32) -> BoxFuture<'_, Result<(), EngineError>> {
+    fn set_viewport(&self, width: u32, height: u32) -> BoxFuture<'_, Result<(), EngineError>> {
+        let mut viewport = self.stored_viewport();
+        viewport.width = width;
+        viewport.height = height;
+        if let Ok(mut current) = self.viewport.lock() {
+            *current = viewport;
+        }
+        if let Ok(mut state) = self.scroll_state.lock() {
+            state.viewport_width = f64::from(width);
+            state.viewport_height = f64::from(height);
+        }
         done(Ok(()))
     }
 
-    fn scroll_to(&self, _x: f64, _y: f64) -> BoxFuture<'_, Result<(), EngineError>> {
+    fn current_viewport(&self) -> BoxFuture<'_, Result<ViewportSpec, EngineError>> {
+        done(Ok(self.stored_viewport()))
+    }
+
+    fn resize(&self, viewport: ViewportSpec) -> BoxFuture<'_, Result<(), EngineError>> {
+        let result = viewport_within_for_stub(&viewport).map(|()| {
+            if let Ok(mut current) = self.viewport.lock() {
+                *current = viewport;
+            }
+            if let Ok(mut state) = self.scroll_state.lock() {
+                state.viewport_width = f64::from(viewport.width);
+                state.viewport_height = f64::from(viewport.height);
+            }
+        });
+        done(result)
+    }
+
+    fn scroll_to(&self, x: f64, y: f64) -> BoxFuture<'_, Result<(), EngineError>> {
+        if let Ok(mut offset) = self.scroll_offset.lock() {
+            *offset = (x, y);
+        }
+        if let Ok(mut state) = self.scroll_state.lock() {
+            state.x = x;
+            state.y = y;
+        }
         done(Ok(()))
+    }
+
+    fn scroll_offset(&self) -> BoxFuture<'_, Result<(f64, f64), EngineError>> {
+        let (x, y) = self
+            .scroll_offset
+            .lock()
+            .map(|offset| *offset)
+            .unwrap_or((0.0, 0.0));
+        done(scroll_offset_result(
+            x,
+            y,
+            "browser could not read the stub instance scroll offset",
+        ))
+    }
+
+    fn snapshot(
+        &self,
+        spec: &SnapshotSpec,
+    ) -> BoxFuture<'_, Result<SnapshotPage, InteractionFailure>> {
+        if let Err(error) = spec.validate() {
+            return done(Err(InteractionFailure::Other(error)));
+        }
+        if let Some(failure) = self.interaction_error_answer() {
+            return done(Err(failure));
+        }
+        let content = self
+            .snapshot_content
+            .lock()
+            .map(|content| content.clone())
+            .unwrap_or_default();
+        done(page_utf8(&content, spec.max_bytes, spec.offset).map_err(InteractionFailure::Other))
+    }
+
+    fn scroll(&self, spec: &ScrollSpec) -> BoxFuture<'_, Result<ScrollReport, InteractionFailure>> {
+        self.begin_op();
+        let result = (|| {
+            let state = self
+                .scroll_state
+                .lock()
+                .map(|state| *state)
+                .map_err(|_| EngineError::new("browser stub scroll state is poisoned"))?;
+            let (x, y) = scroll_destination(spec, state)?;
+            let next = ScrollState { x, y, ..state }.clamped().validate()?;
+            if let Ok(mut current) = self.scroll_state.lock() {
+                *current = next;
+            }
+            if let Ok(mut offset) = self.scroll_offset.lock() {
+                *offset = (next.x, next.y);
+            }
+            self.record_window();
+            Ok(next.report())
+        })();
+        done(match self.interaction_error_answer() {
+            Some(failure) => Err(failure),
+            None => result.map_err(InteractionFailure::Other),
+        })
     }
 
     fn click(
@@ -420,9 +1488,33 @@ impl InstanceHandle for StubHandle {
         selector: &str,
         button: MouseButton,
         click_count: u32,
-        _timeout_ms: u64,
+        timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.click_with_dialog(
+            selector,
+            button,
+            click_count,
+            timeout_ms,
+            DialogPolicy::Dismiss,
+        )
+    }
+
+    fn click_with_dialog(
+        &self,
+        selector: &str,
+        button: MouseButton,
+        click_count: u32,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        if deadline.is_expired() {
+            return done(Err(deadline.interaction_timeout()));
+        }
         self.begin_op();
+        if let Ok(mut policy) = self.dialog_policy.lock() {
+            *policy = dialog;
+        }
 
         if let Ok(mut clicks) = self.clicks.lock() {
             clicks.push((selector.to_string(), button, click_count));
@@ -443,38 +1535,156 @@ impl InstanceHandle for StubHandle {
         &self,
         selector: &str,
         text: &str,
-        _timeout_ms: u64,
+        timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
-        self.begin_op();
+        self.type_into_with_dialog(selector, text, timeout_ms, DialogPolicy::Dismiss)
+    }
 
-        if let Ok(mut typed) = self.typed.lock() {
-            typed.push((selector.to_string(), text.to_string()));
+    fn type_into_with_dialog(
+        &self,
+        selector: &str,
+        text: &str,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        let selector = selector.to_string();
+        let text = text.to_string();
+
+        async move {
+            self.type_text_with_deadline(Some(selector), text, dialog, timeout_ms, false)
+                .await
         }
+        .boxed()
+    }
 
-        // As `click`: the window's news lands before the scripted failure verdict.
+    fn press_enter(
+        &self,
+        selector: &str,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        let selector = selector.to_string();
+
+        async move { self.press_enter_with_deadline(&selector, timeout_ms).await }.boxed()
+    }
+
+    fn press_key(
+        &self,
+        spec: &KeySpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        if deadline.is_expired() {
+            return done(Err(deadline.interaction_timeout()));
+        }
+        self.begin_op();
+        let result = spec
+            .event_plan()
+            .map_err(InteractionFailure::Other)
+            .map(|plan| {
+                if let Ok(mut plans) = self.key_plans.lock() {
+                    plans.push(plan);
+                }
+            });
         self.record_window();
+        done(result.and_then(|()| match self.interaction_error_answer() {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }))
+    }
 
+    fn type_text(
+        &self,
+        spec: &TypeTextSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        let spec = spec.clone();
+
+        async move {
+            self.type_text_with_deadline(
+                spec.selector,
+                spec.text,
+                DialogPolicy::Dismiss,
+                timeout_ms,
+                true,
+            )
+            .await
+        }
+        .boxed()
+    }
+
+    fn hover(
+        &self,
+        spec: &HoverSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        if deadline.is_expired() {
+            return done(Err(deadline.interaction_timeout()));
+        }
+        self.begin_op();
+        if let Ok(mut hovers) = self.hovers.lock() {
+            hovers.push(spec.selector.clone());
+        }
+        self.record_window();
         done(match self.interaction_error_answer() {
             Some(failure) => Err(failure),
             None => Ok(()),
         })
     }
 
-    fn press_enter(
+    fn drag(
         &self,
-        selector: &str,
-        _timeout_ms: u64,
+        spec: &DragSpec,
+        timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
-        // NO begin_op: the Enter leg shares the keystrokes' window (TS runs both in one
-        // `handle.type` call), so a refusal the typing recorded must survive the Enter.
-        if let Ok(mut entered) = self.entered.lock() {
-            entered.push(selector.to_string());
+        let deadline = OperationDeadline::new(timeout_ms);
+        if deadline.is_expired() {
+            return done(Err(deadline.interaction_timeout()));
         }
-
-        done(match self.interaction_error_answer() {
+        self.begin_op();
+        let result = spec
+            .validate()
+            .and_then(|()| drag_event_plan((10.0, 20.0), (110.0, 220.0), spec.steps))
+            .map_err(InteractionFailure::Other)
+            .map(|plan| {
+                if let Ok(mut drags) = self.drags.lock() {
+                    drags.push(spec.clone());
+                }
+                if let Ok(mut plans) = self.drag_plans.lock() {
+                    plans.push(plan);
+                }
+            });
+        self.record_window();
+        done(result.and_then(|()| match self.interaction_error_answer() {
             Some(failure) => Err(failure),
             None => Ok(()),
-        })
+        }))
+    }
+
+    fn attach_file(
+        &self,
+        spec: &FileInputSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        if deadline.is_expired() {
+            return done(Err(deadline.interaction_timeout()));
+        }
+        self.begin_op();
+        let result = validate_file_input_paths(std::slice::from_ref(&spec.path))
+            .map_err(InteractionFailure::Other)
+            .map(|mut paths| {
+                if let Some(path) = paths.pop()
+                    && let Ok(mut attachments) = self.attachments.lock()
+                {
+                    attachments.push((spec.selector.clone(), path));
+                }
+            });
+        self.record_window();
+        done(result.and_then(|()| match self.interaction_error_answer() {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }))
     }
 }
 
@@ -507,12 +1717,50 @@ impl InstanceHandle for SharedStubHandle {
         self.0.blocked_navigation()
     }
 
+    fn operation_events(&self) -> OperationEvents {
+        self.0.operation_events()
+    }
+
+    fn navigation_state(&self) -> NavigationState {
+        self.0.navigation_state()
+    }
+
+    fn drain_logs(
+        &self,
+        kind: LogKind,
+        max_bytes: Option<usize>,
+    ) -> BoxFuture<'_, Result<BrowserLogReceipt, EngineError>> {
+        self.0.drain_logs(kind, max_bytes)
+    }
+
+    fn save_state(
+        &self,
+        path: &std::path::Path,
+    ) -> BoxFuture<'_, Result<BrowserStateSaveReceipt, EngineError>> {
+        self.0.save_state(path)
+    }
+
+    fn load_state(
+        &self,
+        path: &std::path::Path,
+    ) -> BoxFuture<'_, Result<BrowserStateLoadReceipt, EngineError>> {
+        self.0.load_state(path)
+    }
+
+    fn wait_for_navigation(&self, timeout: std::time::Duration) -> BoxFuture<'_, ()> {
+        self.0.wait_for_navigation(timeout)
+    }
+
     fn on_disconnect(&self, listener: DisconnectListener) {
         self.0.on_disconnect(listener);
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
         self.0.close()
+    }
+
+    fn close_instance(&self) -> BoxFuture<'_, ()> {
+        self.0.close_instance()
     }
 
     fn capture(&self, spec: &CaptureSpec) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
@@ -531,8 +1779,67 @@ impl InstanceHandle for SharedStubHandle {
         self.0.set_viewport(width, height)
     }
 
+    fn current_viewport(&self) -> BoxFuture<'_, Result<ViewportSpec, EngineError>> {
+        self.0.current_viewport()
+    }
+
     fn scroll_to(&self, x: f64, y: f64) -> BoxFuture<'_, Result<(), EngineError>> {
         self.0.scroll_to(x, y)
+    }
+
+    fn scroll_offset(&self) -> BoxFuture<'_, Result<(f64, f64), EngineError>> {
+        self.0.scroll_offset()
+    }
+
+    fn snapshot(
+        &self,
+        spec: &SnapshotSpec,
+    ) -> BoxFuture<'_, Result<SnapshotPage, InteractionFailure>> {
+        self.0.snapshot(spec)
+    }
+
+    fn scroll(&self, spec: &ScrollSpec) -> BoxFuture<'_, Result<ScrollReport, InteractionFailure>> {
+        self.0.scroll(spec)
+    }
+
+    fn press_key(
+        &self,
+        spec: &KeySpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.press_key(spec, timeout_ms)
+    }
+
+    fn type_text(
+        &self,
+        spec: &TypeTextSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.type_text(spec, timeout_ms)
+    }
+
+    fn hover(
+        &self,
+        spec: &HoverSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.hover(spec, timeout_ms)
+    }
+
+    fn drag(
+        &self,
+        spec: &DragSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.drag(spec, timeout_ms)
+    }
+
+    fn attach_file(
+        &self,
+        spec: &FileInputSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.attach_file(spec, timeout_ms)
     }
 
     fn click(
@@ -545,6 +1852,18 @@ impl InstanceHandle for SharedStubHandle {
         self.0.click(selector, button, click_count, timeout_ms)
     }
 
+    fn click_with_dialog(
+        &self,
+        selector: &str,
+        button: MouseButton,
+        click_count: u32,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0
+            .click_with_dialog(selector, button, click_count, timeout_ms, dialog)
+    }
+
     fn type_into(
         &self,
         selector: &str,
@@ -554,12 +1873,71 @@ impl InstanceHandle for SharedStubHandle {
         self.0.type_into(selector, text, timeout_ms)
     }
 
+    fn type_into_with_dialog(
+        &self,
+        selector: &str,
+        text: &str,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0
+            .type_into_with_dialog(selector, text, timeout_ms, dialog)
+    }
+
     fn press_enter(
         &self,
         selector: &str,
         timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
         self.0.press_enter(selector, timeout_ms)
+    }
+
+    fn set_popup_posture(&self, posture: PopupPosture) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.set_popup_posture(posture)
+    }
+
+    fn popup_posture(&self) -> PopupPosture {
+        self.0.popup_posture()
+    }
+
+    fn popup_opened(&self) -> Vec<PopupOpened> {
+        self.0.popup_opened()
+    }
+
+    fn pages(&self) -> BoxFuture<'_, Result<Vec<PageInfo>, EngineError>> {
+        self.0.pages()
+    }
+
+    fn page(&self, page_id: &str) -> BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>> {
+        self.0.page(page_id)
+    }
+
+    fn open_page(
+        &self,
+        source: &PageSource,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<PageInfo, EngineError>> {
+        self.0.open_page(source, timeout_ms)
+    }
+
+    fn close_page(&self, page_id: &str) -> BoxFuture<'_, Result<PageCloseOutcome, EngineError>> {
+        self.0.close_page(page_id)
+    }
+
+    fn back(&self, timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.back(timeout_ms)
+    }
+
+    fn forward(&self, timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.forward(timeout_ms)
+    }
+
+    fn reload(&self, timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.reload(timeout_ms)
+    }
+
+    fn resize(&self, viewport: ViewportSpec) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.resize(viewport)
     }
 }
 
@@ -586,15 +1964,31 @@ impl InstanceLauncher for StubLauncher {
         }
 
         let id = format!("stub-{}", self.launches.load(Ordering::SeqCst));
-        let handle = Arc::new(StubHandle::new(id));
+        let result = (|| -> Result<Box<dyn InstanceHandle>, EngineError> {
+            let core = Arc::new(StubCore::new());
+            let (_, handle) = core.pages.insert_with(|page_id| {
+                StubHandle::with_core(id, page_id, Arc::clone(&core), true)
+            })?;
+            let initial_url = spec
+                .url
+                .clone()
+                .unwrap_or_else(|| "about:blank".to_string());
+            if let Ok(mut current) = handle.url.lock() {
+                *current = initial_url.clone();
+            }
+            if let Ok(mut history) = handle.history.lock() {
+                *history = vec![initial_url];
+            }
+            if let Ok(mut viewport) = handle.viewport.lock() {
+                *viewport = spec.viewport;
+            }
+            if let Ok(mut last) = self.last_handle.lock() {
+                *last = Some(Arc::clone(&handle));
+            }
 
-        if let Ok(mut last) = self.last_handle.lock() {
-            *last = Some(Arc::clone(&handle));
-        }
-
-        done(Ok(
-            Box::new(SharedStubHandle(Arc::clone(&handle))) as Box<dyn InstanceHandle>
-        ))
+            Ok(Box::new(SharedStubHandle(handle)) as Box<dyn InstanceHandle>)
+        })();
+        done(result)
     }
 }
 

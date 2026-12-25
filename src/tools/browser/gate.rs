@@ -7,7 +7,7 @@
 //! The rule, in TS order:
 //!   * `about:` / `data:` / `blob:` — allowed unconditionally (page-internal bytes);
 //!   * `file:` — legal ONLY in file mode, and only inside the active per-source grant:
-//!     lexical URL prefix AND `realpath` containment (symlink escape refused);
+//!     canonical URL prefix AND `realpath` containment (symlink escape refused);
 //!   * `http` / `https` — allowlist outranks posture; then the address-FORM check; then
 //!     the resolved-address check (fail-open on resolver trouble, `ssrf::resolve_public_host`);
 //!   * every other scheme — aborted.
@@ -83,7 +83,7 @@ pub struct RequestGate {
 /// The two faces of the `file:` containment boundary (TS `FileBoundary`).
 #[derive(Debug, Clone)]
 struct FileBoundary {
-    /// The URL spelling of the LOGICAL directory, trailing slash kept.
+    /// The canonical URL spelling of the directory, trailing slash kept.
     prefix: String,
     /// `canonicalize(directory)`: where the grant really is.
     real: PathBuf,
@@ -193,8 +193,8 @@ impl RequestGate {
     }
 
     /// THE `file:` CONTAINMENT RULE (TS `decideFile`, `playwright.ts:881-916`). Two checks:
-    ///   1. the lexical URL prefix — keeps an encoded spelling that disagrees with
-    ///      `pathToFileURL` refused instead of silently decoding into a path;
+    ///   1. the canonical URL prefix — keeps an encoded spelling that disagrees with the grant
+    ///      refused instead of silently decoding into a path;
     ///   2. the REAL PATH — decode, `canonicalize`, path-aware containment against
     ///      `canonicalize(directory)`: the symlink escape closes here. An in-grant symlink
     ///      whose target stays inside remains legal; one that escapes is refused.
@@ -228,7 +228,8 @@ impl RequestGate {
             return GateDecision::Abort(self.file_scope_reason());
         };
 
-        // The lexical prefix first: the URL spelling of the logical directory.
+        // The canonical prefix first: Chromium normalizes dot segments before this request event,
+        // so both the grant and requested URL must use the same existing-path normalization.
         if !url.starts_with(&boundary.prefix) {
             return GateDecision::Abort(self.file_scope_reason());
         }

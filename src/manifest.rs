@@ -20,11 +20,13 @@
 //! whole list and says so loudly.
 //!
 //! EXTENSION POINTS, for the wave that fills this in rather than inventing it:
-//!   * `routes[].request` / `routes[].response` - the swagger schemas, once this crate carries the
-//!     document instead of the TS package owning it;
+//!   * `routes[].operations[].request` / `.response` - the Rust-owned request/response schema names;
+//!     JSON `null` explicitly records an absent mapping instead of omitting the field;
 //!   * `records[]` - the 48-table durable schema and its migrations, which `persistence.rs` owns;
-//!   * `ws_messages[]` - the `harness.v1` frame vocabulary, which the stream state-machine wave owns
-//!     (`stream/protocol.ts`), deliberately absent here because this build wires only the upgrade.
+//!   * `websocket` - the `harness.v1` frame vocabulary and scope tables, emitted from
+//!     `stream/protocol.rs` so the TypeScript generator never falls back to the stale Swagger copy;
+//!   * `contract_sources` - the Rust source text parsed by the Vite generator. Keeping the source in
+//!     the manifest makes `contract.rs` the single DTO authority instead of duplicating schemas here.
 
 use std::path::Path;
 
@@ -33,7 +35,9 @@ use serde_json::{Value, json};
 use crate::api;
 use crate::contract;
 use crate::listen;
+use crate::projector;
 use crate::static_files;
+use crate::stream::protocol as stream_protocol;
 
 /// The verbs the contract declares, in the split order `tests/routes.rs` pins (GET, POST, PATCH,
 /// DELETE, PUT). A verb this build does not use still appears, with 0, so a comparison against the
@@ -72,10 +76,15 @@ pub fn manifest_document(static_root: Option<&Path>) -> Value {
                 .operations
                 .iter()
                 .map(|(method, operation)| {
+                    // The route authority owns both schema names. `None` is emitted as an explicit
+                    // JSON null so absent request/response mappings cannot be confused with drift.
+                    let (request, response) = operation.request_response();
                     json!({
                         "method": method,
                         // `Debug` on a fieldless enum is the variant name, i.e. the contract id.
                         "operation": format!("{operation:?}"),
+                        "request": request,
+                        "response": response,
                     })
                 })
                 .collect();
@@ -88,11 +97,81 @@ pub fn manifest_document(static_root: Option<&Path>) -> Value {
         })
         .collect();
 
+    // Serialize the enforced limits rather than restating their numbers in the manifest. The
+    // TypeScript generator consumes these exact values for its `satisfies` constants.
+    let service_limits = serde_json::to_value(contract::service_limits())
+        .expect("service limits are serializable by construction");
+    let service_capabilities = serde_json::to_value(contract::service_capabilities())
+        .expect("service capabilities are serializable by construction");
+    let ws_limits = serde_json::to_value(contract::ws_stream_limits())
+        .expect("WebSocket limits are serializable by construction");
+    let display_ops: Vec<Value> = contract::DISPLAY_OP_KINDS
+        .iter()
+        .map(|kind| serde_json::to_value(kind).expect("display op tags are serializable"))
+        .collect();
+    let tunable_bounds: Vec<Value> = stream_protocol::ws_tunable_bounds()
+        .iter()
+        .map(|(name, bound)| {
+            json!({
+                "name": name,
+                "min": bound.min,
+                "max": bound.max,
+            })
+        })
+        .collect();
+
     json!({
         "service": contract::SERVICE_NAME,
         "version": crate::version(),
         "api_root": contract::HARNESS_API_ROOT,
         "stream_path": contract::HARNESS_WS_STREAM_PATH,
+        "headers": {
+            "epoch": contract::HARNESS_EPOCH_HEADER,
+            "revision": contract::HARNESS_REVISION_HEADER,
+            "expose": [contract::HARNESS_EPOCH_HEADER, contract::HARNESS_REVISION_HEADER],
+            "error_envelope": "ErrorBody",
+        },
+        "paging": {
+            "min": contract::PAGE_LIMIT_MIN,
+            "default": contract::PAGE_LIMIT_DEFAULT,
+            "max": contract::PAGE_LIMIT_MAX,
+            "cursor": "opaque-base64url-position",
+            "next_cursor": "string-or-null",
+        },
+        "service_limits": service_limits,
+        "service_capabilities": service_capabilities,
+        "websocket": {
+            "subprotocol": contract::HARNESS_WS_SUBPROTOCOL,
+            "path": contract::HARNESS_WS_STREAM_PATH,
+            "scopes": contract::HARNESS_WS_SCOPES,
+            "resource_kinds": contract::HARNESS_STREAM_RESOURCE_KINDS,
+            "client_message_types": contract::HARNESS_WS_CLIENT_MESSAGE_TYPES,
+            "server_message_types": contract::HARNESS_WS_SERVER_MESSAGE_TYPES,
+            "update_kinds": contract::HARNESS_WS_UPDATE_KINDS,
+            "protocol_codes": contract::HARNESS_WS_PROTOCOL_CODES,
+            "limits": ws_limits,
+            "tunable_bounds": tunable_bounds,
+            "frames": stream_protocol::stream_frame_schema(),
+        },
+        "display": {
+            "op_kinds": display_ops,
+            "preview_chars": projector::PREVIEW_CHARS,
+            "args_preview_chars": projector::ARGS_PREVIEW_CHARS,
+            "notice_chars": projector::NOTICE_CHARS,
+            "error_chars": projector::ERROR_CHARS,
+            "block_preview_chars": projector::BLOCK_PREVIEW_CHARS,
+            "panel_title_chars": projector::PANEL_TITLE_CHARS,
+            "panel_preview_chars": projector::PANEL_PREVIEW_CHARS,
+            "node_preview_chars": projector::NODE_PREVIEW_CHARS,
+            "panels_per_step": projector::PANELS_PER_STEP,
+            "media_per_step": projector::MEDIA_PER_STEP,
+            "source": include_str!("projector.rs"),
+        },
+        "contract_sources": {
+            "rest": include_str!("contract.rs"),
+            "stream": include_str!("stream/protocol.rs"),
+            "persistence": include_str!("persistence.rs"),
+        },
         "counts": {
             "templates": api::ROUTES.len(),
             "operations": operation_count,
@@ -189,7 +268,12 @@ mod tests {
             &json!({
                 "id": "root",
                 "template": "/v1/harness",
-                "operations": [{ "method": "GET", "operation": "GetRoot" }],
+                "operations": [{
+                    "method": "GET",
+                    "operation": "GetRoot",
+                    "request": null,
+                    "response": "ServiceInfo",
+                }],
             })
         );
         assert_eq!(
@@ -197,7 +281,12 @@ mod tests {
             &json!({
                 "id": "health",
                 "template": "/v1/harness/health",
-                "operations": [{ "method": "GET", "operation": "GetHealth" }],
+                "operations": [{
+                    "method": "GET",
+                    "operation": "GetHealth",
+                    "request": null,
+                    "response": "HealthResponse",
+                }],
             })
         );
         assert_eq!(
@@ -217,6 +306,97 @@ mod tests {
                 ))
                 .collect::<Vec<String>>(),
             vec!["GET GetConfig", "PATCH PatchConfig"]
+        );
+    }
+
+    #[test]
+    fn the_manifest_carries_the_rust_owned_generator_inputs() {
+        let document = manifest_document(None);
+
+        assert_eq!(document["headers"]["epoch"], json!("X-Harness-Epoch"));
+        assert_eq!(document["headers"]["revision"], json!("X-Harness-Revision"));
+        assert_eq!(document["paging"]["default"], json!(25));
+        assert_eq!(
+            document["service_limits"]["body_bytes"],
+            json!(contract::UNBOUNDED_LIMIT)
+        );
+        assert_eq!(
+            document["service_limits"]["submit_body_bytes"],
+            json!(contract::UNBOUNDED_LIMIT)
+        );
+        assert_eq!(document["websocket"]["subprotocol"], json!("harness.v1"));
+        assert_eq!(
+            document["websocket"]["limits"]["ops_per_update_frame"],
+            json!(32)
+        );
+        assert_eq!(
+            document["websocket"]["frames"]["client_frames"]
+                .as_array()
+                .expect("client frame schemas")
+                .len(),
+            6
+        );
+        assert!(
+            document["display"]["op_kinds"]
+                .as_array()
+                .expect("display op tags")
+                .contains(&json!("pending:set"))
+        );
+        assert!(
+            document["contract_sources"]["rest"]
+                .as_str()
+                .expect("Rust REST source")
+                .contains("pub struct TurnSummary")
+        );
+        assert!(
+            document["contract_sources"]["stream"]
+                .as_str()
+                .expect("Rust stream source")
+                .contains("pub fn stream_frame_schema")
+        );
+    }
+
+    #[test]
+    fn the_manifest_emits_every_operation_schema_mapping() {
+        let document = manifest_document(None);
+        let operations: Vec<Value> = document["routes"]
+            .as_array()
+            .expect("route rows")
+            .iter()
+            .flat_map(|route| {
+                route["operations"]
+                    .as_array()
+                    .expect("operation rows")
+                    .clone()
+            })
+            .collect();
+
+        assert_eq!(operations.len(), 77);
+        for operation in &operations {
+            let row = operation.as_object().expect("operation object");
+            assert!(row.contains_key("request"), "missing request mapping");
+            assert!(row.contains_key("response"), "missing response mapping");
+        }
+
+        let find = |name: &str| {
+            operations
+                .iter()
+                .find(|operation| operation["operation"] == json!(name))
+                .unwrap_or_else(|| panic!("missing operation {name}"))
+        };
+
+        assert_eq!(find("GetRoot")["request"], Value::Null);
+        assert_eq!(find("GetRoot")["response"], json!("ServiceInfo"));
+        assert_eq!(find("StreamRoute")["request"], Value::Null);
+        assert_eq!(find("StreamRoute")["response"], Value::Null);
+        assert_eq!(
+            find("PatchSessionAgentInstruction")["request"],
+            json!("UpdateSessionAgentInstructionRequest")
+        );
+        assert_eq!(find("PostThreadResume")["response"], json!("TaskReceipt"));
+        assert_eq!(
+            find("PatchSessionTurnBlock")["response"],
+            json!("TurnBlockWriteReceipt")
         );
     }
 

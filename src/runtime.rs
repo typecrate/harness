@@ -30,11 +30,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use crate::agents::AgentCatalogue;
 use crate::config::{self, HarnessRuntimeSettings, ServerConfig};
 use crate::contract::RunnerSettingsInput;
+use crate::deployment::{
+    CHAT_ASSISTANT_DEPLOYMENT_MANIFEST, NativeDeployment, NativeDeploymentManifest,
+};
 use crate::environment;
 use crate::error::ApiError;
 use crate::events::EventHub;
@@ -49,6 +52,283 @@ use crate::store::actions::StoreTaskHost;
 use crate::stream;
 use crate::tools::ToolRegistry;
 use crate::turn::AgentExecutor;
+
+/// Memory identities are registered by weak value so path-only Harness and stream adapters can
+/// recover a live memory root without changing their public signatures. The registration is owned
+/// by `RuntimeRoot` handles and by each in-flight `HarnessRuntime` Arc; its Drop prunes both this
+/// registry and the matching tool-settings entry. No filesystem entry is created.
+type MemoryRootRegistry = BTreeMap<PathBuf, Weak<MemoryRootRegistration>>;
+
+/// Active runtime identities. Eviction removes entries here while the lookup registry below keeps
+/// path-only adapters safe for any root handle or in-flight Arc that still owns the identity.
+static MEMORY_ROOTS: OnceLock<Mutex<MemoryRootRegistry>> = OnceLock::new();
+static MEMORY_ROOT_LOOKUPS: OnceLock<Mutex<MemoryRootRegistry>> = OnceLock::new();
+
+fn memory_roots() -> &'static Mutex<MemoryRootRegistry> {
+    MEMORY_ROOTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn memory_root_lookups() -> &'static Mutex<MemoryRootRegistry> {
+    MEMORY_ROOT_LOOKUPS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn register_memory_root(registration: &Arc<MemoryRootRegistration>) {
+    let path = registration.path.clone();
+    let weak = Arc::downgrade(registration);
+    memory_roots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.clone(), weak.clone());
+    memory_root_lookups()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path, weak);
+}
+
+fn activate_memory_root(identity: &MemoryRootIdentity) {
+    memory_roots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            identity.path.clone(),
+            Arc::downgrade(&identity._registration),
+        );
+}
+
+fn prune_active_memory_root(path: &Path) {
+    let path = package_root::normalize_lexically(path);
+    memory_roots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&path);
+}
+
+fn prune_all_active_memory_roots() {
+    memory_roots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+/// Keeps one memory identity alive until its last root handle or in-flight runtime is gone.
+#[derive(Debug)]
+struct MemoryRootRegistration {
+    path: PathBuf,
+}
+
+impl Drop for MemoryRootRegistration {
+    fn drop(&mut self) {
+        // The weak registry entry and the per-root memory-only switch state have the same owner.
+        // Dropping the last registration therefore prunes both without touching durable roots.
+        memory_roots()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.path);
+        memory_root_lookups()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.path);
+        crate::tools::settings::evict_memory(&self.path);
+    }
+}
+
+/// A unique memory naming identity. Its fields are private so callers cannot introduce a shared
+/// empty `PathBuf` through the public enum variant.
+#[derive(Clone, Debug)]
+pub struct MemoryRootIdentity {
+    path: PathBuf,
+    _registration: Arc<MemoryRootRegistration>,
+}
+
+impl PartialEq for MemoryRootIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for MemoryRootIdentity {}
+
+impl PartialOrd for MemoryRootIdentity {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MemoryRootIdentity {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.path.cmp(&other.path)
+    }
+}
+
+impl MemoryRootIdentity {
+    fn new(base: PathBuf) -> Self {
+        let path = package_root::normalize_lexically(&base).join(uuid::Uuid::new_v4().to_string());
+        let registration = Arc::new(MemoryRootRegistration { path: path.clone() });
+        memory_roots()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, registration| registration.strong_count() > 0);
+        memory_root_lookups()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, registration| registration.strong_count() > 0);
+        register_memory_root(&registration);
+
+        Self {
+            path,
+            _registration: registration,
+        }
+    }
+
+    fn from_path(path: &Path) -> Option<Self> {
+        let normalized = package_root::normalize_lexically(path);
+        // Clone the weak entry under the lock, then upgrade after releasing it. The resulting Arc
+        // may be the last registration and its Drop takes the registry lock again on scope exit.
+        let registration = {
+            let mut roots = memory_root_lookups()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            roots.retain(|_, registration| registration.strong_count() > 0);
+            roots.get(&normalized).cloned()
+        }
+        .and_then(|registration| registration.upgrade());
+
+        registration.map(|registration| Self {
+            path: registration.path.clone(),
+            _registration: registration,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// The root of one Harness runtime. Durable roots retain their existing path-keyed lifecycle;
+/// memory roots carry a fresh logical identity instead of sharing an empty `PathBuf` cache key.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RuntimeRoot {
+    Durable(PathBuf),
+    Memory(MemoryRootIdentity),
+}
+
+impl RuntimeRoot {
+    /// Wraps a durable database root without changing its path.
+    #[must_use]
+    pub fn durable(root: impl Into<PathBuf>) -> Self {
+        Self::Durable(root.into())
+    }
+
+    /// Recovers a root from a path-only adapter. Issued memory identities remain memory; every
+    /// other path retains the durable path-keyed lifecycle.
+    #[must_use]
+    pub fn from_path(root: &Path) -> Self {
+        match MemoryRootIdentity::from_path(root) {
+            Some(identity) => Self::Memory(identity),
+            None => Self::Durable(root.to_path_buf()),
+        }
+    }
+
+    /// Creates an independent memory root below the repository's scratch tree. No directory is
+    /// created: the path is only a naming hint for the store and the runtime cache identity.
+    #[must_use]
+    pub fn memory() -> Self {
+        Self::memory_with_hint(package_root::repo_root().join("Temp").join("chat-memory"))
+    }
+
+    /// Creates an independent memory root below `hint`. Every call appends a fresh UUID, so two
+    /// chat servers given the same naming hint never collapse onto one runtime or one empty key.
+    #[must_use]
+    pub fn memory_with_hint(hint: impl Into<PathBuf>) -> Self {
+        let hint = hint.into();
+        let base = if hint.is_absolute() {
+            hint
+        } else {
+            package_root::repo_root().join(hint)
+        };
+        Self::Memory(MemoryRootIdentity::new(base))
+    }
+
+    /// The path used by the store and by tools that still need a naming hint.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Durable(path) => path,
+            Self::Memory(identity) => identity.path(),
+        }
+    }
+
+    /// Whether this root must use the memory-only store and skip every durable persistence read.
+    #[must_use]
+    pub fn is_memory(&self) -> bool {
+        matches!(self, Self::Memory(_))
+    }
+
+    /// Consumes the root and returns its path for APIs that still accept a plain path.
+    #[must_use]
+    pub fn into_path(self) -> PathBuf {
+        match self {
+            Self::Durable(path) => path,
+            Self::Memory(identity) => identity.path().to_path_buf(),
+        }
+    }
+}
+
+impl From<PathBuf> for RuntimeRoot {
+    fn from(root: PathBuf) -> Self {
+        // Path-only embedders must recover an issued memory identity just like the explicit
+        // path-based runtime APIs do; unknown paths remain durable.
+        Self::from_path(&root)
+    }
+}
+
+impl From<&Path> for RuntimeRoot {
+    fn from(root: &Path) -> Self {
+        Self::from_path(root)
+    }
+}
+
+impl From<&PathBuf> for RuntimeRoot {
+    fn from(root: &PathBuf) -> Self {
+        Self::from_path(root)
+    }
+}
+
+impl From<String> for RuntimeRoot {
+    fn from(root: String) -> Self {
+        Self::from_path(Path::new(&root))
+    }
+}
+
+impl From<&String> for RuntimeRoot {
+    fn from(root: &String) -> Self {
+        Self::from_path(Path::new(root))
+    }
+}
+
+impl From<&str> for RuntimeRoot {
+    fn from(root: &str) -> Self {
+        Self::from_path(Path::new(root))
+    }
+}
+
+impl From<std::ffi::OsString> for RuntimeRoot {
+    fn from(root: std::ffi::OsString) -> Self {
+        Self::from_path(Path::new(&root))
+    }
+}
+
+impl From<&std::ffi::OsString> for RuntimeRoot {
+    fn from(root: &std::ffi::OsString) -> Self {
+        Self::from_path(Path::new(root))
+    }
+}
+
+impl From<&std::ffi::OsStr> for RuntimeRoot {
+    fn from(root: &std::ffi::OsStr) -> Self {
+        Self::from_path(Path::new(root))
+    }
+}
 
 /// The live graph one database root runs. `HarnessRuntime` in `runtime.ts:64-97`, with the two
 /// members that graph holds implicitly (`defaults` + `settings`) resolved into ONE settings owner
@@ -65,6 +345,12 @@ pub struct HarnessRuntime {
     /// Windows: this value appears in logs and in the store's directory names, and a printable
     /// path is what an operator can act on. The cache key is the canonical form instead.
     pub root: PathBuf,
+    /// Keeps the memory identity registration alive for path-only adapters and in-flight Arcs.
+    /// Durable runtimes have no registration; this field is intentionally unread.
+    _memory_root: Option<MemoryRootIdentity>,
+    /// Raw manifest identity used only to detect a generic runtime accidentally reused by the chat
+    /// adapter. `None` means the generic/no-manifest construction path.
+    deployment_raw: Option<String>,
     /// The `.env` status this runtime booted with (`environment.ts:52-57` reports it; values
     /// never live here).
     pub environment: environment::HarnessEnvironment,
@@ -232,14 +518,22 @@ impl CredentialState {
     }
 }
 
-/// The process-wide runtime cache (`runtime.ts:291 runtimes`), keyed by the canonical database
-/// root. `''` in TS is the in-memory runtime; this crate always persists, so every key is a root.
-static RUNTIMES: OnceLock<Mutex<BTreeMap<PathBuf, Arc<HarnessRuntime>>>> = OnceLock::new();
+/// The process-wide runtime cache (`runtime.ts:291 runtimes`), partitioned into durable paths and
+/// independent memory identities. Memory roots never use an empty shared `PathBuf` key.
+static RUNTIMES: OnceLock<Mutex<BTreeMap<RuntimeCacheKey, Arc<HarnessRuntime>>>> = OnceLock::new();
 
 /// The cache map, created on first use. A poisoned lock is taken anyway: the map holds `Arc`s, so
 /// a panic under the lock loses nothing worth recovering.
-fn cache() -> &'static Mutex<BTreeMap<PathBuf, Arc<HarnessRuntime>>> {
+fn cache() -> &'static Mutex<BTreeMap<RuntimeCacheKey, Arc<HarnessRuntime>>> {
     RUNTIMES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Cache identity is explicitly partitioned so a memory naming hint can never collide with a
+/// durable directory, even when the two paths are textually equal.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RuntimeCacheKey {
+    Durable(PathBuf),
+    Memory(PathBuf),
 }
 
 /// The cache key for a root: the canonical path when the directory exists, the lexically
@@ -261,7 +555,7 @@ pub fn canonical_root(root: &Path) -> PathBuf {
 ///
 /// A verbatim `\\?\` path and its plain spelling must never sit in the map as two entries, so the
 /// prefix is compared AFTER stripping it, and a relative root keeps its `..` resolution lexical.
-fn cache_key(root: &Path) -> PathBuf {
+fn path_cache_key(root: &Path) -> PathBuf {
     let canonical = canonical_root(root);
 
     // Windows `canonicalize` adds a verbatim prefix; the same directory addressed through a
@@ -272,6 +566,180 @@ fn cache_key(root: &Path) -> PathBuf {
         Some(stripped) => PathBuf::from(stripped),
         None => canonical,
     }
+}
+
+/// Memory identities are already unique and are never canonicalized through the filesystem;
+/// durable identities retain the canonical-path behavior above.
+fn cache_key(root: &RuntimeRoot) -> RuntimeCacheKey {
+    match root {
+        RuntimeRoot::Durable(path) => RuntimeCacheKey::Durable(path_cache_key(path)),
+        RuntimeRoot::Memory(identity) => {
+            RuntimeCacheKey::Memory(package_root::normalize_lexically(identity.path()))
+        }
+    }
+}
+
+/// The parsed manifest and its pre-readiness composition for one chat root.
+///
+/// The raw text is retained so a repeated request can recognize the same configuration without
+/// parsing it again. Explicit text registration can replace it and evicts only this root; the
+/// environment registration stays stable until eviction. Durable and memory cache identities remain
+/// partitioned exactly as they were in A29.
+#[derive(Debug, Clone)]
+struct ChatDeployment {
+    raw: String,
+    manifest: NativeDeploymentManifest,
+    startup: NativeDeployment,
+}
+
+static CHAT_DEPLOYMENTS: OnceLock<Mutex<BTreeMap<RuntimeCacheKey, Arc<ChatDeployment>>>> =
+    OnceLock::new();
+
+fn chat_deployments() -> &'static Mutex<BTreeMap<RuntimeCacheKey, Arc<ChatDeployment>>> {
+    CHAT_DEPLOYMENTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn chat_deployment(key: &RuntimeCacheKey) -> Option<Arc<ChatDeployment>> {
+    chat_deployments()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .cloned()
+}
+
+/// Evicts a cached graph only when its deployment identity differs from the requested one.
+///
+/// `evict_runtime_root` also removes the manifest registration, so put that registration back
+/// before the next build. The path-based dispatcher still reuses a compatible chat graph; this
+/// guard runs only on the chat-first entry point and never makes a generic cold root consume the
+/// manifest.
+fn evict_mismatched_chat_runtime(root: &RuntimeRoot, expected_raw: Option<&str>) {
+    let key = cache_key(root);
+    let registration = chat_deployment(&key);
+    let mismatch = cached_runtime_root(root)
+        .is_some_and(|cached| cached.deployment_raw.as_deref() != expected_raw);
+    if !mismatch {
+        return;
+    }
+
+    evict_runtime_root(root);
+    if let Some(registration) = registration {
+        chat_deployments()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, registration);
+    }
+}
+
+/// Parses and composes A9's JSON-text environment manifest for `root` before listener readiness.
+///
+/// Durable tombstones are read directly from persistence when available; no `Store` is constructed,
+/// so facade health remains independent of a live store. If the durable document is temporarily
+/// unreadable, composition falls back to the no-tombstone view and the normal runtime build reports
+/// the persistence error on its first data request. Parse, version, callback and composition errors
+/// are returned immediately and therefore refuse standalone/Services startup before the bind.
+pub fn prepare_chat_deployment(root: &RuntimeRoot) -> Result<(), ApiError> {
+    // A registration is stable for the lifetime of a root/runtime. Once one exists, later requests
+    // do not re-read (or accidentally clear) the process environment; eviction starts a new boot.
+    if chat_deployment(&cache_key(root)).is_some() {
+        return prepare_chat_deployment_value(root, None);
+    }
+
+    let raw = match std::env::var(CHAT_ASSISTANT_DEPLOYMENT_MANIFEST) {
+        Ok(raw) => Some(raw),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(ApiError::bad_request(format!(
+                "{CHAT_ASSISTANT_DEPLOYMENT_MANIFEST} must contain UTF-8 JSON text."
+            )));
+        }
+    };
+    prepare_chat_deployment_value(root, raw)
+}
+
+/// Registers an already decoded JSON-text manifest for an embedding host or a deterministic test.
+///
+/// This is the same composition path as the environment entry point; it performs no TypeScript
+/// callback bridge and no second JSON parser. An explicit replacement is deliberate: when the text
+/// changes, evict the old root graph and registration before composing the new one. The environment
+/// entry point retains its stable-registration behavior until eviction.
+pub fn prepare_chat_deployment_text(root: &RuntimeRoot, raw: &str) -> Result<(), ApiError> {
+    let key = cache_key(root);
+    if chat_deployment(&key).is_some_and(|existing| existing.raw.as_str() != raw) {
+        evict_runtime_root(root);
+    }
+    prepare_chat_deployment_value(root, Some(raw.to_owned()))
+}
+
+fn prepare_chat_deployment_value(root: &RuntimeRoot, raw: Option<String>) -> Result<(), ApiError> {
+    let key = cache_key(root);
+    if let Some(existing) = chat_deployment(&key) {
+        // A generic runtime may have been built on the same root before the chat adapter arrived.
+        // Its `deployment_raw` is None; evict only that mismatch and put the same registration back
+        // so the next chat build consumes the manifest instead of silently reusing the generic graph.
+        if let Some(cached) = cached_runtime_root(root)
+            && cached.deployment_raw.as_deref() != Some(existing.raw.as_str())
+        {
+            evict_runtime_root(root);
+            chat_deployments()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key, existing);
+        }
+        return Ok(());
+    }
+
+    let deployment = match raw {
+        Some(raw) => {
+            let mut agents = AgentCatalogue::builtin();
+            if !root.is_memory() {
+                // The overlay affects manifest roster validation, but a corrupt overlay remains a
+                // deferred persistence failure just as it is for an ordinary runtime build.
+                if let Ok(records) = persistence::read_harness_agent_records(root.path()) {
+                    agents.apply_records(records);
+                }
+            }
+            let manifest = NativeDeploymentManifest::parse_with_agents(&raw, &agents)
+                .map_err(ApiError::from)?;
+            let deleted = if root.is_memory() {
+                Vec::new()
+            } else {
+                persistence::read_harness_database(root.path())
+                    .ok()
+                    .flatten()
+                    .and_then(|database| database.deleted)
+                    .unwrap_or_default()
+            };
+            let startup = manifest.compose(&deleted).map_err(ApiError::from)?;
+            Some(Arc::new(ChatDeployment {
+                raw,
+                manifest,
+                startup,
+            }))
+        }
+        None => None,
+    };
+
+    // Evict before inserting a replacement: eviction also clears the old registration. This is the
+    // only same-root cache invalidation needed; no fingerprint is added to the durable/memory key.
+    let rebuild = cached_runtime_root(root)
+        .is_some_and(|cached| deployment.is_some() || cached.deployment_raw.is_some());
+    if rebuild {
+        evict_runtime_root(root);
+    }
+
+    {
+        let mut registrations = chat_deployments()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(deployment) = deployment {
+            registrations.insert(key, deployment);
+        } else {
+            registrations.remove(&key);
+        }
+    }
+
+    Ok(())
 }
 
 /// Returns the runtime for `root`, building it on first use (`getHarnessRuntime`).
@@ -295,6 +763,12 @@ fn cache_key(root: &Path) -> PathBuf {
 /// wraps in `HarnessPersistenceError` and `service.ts:517-528` surfaces as a 500 with the real
 /// message.
 pub fn runtime_for(root: &Path) -> Result<Arc<HarnessRuntime>, ApiError> {
+    runtime_for_root(&RuntimeRoot::from_path(root))
+}
+
+/// The [`RuntimeRoot`] form of [`runtime_for`]. Memory roots use the same lazy construction path
+/// but carry a distinct cache identity and skip durable restoration in [`build_runtime`].
+pub fn runtime_for_root(root: &RuntimeRoot) -> Result<Arc<HarnessRuntime>, ApiError> {
     cached_or_build(root, || {
         // 1. `.env` first, and never an override (`environment.rs`, `dotenvy::from_path`).
         let environment = environment::load_harness_environment();
@@ -302,7 +776,7 @@ pub fn runtime_for(root: &Path) -> Result<Arc<HarnessRuntime>, ApiError> {
         // 2. Configuration + runtime knobs. A bad value is a 400 that names the variable.
         let config = config::load_server_config(&environment::harness_runtime_env())?;
 
-        build_runtime(root, environment, config)
+        build_runtime(root, environment, config, None)
     })
 }
 
@@ -323,14 +797,51 @@ pub fn runtime_for_with(
     root: &Path,
     config: ServerConfig,
 ) -> Result<Arc<HarnessRuntime>, ApiError> {
+    runtime_for_with_root(&RuntimeRoot::from_path(root), config)
+}
+
+/// The [`RuntimeRoot`] form of [`runtime_for_with`] for generic Harness callers.
+///
+/// Chat uses [`runtime_for_chat_root`], which additionally prepares the native deployment manifest.
+pub fn runtime_for_with_root(
+    root: &RuntimeRoot,
+    config: ServerConfig,
+) -> Result<Arc<HarnessRuntime>, ApiError> {
     cached_or_build(root, || {
-        build_runtime(root, environment::load_harness_environment(), config)
+        build_runtime(root, environment::load_harness_environment(), config, None)
+    })
+}
+
+/// Builds or reuses the chat-first runtime for a root with its registered native deployment.
+///
+/// This is deliberately separate from [`runtime_for_with_root`]: generic Harness callers keep the
+/// no-manifest behavior even when the process environment also contains the chat variable.
+pub fn runtime_for_chat_root(
+    root: &RuntimeRoot,
+    config: ServerConfig,
+) -> Result<Arc<HarnessRuntime>, ApiError> {
+    prepare_chat_deployment(root)?;
+    let deployment = chat_deployment(&cache_key(root));
+    evict_mismatched_chat_runtime(
+        root,
+        deployment
+            .as_ref()
+            .map(|registered| registered.raw.as_str()),
+    );
+
+    cached_or_build(root, || {
+        build_runtime(
+            root,
+            environment::load_harness_environment(),
+            config,
+            deployment,
+        )
     })
 }
 
 /// The cache read-then-build-then-insert unit the two entry points above share, so the "one build
 /// per root, a failed build is not cached" rule has exactly one implementation.
-fn cached_or_build<F>(root: &Path, build: F) -> Result<Arc<HarnessRuntime>, ApiError>
+fn cached_or_build<F>(root: &RuntimeRoot, build: F) -> Result<Arc<HarnessRuntime>, ApiError>
 where
     F: FnOnce() -> Result<HarnessRuntime, ApiError>,
 {
@@ -341,11 +852,22 @@ where
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     if let Some(existing) = guard.get(&key) {
-        return Ok(Arc::clone(existing));
+        let existing = Arc::clone(existing);
+        drop(guard);
+        if let RuntimeRoot::Memory(identity) = root {
+            activate_memory_root(identity);
+        }
+        return Ok(existing);
     }
 
     let runtime = Arc::new(build()?);
     guard.insert(key, Arc::clone(&runtime));
+    drop(guard);
+    if let RuntimeRoot::Memory(identity) = root {
+        // A path-only adapter may have recovered this identity after an eviction. Reinsert the
+        // active entry whenever the memory runtime is successfully rebuilt.
+        activate_memory_root(identity);
+    }
 
     Ok(runtime)
 }
@@ -425,11 +947,35 @@ pub fn validate_supported_execution(config: &ServerConfig) -> Result<(), ApiErro
 /// In-flight requests keep working: each holds its own `Arc`, so this only means "the NEXT
 /// request rebuilds".
 pub fn clear_runtime_cache() {
-    let mut guard = cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Take the map out before dropping any Arc: a memory registration's Drop prunes the tool
+    // settings table, and no cache lock may be held while that happens.
+    let removed = {
+        let mut guard = cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *guard)
+            .into_values()
+            .collect::<Vec<_>>()
+    };
 
-    guard.clear();
+    for active in removed {
+        if active.store.is_memory() {
+            // Explicit eviction does not mark the store shut down: an in-flight Arc must remain
+            // usable. Its streams and ephemeral switch state are pruned without invalidating it.
+            active.close_streams(1001);
+            prune_active_memory_root(&active.root);
+            crate::tools::settings::evict_memory(&active.root);
+        }
+    }
+    // The lookup registry retains weak identities for in-flight Arcs and live root handles; the
+    // active cache registry is empty after a full eviction.
+    prune_all_active_memory_roots();
+    // A later chat request must re-read the environment rather than reuse a deployment detached
+    // from the runtime it used to build.
+    chat_deployments()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
 }
 
 /// Drops one root's cached runtime, leaving every other root alone.
@@ -438,11 +984,68 @@ pub fn clear_runtime_cache() {
 /// root: [`clear_runtime_cache`] would also drop the runtimes of the other tests running in
 /// parallel, resetting their revision counters mid-assertion.
 pub fn evict_runtime(root: &Path) {
-    let mut guard = cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    evict_runtime_root(&RuntimeRoot::from_path(root));
+}
 
-    guard.remove(&cache_key(root));
+/// Evicts one durable or memory runtime identity without disturbing any other cached root.
+pub fn evict_runtime_root(root: &RuntimeRoot) {
+    let removed = {
+        let mut guard = cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&cache_key(root))
+    };
+
+    if let Some(active) = removed {
+        if active.store.is_memory() {
+            // Eviction closes this root's streams but does not invalidate an in-flight Arc or mark
+            // its store shut down. The registration Drop prunes the identity after the last handle.
+            active.close_streams(1001);
+            prune_active_memory_root(&active.root);
+            crate::tools::settings::evict_memory(&active.root);
+        }
+    }
+    if let RuntimeRoot::Memory(identity) = root {
+        // Eviction is also a prune when the runtime was never cached. The weak lookup entry keeps
+        // path-only recovery alive until the last root handle or in-flight Arc goes away.
+        prune_active_memory_root(identity.path());
+        crate::tools::settings::evict_memory(identity.path());
+    }
+    chat_deployments()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&cache_key(root));
+}
+
+/// Removes and closes every cached memory runtime after a host's final flush. Durable entries are
+/// deliberately left in the cache so their existing flush/eviction behavior is unchanged.
+pub(crate) fn evict_memory_runtimes() {
+    let removed = {
+        let mut guard = cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys = guard
+            .keys()
+            .filter(|key| matches!(key, RuntimeCacheKey::Memory(_)))
+            .cloned()
+            .collect::<Vec<_>>();
+        keys.into_iter()
+            .filter_map(|key| guard.remove(&key))
+            .collect::<Vec<_>>()
+    };
+
+    for active in removed {
+        // This helper is the host-close path, unlike explicit eviction: shutdown is idempotent and
+        // memory save only synchronizes live state, never a durable document or journal.
+        let _ = active.shutdown();
+        prune_active_memory_root(&active.root);
+        crate::tools::settings::evict_memory(&active.root);
+    }
+    prune_all_active_memory_roots();
+    chat_deployments()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|key, _| !matches!(key, RuntimeCacheKey::Memory(_)));
 }
 
 /// The cached runtime for a root, WITHOUT building one (`setHarnessRuntime`'s read side).
@@ -451,6 +1054,12 @@ pub fn evict_runtime(root: &Path) {
 /// flush, and opening a store at exit time would re-read the document it just wrote.
 #[must_use]
 pub fn cached_runtime(root: &Path) -> Option<Arc<HarnessRuntime>> {
+    cached_runtime_root(&RuntimeRoot::from_path(root))
+}
+
+/// Reads one cached runtime without building it, for either root representation.
+#[must_use]
+pub fn cached_runtime_root(root: &RuntimeRoot) -> Option<Arc<HarnessRuntime>> {
     let guard = cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -480,10 +1089,13 @@ pub fn cached_runtimes() -> Vec<Arc<HarnessRuntime>> {
 /// The configuration is a PARAMETER rather than a read inside, so the two entry points above differ
 /// only in where the settings came from, and the gate below fires for both.
 fn build_runtime(
-    root: &Path,
+    root: &RuntimeRoot,
     environment: environment::HarnessEnvironment,
     config: ServerConfig,
+    deployment_registration: Option<Arc<ChatDeployment>>,
 ) -> Result<HarnessRuntime, ApiError> {
+    let durable_root = root.path();
+
     // The RUNTIME-SUPPORT gate, immediately after the settings are known and before the first
     // filesystem read: a deployment that asked for a lane worker gets the refusal without this
     // process touching `state.json`, which is the Rust shape of TS's startup abort.
@@ -507,17 +1119,50 @@ fn build_runtime(
     let mut effective = config;
     let boot = effective.settings();
 
-    // 3. The durable documents, read before any session exists.
-    let database = persistence::read_harness_database(root)
-        .map_err(|error| ApiError::internal(error.message))?;
-    let agent_records = persistence::read_harness_agent_records(root)
-        .map_err(|error| ApiError::internal(error.message))?;
+    // 3. Durable documents are restored only for durable roots. A memory root starts empty and
+    // never reads the database or agent overlay, even when its naming hint already exists on disk.
+    let database = if root.is_memory() {
+        None
+    } else {
+        persistence::read_harness_database(durable_root)
+            .map_err(|error| ApiError::internal(error.message))?
+    };
+    let agent_records = if root.is_memory() {
+        Vec::new()
+    } else {
+        persistence::read_harness_agent_records(durable_root)
+            .map_err(|error| ApiError::internal(error.message))?
+    };
 
     // 4a. The agent overlay is replayed BEFORE the registry reads the catalogue, because a saved
     // harness row may select a profile a later retirement took out of the selectable list
     // (`runtime.ts:162-168`: the overlay is read "at the same moment as state.json").
     let mut agents = AgentCatalogue::builtin();
     agents.apply_records(agent_records);
+
+    // Compose the registered chat manifest against the durable tombstones that were actually read.
+    // Memory roots use the pre-readiness composition directly and never touch a database. A durable
+    // first boot composes with an empty tombstone list; an existing document is recomposed so a
+    // restart cannot resurrect a deleted built-in or lose an unrelated tombstone.
+    let deployment_raw = deployment_registration
+        .as_ref()
+        .map(|registered| registered.raw.clone());
+    let deployment = match deployment_registration {
+        Some(registered) if root.is_memory() => Some(registered.startup.clone()),
+        Some(registered) => {
+            let deleted = database
+                .as_ref()
+                .and_then(|database| database.deleted.clone())
+                .unwrap_or_default();
+            Some(
+                registered
+                    .manifest
+                    .compose(&deleted)
+                    .map_err(ApiError::from)?,
+            )
+        }
+        None => None,
+    };
 
     // 4b. The SAVED global defaults are applied on top of the boot settings (`api.ts:840-849`,
     // `store.globalSettings`). The credential is NOT part of that record - `state.json` holds no
@@ -550,8 +1195,20 @@ fn build_runtime(
 
     // 4c. The registry: shipped presets minus the tombstones, with the saved rows replayed onto
     // them. A row this build cannot replay aborts the whole start (TS's message verbatim).
-    let registry = match database.as_ref() {
-        Some(database) => HarnessRegistry::from_records(
+    let registry = match (database.as_ref(), deployment.as_ref()) {
+        (Some(database), Some(deployment)) => HarnessRegistry::from_native(
+            &runtime_settings,
+            deployment,
+            database.registry.clone(),
+            &agents,
+        )
+        .map_err(|error| {
+            ApiError::internal(format!(
+                "The saved harness registry could not be restored: {}",
+                error.message
+            ))
+        })?,
+        (Some(database), None) => HarnessRegistry::from_records(
             &runtime_settings,
             database.registry.clone(),
             database.deleted.clone().unwrap_or_default(),
@@ -563,8 +1220,19 @@ fn build_runtime(
                 error.message
             ))
         })?,
-        // A first boot: the shipped catalogue, with nothing tombstoned.
-        None => HarnessRegistry::shipped(&runtime_settings, Vec::new()),
+        (None, Some(deployment)) => {
+            // Memory and first-boot roots have no saved registry rows, but still use the same
+            // native merge path so required deletion policy and plugin selection are identical.
+            HarnessRegistry::from_native(&runtime_settings, deployment, Vec::new(), &agents)
+                .map_err(|error| {
+                    ApiError::internal(format!(
+                        "The native harness registry could not be restored: {}",
+                        error.message
+                    ))
+                })?
+        }
+        // A first boot without a manifest: the shipped catalogue, with nothing tombstoned.
+        (None, None) => HarnessRegistry::shipped(&runtime_settings, Vec::new()),
     };
 
     // 5. The collaborators. The catalogue resolves availability NOW, which is the point of the
@@ -575,13 +1243,25 @@ fn build_runtime(
     // downloaded bytes are removed with it (`tools/webdownload/download.tool.ts:294-311` is the
     // reference's same rule, supplied by its host).
     let tools = ToolRegistry::with_options(crate::tools::Options {
-        downloads_root: Some(persistence::sessions_dir(root)),
+        // Memory downloads have no persistence directory. The existing download door then refuses
+        // instead of creating a hidden directory below the UUID naming hint.
+        downloads_root: if root.is_memory() {
+            None
+        } else {
+            Some(persistence::sessions_dir(durable_root))
+        },
         // R3: the live per-root deployment switch, so a PATCH reaches an already-running session's
-        // very next declaration (`tool-settings.ts` "THREE consumers, one live provider"). The key is
-        // the same normalized root the REST route uses (`HarnessRuntime::root`).
-        tool_settings: crate::tools::settings::ToolSettings::at(package_root::normalize_lexically(
-            root,
-        )),
+        // very next declaration (`tool-settings.ts` "THREE consumers, one live provider"). Memory
+        // roots use the explicit memory constructor: their switch state never reads state.json.
+        tool_settings: if root.is_memory() {
+            crate::tools::settings::ToolSettings::memory(package_root::normalize_lexically(
+                durable_root,
+            ))
+        } else {
+            crate::tools::settings::ToolSettings::at(package_root::normalize_lexically(
+                durable_root,
+            ))
+        },
         ..crate::tools::Options::default()
     });
     let executor = AgentExecutor::new();
@@ -594,8 +1274,34 @@ fn build_runtime(
     // seconds ago has to be visible to the next `POST /sessions`.
     let store_registry = Arc::new(registry.clone());
 
-    let store = Arc::new(Store::open(
-        StoreConfig::at(root),
+    // Select the constructor explicitly: `open_memory` sets `persist = false` and delegates to
+    // `open`, while durable roots retain the original restoration path. The function-pointer type
+    // keeps the collaborator order identical in both branches.
+    type OpenStore = fn(
+        StoreConfig,
+        HarnessRuntimeSettings,
+        Arc<AgentCatalogue>,
+        Arc<dyn ToolRuntime>,
+        Arc<dyn TurnExecutor>,
+        Arc<dyn ProjectorFactory>,
+        Arc<HarnessRegistry>,
+        Arc<EventHub>,
+        Option<Arc<StoreTaskHost>>,
+    ) -> Store;
+    let open_store: OpenStore = if root.is_memory() {
+        Store::open_memory
+    } else {
+        Store::open
+    };
+    let mut store_config = StoreConfig::at(durable_root);
+    store_config.persist = !root.is_memory();
+    // The manifest's plugin list is an explicit axis, including an empty list. `None` is reserved
+    // for the generic/no-manifest path and keeps the existing built-in installer untouched.
+    store_config.plugin_catalogue = deployment
+        .as_ref()
+        .map(|deployment| Arc::new(deployment.plugin_metadata()));
+    let store = Arc::new(open_store(
+        store_config,
         runtime_settings.clone(),
         // The same rule for the catalogue: `api.ts:1707` reads the live `agentState`, so a
         // `PATCH /agents` lands in the next session's instruction ladder.
@@ -649,8 +1355,17 @@ fn build_runtime(
     let exists: Arc<dyn StreamExists> = store_ref;
     let stream_broker = stream::StreamBroker::with_hub_listener(Arc::clone(&hub), exists);
 
+    if let Some(deployment) = deployment.as_ref() {
+        report_inert_deployment_metadata(&store, deployment);
+    }
+
     Ok(HarnessRuntime {
-        root: package_root::normalize_lexically(root),
+        root: package_root::normalize_lexically(durable_root),
+        _memory_root: match root {
+            RuntimeRoot::Memory(identity) => Some(identity.clone()),
+            RuntimeRoot::Durable(_) => None,
+        },
+        deployment_raw,
         environment,
         settings,
         hub,
@@ -665,6 +1380,51 @@ fn build_runtime(
         credentials: Mutex::new(CredentialState::boot(&boot_config)),
         save_gate: Mutex::new(()),
     })
+}
+
+/// Reports forward-compatible manifest metadata without inventing a TypeScript execution bridge.
+///
+/// Known native descriptors and settings are applied through the registry and plugin catalogue.
+/// Every other top-level field remains visible here as inert diagnostic data, including its JSON
+/// value, so a newer sender's extension cannot disappear silently or be mistaken for a callback.
+fn report_inert_deployment_metadata(store: &Store, deployment: &NativeDeployment) {
+    const KNOWN_PLUGIN_FIELDS: &[&str] = &[
+        "name",
+        "title",
+        "description",
+        "version",
+        "tags",
+        "hooks",
+        "builtin",
+        "settings",
+        "systemPrompt",
+        "native",
+    ];
+
+    let mut reports = Vec::new();
+    for preset in &deployment.presets {
+        for (key, value) in preset.extra() {
+            reports.push(format!(
+                "Native deployment preset \"{}\" field \"{key}\" is inert metadata ({value}); no TypeScript callback was executed.",
+                preset.descriptor.name
+            ));
+        }
+    }
+    for plugin in &deployment.plugins {
+        for (key, value) in &plugin.document {
+            if KNOWN_PLUGIN_FIELDS.contains(&key.as_str()) {
+                continue;
+            }
+            reports.push(format!(
+                "Native deployment plugin \"{}\" field \"{key}\" is inert metadata ({value}); no TypeScript callback was executed.",
+                plugin.name
+            ));
+        }
+    }
+
+    if !reports.is_empty() {
+        store.lock().diagnostics.extend(reports);
+    }
 }
 
 impl HarnessRuntime {
@@ -749,7 +1509,7 @@ impl HarnessRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        if !self.store.config().persist {
+        if self.store.is_memory() {
             // An in-memory root still has to see the host's live view; only the document is skipped.
             self.sync_store_locked();
 
@@ -872,6 +1632,14 @@ impl HarnessRuntime {
     /// Only what the operator CHANGED is written (`agent-state.ts:316-324`), never a copy of the
     /// catalogue text, so a restart replays decisions rather than prompts.
     pub fn save_agents(&self) -> Result<(), ApiError> {
+        if self.store.is_memory() {
+            // Memory mode keeps the live overlay in sync without creating `agents.json` or any
+            // other durable artifact. Durable roots continue through the overlay write below.
+            self.sync_store();
+
+            return Ok(());
+        }
+
         let records = {
             let agents = self
                 .agents

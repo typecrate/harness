@@ -445,13 +445,14 @@ fn sse_frames(text: &str) -> Vec<Value> {
 
 /// One session created against the mock provider, optionally SEEDED with a transcript
 /// (`api.ts:3328-3453`'s `messages` leg).
-async fn create_session(
+async fn create_session_with_harness(
     server: &TestServer,
     base: &str,
+    harness: &str,
     messages: Option<Value>,
 ) -> (String, Reply) {
     let mut body = json!({
-        "harness": "instruct",
+        "harness": harness,
         "settings": {"base_url": base, "api_key": MOCK_KEY, "model": "mock/one"}
     });
 
@@ -471,6 +472,14 @@ async fn create_session(
     let id = reply.string_at("/session/id");
 
     (id, reply)
+}
+
+async fn create_session(
+    server: &TestServer,
+    base: &str,
+    messages: Option<Value>,
+) -> (String, Reply) {
+    create_session_with_harness(server, base, "instruct", messages).await
 }
 
 /// Opens one host conversation on the named member and returns its id.
@@ -1407,5 +1416,544 @@ async fn a_repeated_query_key_keeps_the_first_value() {
     assert_eq!(
         second.message(),
         "Query parameter \"status\" must be one of: idle, running, error."
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6 - chat-preload preview shaping (the same live policy as normal send)
+// ---------------------------------------------------------------------------
+
+async fn create_chat_thread(server: &TestServer, base: &str) -> (String, String) {
+    let (session, _) = create_session_with_harness(server, base, "chat", None).await;
+    let thread = open_thread(server, &session, "instruct").await;
+
+    (session, thread)
+}
+
+async fn set_preload(server: &TestServer, session: &str, source: Value, enabled: Option<bool>) {
+    let mut settings = json!({ "source_id": source });
+
+    if let Some(enabled) = enabled {
+        settings["enabled"] = json!(enabled);
+    }
+
+    let reply = Reply::send(
+        client()
+            .patch(server.url(&format!(
+                "/v1/harness/sessions/{session}/plugins/chat-preload"
+            )))
+            .json(&json!({ "settings": settings })),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+}
+
+fn source_transcript() -> Value {
+    json!([
+        {"role": "system", "content": "Source policy."},
+        {
+            "role": "user",
+            "content": "Source question [Image 1]",
+            "attachments": [{
+                "id": "att-1",
+                "kind": "image",
+                "marker": "[Image 1]",
+                "name": "one.png",
+                "mime": "image/png",
+                "size": 8,
+                "data": "iVBORw0KGgo="
+            }]
+        },
+        {
+            "role": "assistant",
+            "content": "Source answer",
+            "reasoning": "private thinking",
+            "toolCalls": [{"id": "call-1", "name": "read", "arguments": "{}"}]
+        },
+        {"role": "tool", "toolCallId": "call-1", "name": "read", "content": "tool result"},
+        {"role": "assistant", "content": "   "},
+        {"role": "user", "content": ""},
+        {"role": "user", "content": "Source follow-up"}
+    ])
+}
+
+/// The provider wire form of the visible source block. Tool-only rows, blank rows, assistant
+/// tool calls and reasoning are absent; the user attachment remains a multimodal part.
+fn visible_source_wire() -> Vec<Value> {
+    vec![
+        json!({"role": "system", "content": "Source policy."}),
+        json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Source question "},
+                {"type": "text", "text": "[Image 1]"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+            ]
+        }),
+        json!({"role": "assistant", "content": "Source answer"}),
+        json!({"role": "user", "content": "Source follow-up"}),
+    ]
+}
+
+fn system_prefix(request: &Value) -> Vec<Value> {
+    request["messages"]
+        .as_array()
+        .expect("provider messages")
+        .iter()
+        .take_while(|message| message["role"] == json!("system"))
+        .cloned()
+        .collect()
+}
+
+fn user_message(content: &str) -> Value {
+    json!({"role": "user", "content": content})
+}
+
+fn assistant_message(content: &str) -> Value {
+    json!({"role": "assistant", "content": content})
+}
+
+#[tokio::test]
+async fn chat_preload_shapes_all_previews_once_without_committed_writes() {
+    let root = Root::new("chat-preload-shaped-routes");
+    let server = TestServer::start(&root).await;
+    let (base, script) = provider(vec![
+        answered("first answer", usage(1, 1)),
+        answered("regenerated answer", usage(2, 2)),
+        answered("sample answer", usage(2, 3)),
+        answered("stream answer", usage(4, 5)),
+    ])
+    .await;
+
+    let (source, source_thread) = create_chat_thread(&server, &base).await;
+    let written = put_transcript(&server, &source, &source_thread, source_transcript()).await;
+
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    let source_before = transcript_items(&server, &source, &source_thread).await;
+
+    let (target, target_thread) = create_chat_thread(&server, &base).await;
+    let receipt = submit(&server, &target, "first", &target_thread).await;
+    let turn = receipt.string_at("/turn_id");
+
+    wait_for_turn(&server, &target, &turn, "done").await;
+
+    // `wait_for_turn` observes the terminal record before the pump's final frames. Wait for the
+    // lane to drain before subscribing, so the next display frame can only belong to a preview.
+    let runtime = typecrate_harness::runtime::cached_runtime_root(
+        &typecrate_harness::runtime::RuntimeRoot::from_path(&root.path),
+    )
+    .expect("the live server runtime");
+    let store = runtime.store.clone();
+    let mut idle = false;
+
+    for _ in 0..250 {
+        idle = {
+            let inner = store.lock();
+
+            inner
+                .session(&target)
+                .and_then(|state| state.lanes.get(&target_thread))
+                .is_none_or(|lane| !lane.pumping && lane.active_turn.is_none())
+        };
+        if idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(idle, "the normal turn's pump drained");
+
+    let target_items = transcript_items(&server, &target, &target_thread).await;
+    let target_id = target_items[1]["messageId"]
+        .as_str()
+        .expect("the regenerated assistant id")
+        .to_owned();
+
+    set_preload(&server, &target, json!(source.clone()), None).await;
+
+    // Previews use the bare executor, not the ordinary recording pump. Subscribe after the normal
+    // turn so any display frame from these three previews is unambiguously a regression.
+    let display_frames = Arc::new(Mutex::new(Vec::<typecrate_harness::events::HubEvent>::new()));
+    let sink = Arc::clone(&display_frames);
+    let _subscription = store.hub().subscribe(Arc::new(
+        move |event: &typecrate_harness::events::HubEvent| {
+            if event.kind == "display.ops" {
+                sink.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event.clone());
+            }
+        },
+    ));
+
+    let (status, _headers, text) = post_sse(
+        &server,
+        &format!("/v1/harness/sessions/{target}/threads/{target_thread}/regenerate"),
+        json!({"message_id": target_id}),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let frames = sse_frames(&text);
+
+    assert_eq!(
+        frames[0],
+        json!({"type": "delta", "delta": "regenerated answer"})
+    );
+    assert_eq!(frames[1]["type"], json!("done"));
+    assert_eq!(frames[1]["message"]["content"], json!("regenerated answer"));
+
+    let after_regenerate = transcript_items(&server, &target, &target_thread).await;
+    let transcript_path =
+        format!("/v1/harness/sessions/{target}/threads/{target_thread}/transcript");
+    let revision_after_regenerate = get(&server, &transcript_path).await.revision();
+    let session_revision = store.hub().revision("session", Some(&target));
+    let transcript_revision = store.transcript_revision_of(&target, &target_thread);
+    let turn_revision = store.hub().revision(
+        "turn",
+        Some(&typecrate_harness::store::turn_key(&target, &turn)),
+    );
+
+    let sample = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{target}/sample"),
+        Some(json!({
+            "thread_id": target_thread,
+            "messages": [{"role": "user", "content": "second"}]
+        })),
+    )
+    .await;
+
+    assert_eq!(sample.status, StatusCode::OK, "{}", sample.body);
+    assert_eq!(
+        sample.body,
+        json!({
+            "session_id": target,
+            "thread_id": target_thread,
+            "message": {
+                "content": "sample answer",
+                "model": "mock/one",
+                "usage": wire_usage(2, 3)
+            }
+        })
+    );
+
+    let (status, _headers, text) = post_sse(
+        &server,
+        &format!("/v1/harness/sessions/{target}/sample/stream"),
+        json!({
+            "thread_id": target_thread,
+            "messages": [{"role": "user", "content": "third"}]
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        sse_frames(&text),
+        vec![
+            json!({"type": "delta", "delta": "stream answer"}),
+            json!({
+                "type": "done",
+                "session_id": target,
+                "thread_id": target_thread,
+                "message": {
+                    "content": "stream answer",
+                    "model": "mock/one",
+                    "usage": wire_usage(4, 5)
+                }
+            })
+        ]
+    );
+
+    let requests = script.requests();
+
+    assert_eq!(
+        requests.len(),
+        4,
+        "normal + regenerate + sample + sample/stream"
+    );
+    let system = system_prefix(&requests[0]);
+    let source_block = visible_source_wire();
+    let expected_regenerate = [
+        system.clone(),
+        source_block.clone(),
+        vec![user_message("first")],
+    ]
+    .concat();
+    let expected_sample = [
+        system.clone(),
+        source_block.clone(),
+        vec![
+            user_message("first"),
+            assistant_message("regenerated answer"),
+            user_message("second"),
+        ],
+    ]
+    .concat();
+    let expected_stream = [
+        system,
+        source_block,
+        vec![
+            user_message("first"),
+            assistant_message("regenerated answer"),
+            user_message("third"),
+        ],
+    ]
+    .concat();
+
+    assert_eq!(requests[1]["messages"], json!(expected_regenerate));
+    assert_eq!(requests[2]["messages"], json!(expected_sample));
+    assert_eq!(requests[3]["messages"], json!(expected_stream));
+
+    for request in &requests[1..] {
+        assert_eq!(request.get("tools"), None, "preview tools: []");
+    }
+
+    // Regenerate replaces exactly one persisted assistant entry. Both samples leave that document,
+    // the source document, the turn ledger, and every watched revision untouched.
+    assert_eq!(
+        transcript_items(&server, &target, &target_thread).await,
+        after_regenerate
+    );
+    assert_eq!(
+        transcript_items(&server, &source, &source_thread).await,
+        source_before
+    );
+    assert_eq!(
+        get(&server, &transcript_path).await.revision(),
+        revision_after_regenerate
+    );
+    assert_eq!(
+        store.hub().revision("session", Some(&target)),
+        session_revision
+    );
+    assert_eq!(
+        store.transcript_revision_of(&target, &target_thread),
+        transcript_revision
+    );
+    assert_eq!(
+        store.hub().revision(
+            "turn",
+            Some(&typecrate_harness::store::turn_key(&target, &turn)),
+        ),
+        turn_revision
+    );
+
+    let turns = get(&server, &format!("/v1/harness/sessions/{target}/turns")).await;
+
+    assert_eq!(turns.body["items"].as_array().expect("turn rows").len(), 1);
+    assert!(
+        display_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty(),
+        "previews publish no display.ops"
+    );
+}
+
+#[tokio::test]
+async fn disabled_preload_is_identity_and_missing_source_fails_clear() {
+    let root = Root::new("chat-preload-disabled-routes");
+    let server = TestServer::start(&root).await;
+    let (base, script) = provider(vec![
+        answered("first answer", usage(1, 1)),
+        answered("regenerated answer", usage(1, 1)),
+        answered("sample answer", usage(1, 1)),
+        answered("stream answer", usage(1, 1)),
+    ])
+    .await;
+    let (target, target_thread) = create_chat_thread(&server, &base).await;
+    let receipt = submit(&server, &target, "first", &target_thread).await;
+    let turn = receipt.string_at("/turn_id");
+
+    wait_for_turn(&server, &target, &turn, "done").await;
+    let items = transcript_items(&server, &target, &target_thread).await;
+    let target_id = items[1]["messageId"]
+        .as_str()
+        .expect("the assistant id")
+        .to_owned();
+
+    // A missing source is deliberately silent while the framework gate is disabled.
+    set_preload(&server, &target, json!("missing"), Some(false)).await;
+
+    let (status, _headers, _text) = post_sse(
+        &server,
+        &format!("/v1/harness/sessions/{target}/threads/{target_thread}/regenerate"),
+        json!({"message_id": target_id}),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+
+    let sample = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{target}/sample"),
+        Some(json!({"thread_id": target_thread, "messages": [{"role": "user", "content": "second"}]})),
+    )
+    .await;
+
+    assert_eq!(sample.status, StatusCode::OK, "{}", sample.body);
+
+    let (status, _headers, _text) = post_sse(
+        &server,
+        &format!("/v1/harness/sessions/{target}/sample/stream"),
+        json!({"thread_id": target_thread, "messages": [{"role": "user", "content": "third"}]}),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+
+    let requests = script.requests();
+
+    assert_eq!(requests.len(), 4);
+    let system = system_prefix(&requests[0]);
+    let expected_regenerate = [system.clone(), vec![user_message("first")]].concat();
+    let expected_sample = [
+        system.clone(),
+        vec![
+            user_message("first"),
+            assistant_message("regenerated answer"),
+            user_message("second"),
+        ],
+    ]
+    .concat();
+    let expected_stream = [
+        system,
+        vec![
+            user_message("first"),
+            assistant_message("regenerated answer"),
+            user_message("third"),
+        ],
+    ]
+    .concat();
+
+    assert_eq!(requests[1]["messages"], json!(expected_regenerate));
+    assert_eq!(requests[2]["messages"], json!(expected_sample));
+    assert_eq!(requests[3]["messages"], json!(expected_stream));
+
+    // Re-enabling the same missing source makes the supported chat policy fail clear. No preview
+    // reaches the provider, and the already-regenerated transcript entry remains addressable.
+    set_preload(&server, &target, json!("missing"), Some(true)).await;
+    let reason = "[chat-preload] The selected preload source conversation \"missing\" no longer exists. Clear the preload source before sending.";
+    let (status, _headers, text) = post_sse(
+        &server,
+        &format!("/v1/harness/sessions/{target}/threads/{target_thread}/regenerate"),
+        json!({"message_id": target_id}),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        sse_frames(&text),
+        vec![json!({
+            "type": "error",
+            "error": {"message": reason, "code": "preload-unavailable"}
+        })]
+    );
+
+    for path in [
+        format!("/v1/harness/sessions/{target}/sample"),
+        format!("/v1/harness/sessions/{target}/sample/stream"),
+    ] {
+        let reply = post_json(
+            &server,
+            &path,
+            Some(json!({"thread_id": target_thread, "messages": []})),
+        )
+        .await;
+
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.body
+        );
+        assert_eq!(reply.message(), reason);
+    }
+
+    assert_eq!(
+        script.requests().len(),
+        4,
+        "the stopped previews made no provider request"
+    );
+}
+
+#[tokio::test]
+async fn unsupported_preload_stops_before_provider_for_all_preview_routes() {
+    let root = Root::new("chat-preload-unsupported-routes");
+    let server = TestServer::start(&root).await;
+    let (base, script) = provider(vec![answered("first answer", usage(1, 1))]).await;
+    let (source, source_thread) = create_chat_thread(&server, &base).await;
+    let written = put_transcript(
+        &server,
+        &source,
+        &source_thread,
+        json!([{"role": "user", "content": "source"}]),
+    )
+    .await;
+
+    assert_eq!(written.status, StatusCode::OK);
+
+    let (target, _) = create_session(&server, &base, None).await;
+    let target_thread = open_thread(&server, &target, "instruct").await;
+    let receipt = submit(&server, &target, "first", &target_thread).await;
+    let turn = receipt.string_at("/turn_id");
+
+    wait_for_turn(&server, &target, &turn, "done").await;
+    let before = transcript_items(&server, &target, &target_thread).await;
+    let target_id = before[1]["messageId"]
+        .as_str()
+        .expect("the assistant id")
+        .to_owned();
+
+    set_preload(&server, &target, json!(source.clone()), None).await;
+    let reason = format!(
+        "[chat-preload] Preload source \"{source}\" is configured, but this conversation's preset does not support chat-preload: only the chat preset expands the source. Clear the preload source or start the conversation from the chat preset."
+    );
+
+    let (status, _headers, text) = post_sse(
+        &server,
+        &format!("/v1/harness/sessions/{target}/threads/{target_thread}/regenerate"),
+        json!({"message_id": target_id}),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        sse_frames(&text),
+        vec![json!({
+            "type": "error",
+            "error": {"message": reason, "code": "preload-unavailable"}
+        })]
+    );
+
+    for path in [
+        format!("/v1/harness/sessions/{target}/sample"),
+        format!("/v1/harness/sessions/{target}/sample/stream"),
+    ] {
+        let reply = post_json(
+            &server,
+            &path,
+            Some(json!({"thread_id": target_thread, "messages": []})),
+        )
+        .await;
+
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            reply.body
+        );
+        assert_eq!(reply.message(), reason);
+    }
+
+    assert_eq!(
+        script.requests().len(),
+        1,
+        "only the normal turn reached the provider"
+    );
+    assert_eq!(
+        transcript_items(&server, &target, &target_thread).await,
+        before
     );
 }

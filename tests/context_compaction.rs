@@ -529,6 +529,7 @@ fn turn_before_payload(estimate: f64) -> Payload {
         iteration: 1,
         actor_key: format!("thread:{THREAD_ID}"),
         branch_id: None,
+        thread_status: None,
         estimated_tokens: estimate,
     })
 }
@@ -1545,11 +1546,17 @@ async fn the_session_installer_registers_the_compaction_policy_and_shares_the_se
 
     assert_eq!(
         installed.report.names(),
-        // The catalogue's scan order, all three built-ins (W12c installed the trimmer).
-        ["async-ping", "context-compaction", "context-trimmer"]
+        // The catalogue's scan order, followed by the deployment-host preload entry.
+        [
+            "async-ping",
+            "context-compaction",
+            "context-trimmer",
+            "chat-preload"
+        ]
     );
     assert!(installed.report.is_builtin("context-compaction"));
     assert!(installed.report.is_builtin("context-trimmer"));
+    assert!(!installed.report.is_builtin("chat-preload"));
     assert_eq!(
         installed.report.subscribed("context-trimmer"),
         vec!["turn.before"],

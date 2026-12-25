@@ -7,7 +7,8 @@
 // `threads.getContextLane` reach the session's own harness instance, not a
 // process-global one). One runtime is therefore PER SESSION: a `thread-<n>` id is
 // minted per session (`ids::host_thread_id`), so a global thread-id lookup would
-// be ambiguous between two sessions.
+// be ambiguous between two sessions. The host also installs `chat-preload` with
+// this same per-session settings provider and live store binding.
 //
 // WHY THIS FILE LIVES UNDER `store/` AND NOT UNDER `plugin/`
 // ---------------------------------------------------------
@@ -19,9 +20,10 @@
 // WHY THE HOST IS INSTALLED HERE (issue 0017)
 // ------------------------------------------
 // `PluginHost::run` had no production caller under `src/`. This helper is that
-// caller: it builds one bus per session, resolves the three policies this build has
-// ported (`async-ping`, `context-compaction` and `context-trimmer`), and hands them the SAME
-// plugin-settings handle the `/plugins` routes write through, so an operator's
+// caller: it builds one bus per session, resolves the three discovered policies this build has
+// ported (`async-ping`, `context-compaction` and `context-trimmer`) plus the host `chat-preload`
+// policy, and hands them the SAME session-scoped settings provider the session routes write
+// through, so an operator's
 // flip reaches the next dispatch. `Store::session_plugin_bus` caches the result
 // per session, and the lane pump (`store/turns.rs` `pump_loop`) dispatches
 // `turn.before` / `turn.after` / `run.*` / `thread.idle` through it, so a real
@@ -34,19 +36,28 @@ use std::sync::{Arc, Mutex};
 
 use crate::contract::{HarnessMessage, SubmitTaskRequest};
 use crate::core_pruning::{
-    ContextTokenAnchor, estimate_context_tokens, estimate_context_tokens_anchored,
+    ContextTokenAnchor, estimate_context_tokens, estimate_context_tokens_anchored, transcript_chars,
 };
 use crate::error::ApiError;
 use crate::plugin::async_ping::AsyncPingPlugin;
+use crate::plugin::chat_preload::{
+    CHAT_PRELOAD_PLUGIN_NAME, ChatPreloadPlugin, ChatPreloadRuntime, ChatPreloadThread,
+};
 use crate::plugin::context::{
     ContextEntry, ControlError, EditPatch, EntryTarget, PluginRuntime, SendFuture, TurnControls,
 };
 use crate::plugin::context_compaction::ContextCompactionPlugin;
 use crate::plugin::context_trimmer::ContextTrimmerPlugin;
 use crate::plugin::diagnostics::{DiagnosticReporter, DiagnosticSink, SinkReporter};
-use crate::plugin::event::PendingTool;
-use crate::plugin::hooks::HookBus;
-use crate::plugin::host::{HostError, PluginHost, PluginHostReport};
+use crate::plugin::event::{Contribution, Payload, PendingTool, TurnBeforePayload, TurnDecision};
+use crate::plugin::hooks::{
+    HookBus, ModelRound, ModelRoundHook, ModelRoundOutcome, ModelRoundProjector,
+};
+use crate::plugin::host::{
+    HostError, Plugin, PluginHost, PluginHostReport, ResolvedPlugin, SettingsProviderFactory,
+};
+use crate::plugin::settings::{MapSettingsProvider, SettingsProvider};
+use crate::plugins::{PluginSettingDescriptor, SettingValue};
 use crate::store::Store;
 
 // ---------------------------------------------------------------------------
@@ -208,6 +219,247 @@ impl PluginRuntime for StorePluginRuntime {
 }
 
 // ---------------------------------------------------------------------------
+// Session-scoped settings and live preload source resolution
+// ---------------------------------------------------------------------------
+
+/// The exact provider the session plugin routes write through. It reads `SessionState::plugins`
+/// under the store lock on every call, so an already-installed host sees the next PATCH without a
+/// rebuild and without capturing the process-global settings handle.
+#[derive(Clone)]
+pub struct StoreSessionSettingsProvider {
+    store: Arc<Store>,
+    session_id: String,
+    owner: Arc<str>,
+    declared: &'static [PluginSettingDescriptor],
+}
+
+impl StoreSessionSettingsProvider {
+    #[must_use]
+    pub fn new(
+        store: Arc<Store>,
+        session_id: impl Into<String>,
+        owner: &str,
+        declared: &'static [PluginSettingDescriptor],
+    ) -> Self {
+        Self {
+            store,
+            session_id: session_id.into(),
+            owner: Arc::from(owner),
+            declared,
+        }
+    }
+}
+
+impl SettingsProvider for StoreSessionSettingsProvider {
+    fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    fn scope_id(&self) -> Option<&str> {
+        Some(self.session_id.as_str())
+    }
+
+    fn declared(&self) -> &'static [PluginSettingDescriptor] {
+        self.declared
+    }
+
+    fn stored(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut stored = self
+            .store
+            .lock()
+            .session(&self.session_id)
+            .map(|state| state.plugins.stored_overrides(self.owner.as_ref()))
+            .unwrap_or_default();
+
+        // Preview shaping lives in store/turns.rs and intentionally remains outside the A49 host
+        // adapter. When a manifest omits chat-preload, this provider's synthetic disabled override
+        // makes its existing `chat_preload_enabled` gate honest without editing that module. The
+        // synthetic value is scoped to the session and never becomes a durable operator override.
+        let selected = self
+            .store
+            .config()
+            .plugin_catalogue
+            .as_ref()
+            .is_none_or(|catalogue| {
+                catalogue
+                    .iter()
+                    .any(|metadata| metadata.name == self.owner.as_ref())
+            });
+        if !selected {
+            stored.insert(
+                crate::plugins::PLUGIN_ENABLED_KEY.to_owned(),
+                serde_json::Value::Bool(false),
+            );
+        }
+
+        stored
+    }
+
+    fn revision(&self) -> u64 {
+        self.store
+            .lock()
+            .session(&self.session_id)
+            .map(|state| state.plugins.revision())
+            .unwrap_or(0)
+    }
+
+    fn write(
+        &self,
+        key: &str,
+        value: Option<&serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let reset = value.map_or(true, serde_json::Value::is_null);
+        let patch = serde_json::Map::from_iter([(
+            key.to_owned(),
+            value.cloned().unwrap_or(serde_json::Value::Null),
+        )]);
+
+        self.store
+            .update_session_plugin_settings(&self.session_id, self.owner.as_ref(), &patch)
+            .map_err(|error| error.message)?;
+
+        let applied = if reset {
+            None
+        } else {
+            self.store
+                .lock()
+                .session(&self.session_id)
+                .and_then(|state| state.plugins.get(self.owner.as_ref(), key))
+                .map(|value: SettingValue| value.to_json())
+        };
+
+        Ok(applied)
+    }
+}
+
+/// Builds one provider per resolved plugin, all backed by the SAME session-scoped store.
+#[must_use]
+pub fn session_settings_factory(
+    store: Arc<Store>,
+    session_id: impl Into<String>,
+) -> SettingsProviderFactory {
+    let session_id = session_id.into();
+
+    Arc::new(move |owner, declared| -> Arc<dyn SettingsProvider> {
+        Arc::new(StoreSessionSettingsProvider::new(
+            Arc::clone(&store),
+            session_id.clone(),
+            owner,
+            declared,
+        ))
+    })
+}
+
+/// The store-backed live source binding for one session's preload plugin.
+#[derive(Clone)]
+pub struct StoreChatPreloadRuntime {
+    store: Arc<Store>,
+    session_id: String,
+}
+
+impl StoreChatPreloadRuntime {
+    #[must_use]
+    pub fn new(store: Arc<Store>, session_id: impl Into<String>) -> Self {
+        Self {
+            store,
+            session_id: session_id.into(),
+        }
+    }
+}
+
+impl ChatPreloadRuntime for StoreChatPreloadRuntime {
+    fn target_id(&self, provider: &dyn SettingsProvider) -> Option<String> {
+        if provider.owner() != CHAT_PRELOAD_PLUGIN_NAME {
+            return None;
+        }
+
+        if provider.scope_id() != Some(self.session_id.as_str()) {
+            // A process-global or unscoped provider is not the exact per-session provider the
+            // binding owns; accepting it would make one runtime answer for every session.
+            return None;
+        }
+
+        self.store
+            .lock()
+            .session(&self.session_id)
+            .map(|_| self.session_id.clone())
+    }
+
+    fn supports_chat_preload(&self, target_id: &str) -> bool {
+        if target_id != self.session_id {
+            return false;
+        }
+
+        self.store
+            .lock()
+            .session(&self.session_id)
+            .is_some_and(|state| state.record.preset.name == "chat")
+    }
+
+    fn source_exists(&self, source_id: &str) -> bool {
+        self.store.lock().session(source_id).is_some()
+    }
+
+    fn host_threads(&self, source_id: &str) -> Result<Vec<ChatPreloadThread>, String> {
+        let inner = self.store.lock();
+        let state = inner
+            .session(source_id)
+            .ok_or_else(|| format!("Unknown session \"{source_id}\"."))?;
+
+        Ok(state
+            .threads
+            .values()
+            .map(|thread| ChatPreloadThread {
+                id: thread.id.clone(),
+                sequence: thread.sequence,
+                host: thread.origin == "host",
+                active: thread.inactive != Some(true),
+                message_count: Some(if state.invalid_threads.contains_key(&thread.id) {
+                    0
+                } else {
+                    thread.messages.len()
+                }),
+                unreadable: state.invalid_threads.contains_key(&thread.id),
+            })
+            .collect())
+    }
+
+    fn thread_messages(
+        &self,
+        source_id: &str,
+        thread_id: &str,
+    ) -> Result<Vec<HarnessMessage>, String> {
+        let inner = self.store.lock();
+        let state = inner
+            .session(source_id)
+            .ok_or_else(|| format!("Unknown session \"{source_id}\"."))?;
+
+        if state.invalid_threads.contains_key(thread_id) {
+            return Err(format!(
+                "Thread \"{thread_id}\" has an unreadable transcript."
+            ));
+        }
+
+        state
+            .thread(thread_id)
+            .map(|thread| thread.messages.clone())
+            .ok_or_else(|| format!("Unknown thread \"{thread_id}\"."))
+    }
+
+    fn entry_instructions(&self, source_id: &str) -> Result<Vec<String>, String> {
+        let inner = self.store.lock();
+        let state = inner
+            .session(source_id)
+            .ok_or_else(|| format!("Unknown session \"{source_id}\"."))?;
+        let catalogue = Arc::clone(&inner.host_agents);
+        let agent = state.primary_agent();
+        let (instruction, _source, _guidelines) = state.instruction_for(&agent, &catalogue);
+
+        Ok(vec![instruction])
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The production `TurnControls` (the run loop's round-scoped surface)
 // ---------------------------------------------------------------------------
 
@@ -246,6 +498,19 @@ pub struct StoreTurnControls {
     /// first boundary this is - TypeScript resets the anchor per run too, so a pump-built
     /// round starts unanchored and the plain heuristic answers until a request reports usage.
     anchor: Option<ContextTokenAnchor>,
+    /// Actual executor rounds carry their run history separately from the durable store. The
+    /// history includes the in-flight prompt and prior tool rounds; request-only preload never
+    /// enters this vector.
+    model_history: Option<Arc<Mutex<Vec<HarnessMessage>>>>,
+    /// Re-projects canonical history after inclusion/reasoning/edit/replace writes. The executor
+    /// supplies the same pairing/pending-call projection used for the provider request.
+    model_projector: Option<ModelRoundProjector>,
+    /// Request-only overlay weight declared by earlier-priority handlers. It is added to both the
+    /// entry and live estimates and is discarded with this round's controls.
+    reserved_tokens: Mutex<f64>,
+    /// Character weight of the preload overlay actually written to this request. It is subtracted
+    /// only when the executor pairs provider usage with the next request base.
+    request_overlay_chars: Mutex<f64>,
 }
 
 impl StoreTurnControls {
@@ -271,6 +536,40 @@ impl StoreTurnControls {
             request_override: Mutex::new(None),
             canonical_written: Mutex::new(false),
             anchor: None,
+            model_history: None,
+            model_projector: None,
+            reserved_tokens: Mutex::new(0.0),
+            request_overlay_chars: Mutex::new(0.0),
+        }
+    }
+
+    /// Builds controls over an actual executor round. `projection` is the exact provider request;
+    /// `canonical` is the run history used by entries and subsequent re-projection.
+    #[must_use]
+    pub fn for_model_round(
+        store: Arc<Store>,
+        session_id: impl Into<String>,
+        thread_id: impl Into<String>,
+        canonical: Vec<HarnessMessage>,
+        projection: Vec<HarnessMessage>,
+        projector: ModelRoundProjector,
+        anchor: Option<ContextTokenAnchor>,
+    ) -> Self {
+        Self {
+            store,
+            session_id: session_id.into(),
+            thread_id: thread_id.into(),
+            // The projection already contains the instruction message, so adding instructions
+            // here would count them twice.
+            instructions: Vec::new(),
+            projected: projection,
+            request_override: Mutex::new(None),
+            canonical_written: Mutex::new(false),
+            anchor,
+            model_history: Some(Arc::new(Mutex::new(canonical))),
+            model_projector: Some(projector),
+            reserved_tokens: Mutex::new(0.0),
+            request_overlay_chars: Mutex::new(0.0),
         }
     }
 
@@ -303,6 +602,50 @@ impl StoreTurnControls {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The current canonical run history, or the durable transcript for the legacy pump adapter.
+    #[must_use]
+    pub fn canonical_messages(&self) -> Vec<HarnessMessage> {
+        if let Some(history) = &self.model_history {
+            return history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+        }
+
+        self.live_transcript().unwrap_or_default()
+    }
+
+    /// Re-projects canonical history after a writer changed it, using the executor's projection.
+    #[must_use]
+    pub fn projected_canonical_messages(&self) -> Vec<HarnessMessage> {
+        let canonical = self.canonical_messages();
+
+        if let Some(projector) = &self.model_projector {
+            return projector(&canonical);
+        }
+
+        canonical
+    }
+
+    fn reserved_tokens(&self) -> f64 {
+        *self
+            .reserved_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The exact request-base weight for the next provider anchor. The overlay was already part
+    /// of the sent request, so subtracting it here prevents the next anchored estimate from
+    /// treating the same hidden block as new growth.
+    fn request_anchor_chars(&self, request: &[HarnessMessage]) -> f64 {
+        let overlay = *self
+            .request_overlay_chars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        (transcript_chars(request, &[]) as f64 - overlay).max(0.0)
+    }
+
     /// The conversation's committed transcript right now, if it still exists.
     fn live_transcript(&self) -> Option<Vec<HarnessMessage>> {
         self.store
@@ -318,6 +661,10 @@ impl StoreTurnControls {
     /// and persists nothing (`harness.ts:16466-16472`); this crate's controls carry no
     /// ephemeral copy, so the write door's `Unknown thread` sentence IS the honest answer.
     fn require_transcript(&self) -> Result<Vec<HarnessMessage>, ControlError> {
+        if self.model_history.is_some() {
+            return Ok(self.canonical_messages());
+        }
+
         self.live_transcript().ok_or_else(|| {
             ControlError::new(crate::store::threads::unknown_thread(&self.thread_id).message)
         })
@@ -333,9 +680,26 @@ impl StoreTurnControls {
     /// flag lands on THIS request - the same-request-seeps rule
     /// (`types/index.ts:7907-7911`).
     fn commit_canonical_write(&self, patched: Vec<HarnessMessage>) -> Result<(), ControlError> {
-        self.store
-            .replace_thread_transcript(&self.session_id, &self.thread_id, &patched)
-            .map_err(|error| ControlError::new(error.message))?;
+        // A model round's canonical vector is the run's live history, including its prompt. Keep
+        // that vector current as well as writing the durable store; otherwise the next model round
+        // would re-project the pre-compaction history and lose the writer's decision.
+        if let Some(history) = &self.model_history {
+            // Commit the durable write first. If it refuses, the run's canonical vector stays
+            // untouched and a later handler cannot observe a write that was rolled back.
+            if self.has_persistent_thread() {
+                self.store
+                    .replace_thread_transcript(&self.session_id, &self.thread_id, &patched)
+                    .map_err(|error| ControlError::new(error.message))?;
+            }
+
+            *history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = patched.clone();
+        } else {
+            self.store
+                .replace_thread_transcript(&self.session_id, &self.thread_id, &patched)
+                .map_err(|error| ControlError::new(error.message))?;
+        }
 
         *self
             .canonical_written
@@ -435,8 +799,7 @@ impl TurnControls for StoreTurnControls {
     }
 
     fn entries(&self) -> Vec<ContextEntry> {
-        self.live_transcript()
-            .unwrap_or_default()
+        self.canonical_messages()
             .into_iter()
             .enumerate()
             .map(|(index, message)| ContextEntry {
@@ -455,7 +818,7 @@ impl TurnControls for StoreTurnControls {
         }
 
         if self.canonical_written() {
-            return self.live_transcript().unwrap_or_default();
+            return self.projected_canonical_messages();
         }
 
         // Nothing has written yet: the projection is the committed transcript plus the prompt,
@@ -471,7 +834,7 @@ impl TurnControls for StoreTurnControls {
             &self.current_messages(),
             &self.instructions,
             self.anchor.as_ref(),
-        )
+        ) + self.reserved_tokens()
     }
 
     fn set_included(&self, target: &EntryTarget, included: bool) -> Result<(), ControlError> {
@@ -568,26 +931,61 @@ impl TurnControls for StoreTurnControls {
         self.commit_canonical_write(patched)
     }
 
+    fn thread_status(&self) -> Option<String> {
+        self.store
+            .lock()
+            .session(&self.session_id)
+            .and_then(|state| state.thread(&self.thread_id))
+            .map(|thread| thread.status.clone())
+    }
+
+    fn reserve_request_tokens(&self, tokens: f64) -> Result<(), ControlError> {
+        if !tokens.is_finite() || tokens < 0.0 {
+            return Err(ControlError::new(format!(
+                "turn.before reserveRequestTokens needs a finite, non-negative token count; received {tokens}."
+            )));
+        }
+
+        *self
+            .reserved_tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += tokens.ceil();
+
+        Ok(())
+    }
+
+    fn mark_request_overlay_chars(&self, chars: f64) {
+        if chars.is_finite() && chars >= 0.0 {
+            *self
+                .request_overlay_chars
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = chars;
+        }
+    }
+
     fn set_transcript(&self, messages: &[HarnessMessage]) -> Result<(), ControlError> {
         *self
             .request_override
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(messages.to_vec());
+        // A later explicit transcript replaces the old overlay. The preload marks its own weight
+        // immediately after this call; any later writer therefore starts with a clean base.
+        *self
+            .request_overlay_chars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0.0;
 
         Ok(())
     }
 
     fn replace_history(&self, messages: &[HarnessMessage]) -> Result<(), ControlError> {
-        self.store
-            .replace_thread_transcript(&self.session_id, &self.thread_id, messages)
-            .map_err(|error| ControlError::new(error.message))?;
+        if self.model_history.is_some() && !self.has_persistent_thread() {
+            return Err(ControlError::new(
+                "turn.before replaceHistory needs a persistent conversation; this run has none.",
+            ));
+        }
 
-        *self
-            .canonical_written
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-
-        Ok(())
+        self.commit_canonical_write(messages.to_vec())
     }
 
     fn pause(&self, owner: &str) -> Result<(), ControlError> {
@@ -616,6 +1014,136 @@ impl std::fmt::Debug for StoreTurnControls {
             .field("session_id", &self.session_id)
             .field("thread_id", &self.thread_id)
             .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actual executor model rounds
+// ---------------------------------------------------------------------------
+
+/// Adapts an executor [`ModelRound`] to the session bus and its store-backed controls. The returned
+/// request is always a detached request value; only explicit canonical writers produce the optional
+/// canonical history the executor carries into its next iteration.
+struct StoreModelRoundHook {
+    store: Arc<Store>,
+    session_id: String,
+}
+
+impl StoreModelRoundHook {
+    fn new(store: Arc<Store>, session_id: impl Into<String>) -> Self {
+        Self {
+            store,
+            session_id: session_id.into(),
+        }
+    }
+}
+
+impl ModelRoundHook for StoreModelRoundHook {
+    fn dispatch(
+        &self,
+        bus: Arc<HookBus>,
+        round: ModelRound,
+    ) -> futures_util::future::BoxFuture<'static, ModelRoundOutcome> {
+        let store = Arc::clone(&self.store);
+        let session_id = self.session_id.clone();
+
+        Box::pin(async move {
+            // A store bridge with no deliverable listeners is the same free path as an absent
+            // bridge. Custom executors can still install their own bridge without registering a
+            // listener and receive every actual model round.
+            if !bus.has(crate::plugin::event::LifecycleEvent::TurnBefore) {
+                return ModelRoundOutcome {
+                    contribution: Contribution::nothing(),
+                    request_transcript: round.projection,
+                    canonical_transcript: None,
+                };
+            }
+
+            // Read the roster at the actual model boundary; the payload and every later handler
+            // observe the same live park state.
+            let thread_status = if round.thread_id.is_empty() {
+                None
+            } else {
+                store
+                    .lock()
+                    .session(&session_id)
+                    .and_then(|state| state.thread(&round.thread_id))
+                    .map(|thread| thread.status.clone())
+            };
+
+            let controls = Arc::new(StoreTurnControls::for_model_round(
+                Arc::clone(&store),
+                session_id.clone(),
+                round.thread_id.clone(),
+                round.canonical.clone(),
+                round.projection.clone(),
+                Arc::clone(&round.projector),
+                round.anchor,
+            ));
+            let turn_controls: Arc<dyn TurnControls> = controls.clone();
+            let payload = Payload::TurnBefore(TurnBeforePayload {
+                thread_id: round.thread_id.clone(),
+                agent: round.agent.clone(),
+                iteration: round.iteration,
+                actor_key: round.actor_key.clone(),
+                branch_id: round.branch_id.clone(),
+                thread_status,
+                estimated_tokens: controls.current_estimated_tokens(),
+            });
+
+            let contribution = bus
+                .emit_with(
+                    crate::plugin::event::LifecycleEvent::TurnBefore,
+                    payload,
+                    turn_controls,
+                )
+                .await;
+
+            // A decision-channel pause uses the same durable park door as an explicit control
+            // write. The executor still sends the request after a pause, exactly as the old pump
+            // boundary did; a stop is consumed by the executor before the provider call.
+            if matches!(contribution.decision, Some(TurnDecision::Pause { .. }))
+                && !round.thread_id.is_empty()
+            {
+                let _ = store.pause_thread(&session_id, &round.thread_id, "");
+            }
+
+            let request_transcript = contribution
+                .transcript
+                .clone()
+                .or_else(|| controls.request_override())
+                .unwrap_or_else(|| {
+                    if controls.canonical_written() {
+                        controls.projected_canonical_messages()
+                    } else {
+                        round.projection.clone()
+                    }
+                });
+            // Pair the next provider anchor with the request base. A returned transcript wins over
+            // the controls' overlay, so it cannot carry the preload marker; otherwise subtract only
+            // the overlay this round actually wrote.
+            let request_anchor_chars = if contribution.transcript.is_none() {
+                controls.request_anchor_chars(&request_transcript)
+            } else {
+                transcript_chars(&request_transcript, &[]) as f64
+            };
+            bus.set_model_round_anchor_chars(
+                &round.thread_id,
+                &round.actor_key,
+                round.iteration,
+                request_anchor_chars,
+            );
+
+            let canonical_transcript = controls
+                .canonical_written()
+                .then(|| controls.canonical_messages());
+
+            ModelRoundOutcome {
+                contribution,
+                request_transcript,
+                canonical_transcript,
+            }
+        })
     }
 }
 
@@ -673,9 +1201,9 @@ pub struct SessionPluginHost {
 /// each other. The plugin-settings handle is the store's own, so `PATCH /plugins/{id}` reaches the
 /// next dispatch without a rebuild. Diagnostics land in this session's journal.
 ///
-/// The policies are the three this build has ported: `async-ping`, `context-compaction` and
-/// `context-trimmer` (W12c closed the last context item - the catalogue's scan order puts the
-/// trimmer third, and the resolved list applies them in that order).
+/// The policies are the three discovered context/lifecycle policies this build has ported:
+/// `async-ping`, `context-compaction` and `context-trimmer`, followed by the deployment-host
+/// `chat-preload` entry (the catalogue's scan order puts the trimmer third).
 ///
 /// # Errors
 ///
@@ -684,7 +1212,23 @@ pub fn install_session_plugins(
     store: Arc<Store>,
     session_id: &str,
 ) -> Result<SessionPluginHost, ApiError> {
-    let settings = store.plugin_settings_handle();
+    // `chat-preload` is session-scoped: its source id comes from this session's own settings
+    // store, which is the exact store the session routes patch. The three pre-existing built-ins
+    // keep their established process-global provider; changing that unrelated contract would
+    // silently disable their existing global-patch behavior.
+    let session_settings = session_settings_factory(Arc::clone(&store), session_id);
+    let global_settings = store.plugin_settings_handle();
+    let settings: SettingsProviderFactory = Arc::new(move |owner, declared| {
+        if owner == CHAT_PRELOAD_PLUGIN_NAME {
+            session_settings(owner, declared)
+        } else {
+            Arc::new(MapSettingsProvider::with_declared(
+                Arc::clone(&global_settings),
+                owner,
+                declared,
+            ))
+        }
+    });
     let runtime: Arc<dyn PluginRuntime> =
         Arc::new(StorePluginRuntime::new(Arc::clone(&store), session_id));
     let reporter: Arc<dyn DiagnosticReporter> = Arc::new(SinkReporter::new(
@@ -695,23 +1239,79 @@ pub fn install_session_plugins(
     // session never inherit each other's hooks.
     let bus = Arc::new(HookBus::new());
 
-    let ping = AsyncPingPlugin::new();
-    let compaction = ContextCompactionPlugin::new();
-    let trimmer = ContextTrimmerPlugin::new();
+    // A native manifest is an explicit plugin axis: its list is the whole set, in sender order,
+    // and no discovered built-in is implicitly added. Without a manifest, retain the historical
+    // installer and its discovered-built-in/default behavior exactly.
+    let report = if let Some(catalogue) = store.config().plugin_catalogue.clone() {
+        let mut plugins: Vec<Box<dyn Plugin>> = Vec::with_capacity(catalogue.len());
+        for metadata in catalogue.iter() {
+            let plugin: Box<dyn Plugin> = match metadata.name {
+                "async-ping" => Box::new(AsyncPingPlugin::new()),
+                "context-compaction" => Box::new(ContextCompactionPlugin::new()),
+                "context-trimmer" => Box::new(ContextTrimmerPlugin::new()),
+                CHAT_PRELOAD_PLUGIN_NAME => Box::new(ChatPreloadPlugin::bound(Arc::new(
+                    StoreChatPreloadRuntime::new(Arc::clone(&store), session_id),
+                ))) as Box<dyn Plugin>,
+                name => {
+                    return Err(ApiError::internal(format!(
+                        "Unknown native plugin \"{name}\" in the deployment catalogue."
+                    )));
+                }
+            };
+            plugins.push(plugin);
+        }
+        // `ResolvedPlugin` carries the catalogue provenance alongside the sender's exact order.
+        // The historical resolver would otherwise move every discovered built-in ahead of
+        // chat-preload and report all of these manifest-selected entries as host plugins.
+        let resolved: Vec<ResolvedPlugin<'_>> = plugins
+            .iter()
+            .zip(catalogue.iter())
+            .map(|(plugin, metadata)| ResolvedPlugin {
+                plugin: plugin.as_ref() as &dyn Plugin,
+                builtin: metadata.name != CHAT_PRELOAD_PLUGIN_NAME,
+            })
+            .collect();
 
-    let report = PluginHost::run(
-        &[&ping, &compaction, &trimmer],
-        &[],
-        &bus,
-        settings,
-        reporter,
-        Arc::clone(&runtime),
-    )
+        PluginHost::run_ordered_with_provider_factory(
+            resolved,
+            &bus,
+            settings,
+            reporter,
+            Arc::clone(&runtime),
+        )
+    } else {
+        let ping = AsyncPingPlugin::new();
+        let compaction = ContextCompactionPlugin::new();
+        let trimmer = ContextTrimmerPlugin::new();
+        let preload = ChatPreloadPlugin::bound(Arc::new(StoreChatPreloadRuntime::new(
+            Arc::clone(&store),
+            session_id,
+        )));
+
+        PluginHost::run_with_provider_factory(
+            &[&ping, &compaction, &trimmer],
+            // chat-preload is a deployment HOST entry, not a discovered built-in. Its descriptor is
+            // still in the catalogue for global/session settings validation and persistence.
+            &[&preload],
+            &bus,
+            settings,
+            reporter,
+            Arc::clone(&runtime),
+        )
+    }
     .map_err(|error: HostError| {
         ApiError::internal(format!(
             "The shipped plugin policies could not be installed: {error}"
         ))
     })?;
+
+    // AgentExecutor opts into actual model-round dispatch; custom executors keep the pump's
+    // first-request fallback. Installing the bridge here makes every later tool-loop iteration
+    // use the same priorities, settings provider and diagnostic attribution.
+    bus.set_model_round_hook(Arc::new(StoreModelRoundHook::new(
+        Arc::clone(&store),
+        session_id,
+    )));
 
     Ok(SessionPluginHost {
         bus,

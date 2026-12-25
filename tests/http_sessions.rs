@@ -2659,7 +2659,8 @@ async fn the_roster_binds_patches_and_walks_the_instruction_ladder() {
 
     // An astral code point makes `chars` observable: JS's `.length` (and therefore the contract's
     // figure) counts UTF-16 units, so the returned text is one unit longer than it is wide.
-    let override_text = "Answer in one sentence \u{1F525} and never repeat the question.";
+    let override_text = " \nAnswer in one sentence \u{1F525} and never repeat the question. \t";
+    let expected_override = "Answer in one sentence \u{1F525} and never repeat the question.";
 
     let patched = patch_json(
         &server,
@@ -2685,7 +2686,9 @@ async fn the_roster_binds_patches_and_walks_the_instruction_ladder() {
         "a session override is the session layer"
     );
     assert_eq!(patched.string_at("/agent_id"), primary_id);
-    assert!(patched.string_at("/instruction").contains(override_text));
+    assert_eq!(patched.string_at("/instruction"), expected_override);
+    assert_eq!(patched.body["guidelines"], json!([]));
+    assert!(!patched.string_at("/instruction").contains("Guidelines:"));
 
     let after = get(
         &server,
@@ -2694,6 +2697,8 @@ async fn the_roster_binds_patches_and_walks_the_instruction_ladder() {
     .await;
 
     assert_eq!(after.string_at("/source"), "session");
+    assert_eq!(after.string_at("/instruction"), expected_override);
+    assert_eq!(after.body["guidelines"], json!([]));
     assert_ne!(after.string_at("/instruction"), shipped_text);
 
     let after_text = after.string_at("/instruction");
@@ -5471,6 +5476,177 @@ async fn the_deployment_switch_gates_the_seed_and_discovery_but_not_the_operator
     server.stop().await;
 }
 
+/// WP-08.2: session and harness overrides are complete prompts, survive a real restart, and null
+/// restores the next lower layer without re-adding guidelines to either override.
+#[tokio::test]
+async fn session_and_harness_instruction_overrides_survive_restart_verbatim() {
+    let root = Root::new("instruction-override-restart");
+    let server = TestServer::start(&root).await;
+    let (base, _script) = provider(vec![answered("unused", usage(1, 1))]).await;
+
+    async fn create(server: &TestServer, base: &str, harness: &str) -> String {
+        let reply = post_json(
+            server,
+            "/v1/harness/sessions",
+            Some(json!({
+                "harness": harness,
+                "settings": {"base_url": base, "api_key": MOCK_KEY, "model": "mock/one"}
+            })),
+        )
+        .await;
+
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        reply.string_at("/session/id")
+    }
+
+    // A harness override is stored with editor whitespace but read as the complete prompt after
+    // only its outer trim. The chat card already carries its own exact override.
+    let harness_patch = patch_json(
+        &server,
+        "/v1/harness/harnesses/instruct",
+        json!({"agent_instructions": {"instruct": " \nHarness prompt\nsecond line \t"}}),
+    )
+    .await;
+
+    assert_eq!(
+        harness_patch.status,
+        StatusCode::OK,
+        "{}",
+        harness_patch.body
+    );
+
+    let general_id = create(&server, &base, "general").await;
+    let instruct_id = create(&server, &base, "instruct").await;
+    let chat_id = create(&server, &base, "chat").await;
+
+    let general = get(
+        &server,
+        &format!("/v1/harness/sessions/{general_id}/agents/general/instruction"),
+    )
+    .await;
+    let catalogue = typecrate_harness::agents::AgentCatalogue::builtin();
+    let general_profile = catalogue.effective("general").expect("general profile");
+
+    assert_eq!(general.string_at("/source"), "catalogue");
+    assert_eq!(
+        general.string_at("/instruction"),
+        catalogue.composed_instruction("general").expect("composed")
+    );
+    assert_eq!(
+        general.body["guidelines"],
+        json!(general_profile.guidelines.clone())
+    );
+
+    let harness = get(
+        &server,
+        &format!("/v1/harness/sessions/{instruct_id}/agents/instruct/instruction"),
+    )
+    .await;
+
+    assert_eq!(harness.string_at("/source"), "harness");
+    assert_eq!(
+        harness.string_at("/instruction"),
+        "Harness prompt\nsecond line"
+    );
+    assert_eq!(harness.body["guidelines"], json!([]));
+
+    let chat = get(
+        &server,
+        &format!("/v1/harness/sessions/{chat_id}/agents/instruct/instruction"),
+    )
+    .await;
+
+    assert_eq!(chat.string_at("/source"), "harness");
+    assert_eq!(
+        chat.string_at("/instruction"),
+        typecrate_harness::registry::presets::CHAT_SYSTEM_PROMPT
+    );
+    assert_eq!(chat.body["guidelines"], json!([]));
+
+    let instruct_patch = patch_json(
+        &server,
+        &format!("/v1/harness/sessions/{instruct_id}/agents/instruct/instruction"),
+        json!({"instruction": " \nSession prompt\nsecond line \t"}),
+    )
+    .await;
+    let chat_patch = patch_json(
+        &server,
+        &format!("/v1/harness/sessions/{chat_id}/agents/instruct/instruction"),
+        json!({"instruction": " \nChat session prompt\nsecond line \t"}),
+    )
+    .await;
+
+    assert_eq!(
+        instruct_patch.status,
+        StatusCode::OK,
+        "{}",
+        instruct_patch.body
+    );
+    assert_eq!(chat_patch.status, StatusCode::OK, "{}", chat_patch.body);
+    assert_eq!(
+        instruct_patch.string_at("/instruction"),
+        "Session prompt\nsecond line"
+    );
+    assert_eq!(
+        chat_patch.string_at("/instruction"),
+        "Chat session prompt\nsecond line"
+    );
+    assert_eq!(instruct_patch.body["guidelines"], json!([]));
+    assert_eq!(chat_patch.body["guidelines"], json!([]));
+
+    server.stop().await;
+    typecrate_harness::runtime::evict_runtime(&root.path);
+    let restarted = TestServer::start(&root).await;
+
+    let instruct_restored = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{instruct_id}/agents/instruct/instruction"),
+    )
+    .await;
+    let chat_restored = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{chat_id}/agents/instruct/instruction"),
+    )
+    .await;
+
+    assert_eq!(instruct_restored.string_at("/source"), "session");
+    assert_eq!(
+        instruct_restored.string_at("/instruction"),
+        "Session prompt\nsecond line"
+    );
+    assert_eq!(instruct_restored.body["guidelines"], json!([]));
+    assert_eq!(chat_restored.string_at("/source"), "session");
+    assert_eq!(
+        chat_restored.string_at("/instruction"),
+        "Chat session prompt\nsecond line"
+    );
+    assert_eq!(chat_restored.body["guidelines"], json!([]));
+
+    // Null removes only the session layer. The frozen harness override is the next rung, including
+    // for chat, and remains byte-identical after the restore.
+    for (session, expected) in [
+        (instruct_id.as_str(), "Harness prompt\nsecond line"),
+        (
+            chat_id.as_str(),
+            typecrate_harness::registry::presets::CHAT_SYSTEM_PROMPT,
+        ),
+    ] {
+        let cleared = patch_json(
+            &restarted,
+            &format!("/v1/harness/sessions/{session}/agents/instruct/instruction"),
+            json!({"instruction": null}),
+        )
+        .await;
+
+        assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+        assert_eq!(cleared.string_at("/source"), "harness");
+        assert_eq!(cleared.string_at("/instruction"), expected);
+        assert_eq!(cleared.body["guidelines"], json!([]));
+    }
+
+    restarted.stop().await;
+}
+
 /// T21-B6/B8: a CRASH-EQUIVALENT restart after ordinary traffic. The host writes provider defaults,
 /// a custom registry row and a built-in tombstone; then session creates and a `toolRequest` commit
 /// (each its own document write) run WITHOUT any graceful host rewrite. The old `database_of`
@@ -5510,7 +5686,9 @@ async fn a_crash_equivalent_restart_keeps_host_members_across_ordinary_commits()
 
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
 
-    let tombstone = del(&server, &format!("{harnesses}/chat")).await;
+    // `chat` is deployment-required and refuses deletion; use an ordinary built-in for the
+    // crash-equivalent tombstone path.
+    let tombstone = del(&server, &format!("{harnesses}/planner")).await;
 
     assert_eq!(tombstone.status, StatusCode::OK, "{}", tombstone.body);
     assert_eq!(tombstone.body["tombstoned"], json!(true));
@@ -5563,7 +5741,7 @@ async fn a_crash_equivalent_restart_keeps_host_members_across_ordinary_commits()
     );
     assert_eq!(
         saved["deleted"],
-        json!(["chat"]),
+        json!(["planner"]),
         "the built-in tombstone survives"
     );
     assert_eq!(
@@ -5601,8 +5779,12 @@ async fn a_crash_equivalent_restart_keeps_host_members_across_ordinary_commits()
 
     assert!(names.contains(&"t21-suite".to_owned()), "{names:?}");
     assert!(
-        !names.contains(&"chat".to_owned()),
+        !names.contains(&"planner".to_owned()),
         "the tombstone is replayed at construction: {names:?}"
+    );
+    assert!(
+        names.contains(&"chat".to_owned()),
+        "the required chat preset survives every restart: {names:?}"
     );
 
     let denied = get(&restarted, "/v1/harness/tools/read").await;
@@ -6606,6 +6788,37 @@ async fn paging_is_strict_and_the_route_refusals_keep_their_own_sentences() {
     assert_eq!(
         bad_task_field.message(),
         "Unknown field \"files\". Allowed fields: input, attachments, references, thread_id."
+    );
+
+    // The nested attachment decoder is closed too: serde must not silently discard a key that the
+    // browser validator rejects. Keep every required attachment field valid so this 400 isolates
+    // the unknown key rather than another shape error (`contract.rs` `HarnessAttachment`).
+    let unknown_attachment_field = submit_json(
+        &server,
+        &id,
+        json!({
+            "input": "x",
+            "attachments": [{
+                "id": "att-unknown",
+                "kind": "image",
+                "marker": "[Image 1]",
+                "name": "pic.png",
+                "mime": "image/png",
+                "size": 16,
+                "data": "iVBORw0KGgp1dXV1dXV1dQ==",
+                "unexpected": true
+            }]
+        }),
+    )
+    .await;
+
+    assert_eq!(unknown_attachment_field.status, StatusCode::BAD_REQUEST);
+    assert!(
+        unknown_attachment_field
+            .message()
+            .contains("unknown field `unexpected`"),
+        "the nested attachment refusal names its unknown key: {}",
+        unknown_attachment_field.message()
     );
 
     let ghost_submit = submit_json(&server, "ghost", json!({"input": "x"})).await;

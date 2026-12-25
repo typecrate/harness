@@ -254,6 +254,10 @@ pub struct TurnBeforePayload {
     pub actor_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
+    /// The roster status at this handler's entry (`threadStatus`). A threadless run omits it;
+    /// a plugin-owned park is `paused`, which auxiliary-request policies use as their skip gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_status: Option<String>,
     /// The estimate frozen at handler ENTRY (`types:4655`); the LIVE number is
     /// `TurnControls::current_estimated_tokens`.
     pub estimated_tokens: f64,

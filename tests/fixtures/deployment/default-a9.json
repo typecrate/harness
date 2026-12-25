@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "include_shipped": false,
+  "required_presets": ["chat"],
+  "presets": [
+    {
+      "name": "chat",
+      "title": "Chat",
+      "description": "Plain one-on-one chat: one assistant agent, no tool apparatus in the prompt, the selected model answering.",
+      "requiresEndpoint": true,
+      "entry": "instruct",
+      "ranks": { "instruct": "A" },
+      "agents": ["instruct"],
+      "tools": [],
+      "builtin": true,
+      "editable": true,
+      "native": true
+    },
+    {
+      "name": "pure",
+      "title": "Pure",
+      "description": "A factory-free pure descriptor.",
+      "requiresEndpoint": true,
+      "entry": "instruct",
+      "ranks": { "instruct": "A" },
+      "agents": ["instruct"],
+      "tools": [],
+      "builtin": false,
+      "editable": true,
+      "native": true
+    },
+    {
+      "name": "extra",
+      "title": "Extra",
+      "description": "A custom descriptor with camelCase overrides.",
+      "requiresEndpoint": true,
+      "entry": "general",
+      "ranks": { "general": "A" },
+      "agents": ["general", "instruct"],
+      "tools": ["read"],
+      "environmentTools": ["search"],
+      "agentModels": { "general": "native/general", "instruct": "native/instruct" },
+      "defaultModel": "native/default",
+      "agentInstructions": { "general": "General instruction." },
+      "agentColors": { "instruct": "#aabbcc" },
+      "agentPrefixes": {
+        "general": [
+          { "role": "system", "content": "Seeded system turn." },
+          { "role": "user", "content": "" }
+        ],
+        "instruct": []
+      },
+      "builtin": false,
+      "editable": true,
+      "native": true,
+      "futureMetadata": { "preserved": true }
+    }
+  ],
+  "plugins": [
+    {
+      "name": "chat-preload",
+      "title": "Chat preload",
+      "description": "Injects another conversation's system prompt and complete visible history into this conversation's next model request as hidden context. One level deep; nothing is written to either transcript.",
+      "hooks": ["turn.before"],
+      "builtin": false,
+      "settings": [
+        {
+          "key": "source_id",
+          "label": "Preload source conversation",
+          "type": "string",
+          "default": "",
+          "description": "Id of the conversation whose system prompt and visible history are sent before this conversation on every request. Empty disables the preload."
+        }
+      ],
+      "native": true,
+      "displayNote": "preserved metadata"
+    }
+  ]
+}

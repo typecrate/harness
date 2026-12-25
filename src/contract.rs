@@ -16,13 +16,14 @@
 //! already use. A snake_case struct therefore carries `#[serde(rename_all =
 //! "snake_case")]` (a no-op that documents intent) and a camelCase one carries
 //! `#[serde(rename_all = "camelCase")]`. `Option<T>` + `skip_serializing_if` is how a TS
-//! OPTIONAL field is "omitted when absent"; a TS optional array omits the key when it is
-//! empty, so those use `skip_serializing_if = "Vec::is_empty"` as well.
+//! OPTIONAL field is "omitted when absent". Arrays whose empty value is only the legacy
+//! omitted shape use `skip_serializing_if = "Vec::is_empty"`; arrays where `[]` is an
+//! authoritative drain use `Option<Vec<_>>` so absence and an explicit empty list stay distinct.
 //!
-//! NO `deny_unknown_fields` anywhere: the TS server rejects unknown body fields at the
-//! HANDLER level with its own message (`src/server/api.ts:504-510`), and that message is
-//! produced by [`require_known_fields`] below. A schema-level rejection would print
-//! serde's wording where the contract pins its own.
+//! Unknown body fields remain HANDLER-level refusals with the TS server's own message
+//! (`src/server/api.ts:504-510`), produced by [`require_known_fields`] below. The exception is
+//! `HarnessAttachment`: its nested composer records use `deny_unknown_fields` so the Rust submit
+//! decoder and the browser attachment validator reject the same unknown key.
 //!
 //! Literal-typed TS fields (`deleted: true`, `ok: true`) are plain `bool` in Rust: the
 //! wire value is identical and every constructor site names the value. Where the TS type
@@ -896,11 +897,24 @@ pub enum HarnessEventType {
     Retry,
     AttemptCommit,
     Wakeup,
+    /// Tool-call composition counters; informational only and never argument text.
+    Progress,
     ActionRequest,
     ActionAnswer,
     BranchStart,
     BranchEnd,
     Error,
+}
+
+/// Tool-call composition phase carried by [`HarnessEvent::Progress`].
+///
+/// The transport emits only `tool-composition`; `idle` is the display-plane clearing value used
+/// when an attempt boundary or terminal event retires a stale composition line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HarnessProgressPhase {
+    ToolComposition,
+    Idle,
 }
 
 // ---------------------------------------------------------------------------
@@ -944,9 +958,10 @@ pub struct HarnessToolCall {
 /// One composer attachment WITH its bytes (`types/index.ts:35`). `data` is raw canonical
 /// base64 (no `data:` prefix, no whitespace) and `size` is the DECODED length that must
 /// agree with it. This is the shape the attachment download route answers with
-/// (`harness-api.ts:1673` `AttachmentResponse`).
+/// (`harness-api.ts:1673` `AttachmentResponse`). Unknown nested keys are refused here as well as by
+/// the browser's `validateAttachments`; silently dropping one would make the two validators disagree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HarnessAttachment {
     pub id: String,
     pub kind: AttachmentKind,
@@ -973,9 +988,15 @@ pub struct AttachmentDescriptor {
     pub has_bytes: bool,
 }
 
+/// Serde's boolean predicate for omitting the ordinary, unreduced media projection.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// The model-facing projection of tool media carried on a `tool` message
 /// (`types/index.ts:91`): descriptors only, NEVER base64, because every event is JSON
-/// round-tripped and persisted.
+/// round-tripped and persisted. `qualityReduced` is absent for ordinary captures and present
+/// only when the screenshot ladder had to return a profile-valid fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolMediaDescriptor {
@@ -984,6 +1005,8 @@ pub struct ToolMediaDescriptor {
     pub name: String,
     pub mime: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quality_reduced: bool,
 }
 
 /// One background tool call still running when a request is made (`types/index.ts:192`):
@@ -1196,8 +1219,8 @@ pub enum HarnessMessage {
         included: Option<bool>,
         /// THE SECOND AXIS, and the one field this variant owns that no other role may
         /// carry. Serde's internally-tagged reader IGNORES an unknown key on another
-        /// variant (this crate has no `deny_unknown_fields` - see the module header), so
-        /// the "a `reasoningIncluded` on a non-assistant entry is refused, not quietly
+        /// variant (these message variants do not use `deny_unknown_fields` - see the module
+        /// header), so the "a `reasoningIncluded` on a non-assistant entry is refused, not quietly
         /// dropped" rule of `core/snapshot.ts:252-254`/`:420-430` is a HANDLER-level check,
         /// where every other TS refusal sentence lives (`api.ts:504-510`).
         #[serde(
@@ -1564,9 +1587,10 @@ pub enum HarnessEvent {
         /// executed and reports nothing (`:1903-1909`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
-        /// Calls STILL running when this result was delivered (`:1910-1914`).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pending: Vec<HarnessPendingTool>,
+        /// Calls STILL running when this result was delivered (`:1910-1914`). Absent means
+        /// "prune this call"; an explicit empty array is an authoritative drain of the snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending: Option<Vec<HarnessPendingTool>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<HarnessThread>,
     },
@@ -1580,12 +1604,13 @@ pub enum HarnessEvent {
         thread: Option<HarnessThread>,
     },
     /// A model response. A non-empty `pending` means the run is NOT terminal (`:1926-1941`).
+    /// Absence leaves the pending snapshot untouched; an explicit empty array clears it.
     #[serde(rename_all = "camelCase")]
     Done {
         agent: String,
         message: HarnessAssistantMessage,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pending: Vec<HarnessPendingTool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending: Option<Vec<HarnessPendingTool>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<HarnessThread>,
     },
@@ -1618,6 +1643,16 @@ pub enum HarnessEvent {
         agent: String,
         reason: WakeupReason,
         pending: Vec<HarnessPendingTool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<HarnessThread>,
+    },
+    /// Aggregate tool-call composition counters. Argument text never rides this event.
+    #[serde(rename_all = "camelCase")]
+    Progress {
+        agent: String,
+        phase: HarnessProgressPhase,
+        tool_call_slots: u64,
+        argument_chars: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread: Option<HarnessThread>,
     },
@@ -1717,9 +1752,121 @@ pub type DisplayStep = serde_json::Value;
 /// keeps for the segment currently streaming.
 pub type DisplayTail = serde_json::Value;
 
-/// One compiled display mutation on the stream (`harness-stream.ts:130`), addressed by id
-/// so a client applies it without understanding what happened.
-pub type TurnDisplayOp = serde_json::Value;
+/// Closed vocabulary of compiled display mutations.
+///
+/// The projector may emit a subset while a feature is still being ported, but clients must accept
+/// every tag declared here. In particular `section:remove`, `node:remove`, and `pending:set` are
+/// part of the wire contract even when the current fold does not mint them yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayOpKind {
+    #[serde(rename = "turn")]
+    Turn,
+    #[serde(rename = "section:open")]
+    SectionOpen,
+    #[serde(rename = "section:set")]
+    SectionSet,
+    #[serde(rename = "section:remove")]
+    SectionRemove,
+    #[serde(rename = "node:insert")]
+    NodeInsert,
+    #[serde(rename = "node:append")]
+    NodeAppend,
+    #[serde(rename = "node:set")]
+    NodeSet,
+    #[serde(rename = "node:remove")]
+    NodeRemove,
+    #[serde(rename = "step:set")]
+    StepSet,
+    #[serde(rename = "context:add")]
+    ContextAdd,
+    #[serde(rename = "context:set")]
+    ContextSet,
+    #[serde(rename = "context:remove")]
+    ContextRemove,
+    #[serde(rename = "tail:set")]
+    TailSet,
+    #[serde(rename = "tail:clear")]
+    TailClear,
+    #[serde(rename = "pending:set")]
+    PendingSet,
+    #[serde(rename = "usage")]
+    Usage,
+    #[serde(rename = "attempt:commit")]
+    AttemptCommit,
+    #[serde(rename = "attempt:discard")]
+    AttemptDiscard,
+}
+
+/// Every display op in declaration order. The manifest serializes this table so the TypeScript
+/// generator reads the same closed vocabulary as the Rust contract.
+pub const DISPLAY_OP_KINDS: [DisplayOpKind; 18] = [
+    DisplayOpKind::Turn,
+    DisplayOpKind::SectionOpen,
+    DisplayOpKind::SectionSet,
+    DisplayOpKind::SectionRemove,
+    DisplayOpKind::NodeInsert,
+    DisplayOpKind::NodeAppend,
+    DisplayOpKind::NodeSet,
+    DisplayOpKind::NodeRemove,
+    DisplayOpKind::StepSet,
+    DisplayOpKind::ContextAdd,
+    DisplayOpKind::ContextSet,
+    DisplayOpKind::ContextRemove,
+    DisplayOpKind::TailSet,
+    DisplayOpKind::TailClear,
+    DisplayOpKind::PendingSet,
+    DisplayOpKind::Usage,
+    DisplayOpKind::AttemptCommit,
+    DisplayOpKind::AttemptDiscard,
+];
+
+/// One compiled display mutation on the stream, addressed by id.
+///
+/// REST/display subtrees keep camelCase. `summary` is deliberately the payload name of the `turn`
+/// op; the older generated `turn` payload alias was an adapter artifact, not the executable shape.
+/// Fields that do not belong to a tag are omitted by the projector's JSON construction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnDisplayOp {
+    pub op: DisplayOpKind,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<TurnSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<TurnSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<DisplayNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<DisplayStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<ContextBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<DisplayTail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<serde_json::Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Vec<HarnessPendingTool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<HarnessUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input: Option<u64>,
+}
 
 // ---------------------------------------------------------------------------
 // Boot documents, paging meta, and the error envelope
@@ -2120,6 +2267,8 @@ pub struct CreateHarnessRequest {
     pub description: Option<String>,
     /// THE ROSTER: at least one agent, at most 16, in declaration order, no duplicates. A harness
     /// with no agent has no entry and no rank, so it could never run a turn.
+    // `None` is intentional: `registry::normalize_roster` turns the omitted roster into the
+    // required-roster 400 after serde has preserved that distinction for the TypeScript DTO.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<Value>,
     /// THE ENTRY AGENT (routing). Omitted means the FIRST roster name - the only default the rank
@@ -2348,13 +2497,15 @@ pub struct ToolDetail {
 pub struct ToolSummaryPage {
     #[serde(flatten)]
     pub meta: PageMeta,
-    pub items: Vec<ToolSummary>,
+    // The dispatcher emits `ToolListEntry` rows; the enable switch is flattened beside the summary.
+    pub items: Vec<ToolListEntry>,
 }
 
 /// Envelope of one catalogue entry read (`harness-api.ts:677`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDetailResponse {
-    pub tool: ToolDetail,
+    // The identified read and enable-switch PATCH both include the live `enabled` member.
+    pub tool: ToolDetailEntry,
 }
 
 /// A global manual call (`harness-api.ts:687`). `parameters` is DELIBERATELY untyped: the
@@ -2768,6 +2919,9 @@ pub struct SessionAgentResponse {
 #[serde(rename_all = "snake_case")]
 pub struct CreateSessionAgentRequest {
     pub name: String,
+    // The HTTP route fills an omitted profile from `name`; serde accepts that redundant alias at
+    // the store boundary while the wire DTO remains optional to callers.
+    #[serde(default)]
     pub profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -2817,6 +2971,16 @@ pub struct UpdateSessionAgentRequest {
         deserialize_with = "deserialize_stated_value"
     )]
     pub prefix: Option<serde_json::Value>,
+}
+
+/// Required instruction-only body for `PATCH .../agents/{agent_id}/instruction`.
+///
+/// The route validates the raw object so an omitted key is distinguished from an explicit `null`;
+/// `Option<String>` is the required nullable wire field used by the parity manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct UpdateSessionAgentInstructionRequest {
+    pub instruction: Option<String>,
 }
 
 /// Reads a field that has THREE states: absent, stated `null`, and stated value.
@@ -4654,6 +4818,251 @@ pub enum SampleStreamFrame {
     },
     /// Terminal: no answer was produced.
     Error { error: StreamErrorPayload },
+}
+
+#[cfg(test)]
+mod wire_contract_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn progress_events_use_the_domain_camel_case_shape() {
+        let event = HarnessEvent::Progress {
+            agent: "instruct".to_owned(),
+            phase: HarnessProgressPhase::ToolComposition,
+            tool_call_slots: 2,
+            argument_chars: 41,
+            thread: None,
+        };
+
+        assert_eq!(
+            serde_json::to_value(event).expect("progress event serializes"),
+            json!({
+                "type": "progress",
+                "agent": "instruct",
+                "phase": "tool-composition",
+                "toolCallSlots": 2,
+                "argumentChars": 41
+            })
+        );
+    }
+
+    #[test]
+    fn display_ops_expose_the_executable_summary_payload_name() {
+        let op = TurnDisplayOp {
+            op: DisplayOpKind::Turn,
+            turn_id: "turn-1".to_owned(),
+            summary: None,
+            section_id: None,
+            section: None,
+            node: None,
+            step: None,
+            block: None,
+            tail: None,
+            node_id: None,
+            node_ids: None,
+            block_id: None,
+            step_id: None,
+            delta: None,
+            index: None,
+            patch: None,
+            pending: None,
+            usage: None,
+            latest_input: None,
+            cached_input: None,
+        };
+
+        assert_eq!(
+            serde_json::to_value(op).expect("display op serializes"),
+            json!({ "op": "turn", "turnId": "turn-1" })
+        );
+        assert_eq!(DISPLAY_OP_KINDS.len(), 18);
+    }
+
+    #[test]
+    fn media_quality_defaults_off_and_round_trips_only_the_reduced_marker() {
+        let ordinary = json!({
+            "id": "shot-1",
+            "kind": "image",
+            "name": "screenshot.png",
+            "mime": "image/png",
+            "size": 9
+        });
+        let decoded: ToolMediaDescriptor =
+            serde_json::from_value(ordinary.clone()).expect("ordinary media is valid");
+
+        assert!(!decoded.quality_reduced);
+        assert_eq!(
+            serde_json::to_value(decoded).expect("ordinary media serializes"),
+            ordinary
+        );
+
+        let mut explicit_false = ordinary.clone();
+        explicit_false["qualityReduced"] = json!(false);
+        let decoded: ToolMediaDescriptor =
+            serde_json::from_value(explicit_false).expect("an explicit false marker remains valid");
+
+        assert!(!decoded.quality_reduced);
+        assert_eq!(
+            serde_json::to_value(decoded).expect("false is omitted"),
+            ordinary,
+            "the default-false representation stays byte-for-byte stable"
+        );
+
+        let reduced = json!({
+            "id": "shot-1",
+            "kind": "image",
+            "name": "screenshot.png",
+            "mime": "image/png",
+            "size": 9,
+            "qualityReduced": true
+        });
+        let decoded: ToolMediaDescriptor =
+            serde_json::from_value(reduced.clone()).expect("reduced media is valid");
+
+        assert!(decoded.quality_reduced);
+        assert_eq!(
+            serde_json::to_value(decoded).expect("reduced media serializes"),
+            reduced
+        );
+    }
+
+    #[test]
+    fn tool_result_and_done_pending_keep_absent_versus_empty() {
+        let result = json!({
+            "type": "tool_result",
+            "agent": "primary",
+            "name": "read",
+            "content": "ok",
+            "isError": false
+        });
+        let absent: HarnessEvent =
+            serde_json::from_value(result.clone()).expect("absent pending is valid");
+
+        assert!(matches!(
+            &absent,
+            HarnessEvent::ToolResult { pending: None, .. }
+        ));
+        assert_eq!(
+            serde_json::to_value(&absent).expect("absent result serializes"),
+            result
+        );
+
+        let mut empty = result.clone();
+        empty["pending"] = json!([]);
+        let drained: HarnessEvent =
+            serde_json::from_value(empty.clone()).expect("an explicit drain is valid");
+
+        assert!(matches!(
+            &drained,
+            HarnessEvent::ToolResult { pending: Some(entries), .. } if entries.is_empty()
+        ));
+        assert_eq!(
+            serde_json::to_value(&drained).expect("empty result serializes"),
+            empty
+        );
+
+        let done = json!({
+            "type": "done",
+            "agent": "primary",
+            "message": {
+                "role": "assistant",
+                "content": "answer",
+                "reasoning": "",
+                "toolCalls": [],
+                "model": "model-a",
+                "stopReason": "stop"
+            }
+        });
+        let absent: HarnessEvent =
+            serde_json::from_value(done.clone()).expect("absent done pending is valid");
+
+        assert!(matches!(&absent, HarnessEvent::Done { pending: None, .. }));
+        assert_eq!(
+            serde_json::to_value(&absent).expect("absent done serializes"),
+            done
+        );
+
+        let mut empty = done.clone();
+        empty["pending"] = json!([]);
+        let drained: HarnessEvent =
+            serde_json::from_value(empty.clone()).expect("an explicit done drain is valid");
+
+        assert!(matches!(
+            &drained,
+            HarnessEvent::Done { pending: Some(entries), .. } if entries.is_empty()
+        ));
+        assert_eq!(
+            serde_json::to_value(&drained).expect("empty done serializes"),
+            empty
+        );
+    }
+
+    #[test]
+    fn wakeup_pending_remains_required() {
+        let missing = json!({
+            "type": "wakeup",
+            "agent": "primary",
+            "reason": "pending-tools"
+        });
+
+        assert!(serde_json::from_value::<HarnessEvent>(missing).is_err());
+
+        let drained = json!({
+            "type": "wakeup",
+            "agent": "primary",
+            "reason": "pending-tools",
+            "pending": []
+        });
+        let event: HarnessEvent =
+            serde_json::from_value(drained).expect("the required empty wakeup array is valid");
+
+        assert!(matches!(
+            event,
+            HarnessEvent::Wakeup { pending, .. } if pending.is_empty()
+        ));
+    }
+
+    #[test]
+    fn regenerate_and_sample_frames_keep_their_distinct_terminal_shapes() {
+        let regenerate = RegenerateStreamFrame::Done {
+            revision: 7,
+            message: SampleThreadAnswer {
+                content: "answer".to_owned(),
+                reasoning: None,
+                model: "model-a".to_owned(),
+                usage: None,
+            },
+        };
+        let sample = SampleStreamFrame::Done {
+            session_id: "session-1".to_owned(),
+            thread_id: "thread-1".to_owned(),
+            message: SampleThreadAnswer {
+                content: "preview".to_owned(),
+                reasoning: None,
+                model: "model-a".to_owned(),
+                usage: None,
+            },
+        };
+
+        assert_eq!(
+            serde_json::to_value(regenerate).expect("regenerate frame serializes"),
+            json!({
+                "type": "done",
+                "revision": 7,
+                "message": { "content": "answer", "model": "model-a" }
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(sample).expect("sample frame serializes"),
+            json!({
+                "type": "done",
+                "session_id": "session-1",
+                "thread_id": "thread-1",
+                "message": { "content": "preview", "model": "model-a" }
+            })
+        );
+    }
 }
 
 // -- CONTRACT-END --

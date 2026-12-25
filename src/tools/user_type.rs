@@ -1,6 +1,6 @@
-//! The `userType` tool door (W4): the surface resolution, the argument reads (text FIRST
-//! — an argument error must not queue behind a surface decision), and the keystroke legs
-//! through the registry — typing and the optional Enter share ONE refusal window.
+//! The `userType` tool door (W4/S3): surface resolution, argument reads (text FIRST — an
+//! argument error must not queue behind a surface decision), and selected/focused keystroke legs
+//! through the registry — typing and optional Enter share ONE refusal window and deadline.
 //!
 //! TypeScript origins
 //! ------------------
@@ -15,15 +15,17 @@
 //!   * `src/engine/tools/runtime/userType.tool.ts` — the row's registration contract
 //!     (session-bound, searchable, `activation: browser`, root `oneOf` over the ids).
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::browser::capture::{DEFAULT_TIMEOUT_MS, TIMEOUT_MS_MAX, TIMEOUT_MS_MIN};
-use crate::tools::browser::instances::TypeSpec;
-use crate::tools::browser::{BrowserRegistry, InstanceLauncher};
-use crate::tools::surface::{
-    self, MAX_TEXT_CHARS, blocked_navigation_note, read_boolean, read_number, read_selector,
+use crate::tools::browser::capture::{
+    DEFAULT_INTERACTION_TIMEOUT_MS, TIMEOUT_MS_MAX, TIMEOUT_MS_MIN,
 };
+use crate::tools::browser::instances::TypeSpec;
+use crate::tools::browser::{BrowserRegistry, InstanceLauncher, TypeTextSpec};
+use crate::tools::surface::{self, MAX_TEXT_CHARS, read_boolean, read_number, read_selector};
+
+use super::browser_tool::{current_page, current_popup_opened, page_interaction_receipt};
 
 /// The tool body: the text checks, the surface resolution, the argument reads, then the
 /// typing verb inside the call's cancellation bound. Generic over the launcher so the
@@ -72,8 +74,19 @@ pub async fn type_into<L: InstanceLauncher>(
         router,
         surface::InteractionVerb::Type,
     )?;
+    let page_id = surface::read_page_id("userType", object.get("page"))?;
 
-    let selector = read_selector("userType", object.get("selector"), "selector")?;
+    // An omitted selector means the element that already has focus. A supplied selector keeps
+    // the legacy trimmed/frame-aware path (and its 512-character ceiling) byte-for-byte.
+    let selector = if object.contains_key("selector") {
+        Some(read_selector(
+            "userType",
+            object.get("selector"),
+            "selector",
+        )?)
+    } else {
+        None
+    };
     let press_enter = read_boolean("userType", object.get("pressEnter"), "pressEnter", false)?;
     let timeout_ms = read_number(
         "userType",
@@ -81,39 +94,90 @@ pub async fn type_into<L: InstanceLauncher>(
         "timeoutMs",
         TIMEOUT_MS_MIN,
         TIMEOUT_MS_MAX,
-        DEFAULT_TIMEOUT_MS,
+        DEFAULT_INTERACTION_TIMEOUT_MS,
     )?;
 
     let text = text.and_then(Value::as_str).unwrap_or("").to_string();
 
     let cancelled = format!("userType in {id} was cancelled.");
 
-    // Bound BEFORE the select, as `user_click` documents.
-    let spec = TypeSpec {
-        selector,
-        text,
-        press_enter,
-        timeout_ms,
+    // Selected input retains the legacy registry operation and its exact refusal sentences.
+    // Focused input uses the optional-selector operation so typing AND Enter share one monotonic
+    // deadline and one operation window. An explicit page uses the core selected-page methods for
+    // legacy selector input and the selected handle adapter for focused input.
+    let operation_page_id = page_id.clone();
+    let operation = async {
+        match (operation_page_id.as_deref(), selector.as_deref()) {
+            (Some(page_id), Some(selector)) => {
+                let spec = TypeSpec {
+                    selector: selector.to_string(),
+                    text: text.clone(),
+                    press_enter,
+                    timeout_ms,
+                };
+                registry
+                    .type_into_page(&id, page_id, &spec)
+                    .await
+                    .map_err(|error| error.0)
+            }
+            (Some(page_id), None) => {
+                let spec = TypeTextSpec {
+                    selector: None,
+                    text: text.clone(),
+                };
+                surface::selected_page_interaction(
+                    registry,
+                    &id,
+                    page_id,
+                    "userType",
+                    "",
+                    timeout_ms,
+                    surface::SelectedPageOperation::TypeText(&spec, press_enter),
+                )
+                .await
+            }
+            (None, Some(selector)) => {
+                let spec = TypeSpec {
+                    selector: selector.to_string(),
+                    text: text.clone(),
+                    press_enter,
+                    timeout_ms,
+                };
+                registry
+                    .type_into(&id, &spec)
+                    .await
+                    .map_err(|error| error.0)
+            }
+            (None, None) => {
+                let spec = TypeTextSpec {
+                    selector: None,
+                    text: text.clone(),
+                };
+                registry
+                    .type_text_with_enter(&id, &spec, press_enter, timeout_ms)
+                    .await
+                    .map_err(|error| error.0)
+            }
+        }
     };
 
-    tokio::select! {
+    let report = tokio::select! {
         biased;
         () = signal.cancelled() => Err(cancelled),
-        outcome = registry.type_into(&id, &spec) => outcome.map(|report| {
-            // Same clause as `click`, and the more likely case of the two: `pressEnter`
-            // is how a model submits a form, and a submit is a navigation this call
-            // triggered (TS `:748-756`).
-            let mut result = serde_json::Map::new();
-            result.insert("browserId".to_owned(), json!(report.id));
-            result.insert("typed".to_owned(), json!(true));
-            result.insert("url".to_owned(), json!(report.url));
-            result.insert("title".to_owned(), json!(report.title));
+        outcome = operation => outcome,
+    }?;
+    let page = match page_id.as_deref() {
+        Some(page_id) => Some(current_page(registry, &id, Some(page_id)).await?),
+        None => None,
+    };
+    let opened = current_popup_opened(registry, &id, page_id.as_deref()).await?;
 
-            if let Some(reason) = report.blocked_navigation.as_deref() {
-                result.insert("blockedNavigation".to_owned(), json!(blocked_navigation_note(reason)));
-            }
-
-            Value::Object(result)
-        }).map_err(|error| error.0),
-    }
+    // Both paths project the same settled document, dialog, popup, refusal, and navigation facts.
+    Ok(page_interaction_receipt(
+        &report,
+        "browserId",
+        Some("typed"),
+        page.as_ref(),
+        &opened,
+    ))
 }

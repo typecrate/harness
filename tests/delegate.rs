@@ -1913,3 +1913,197 @@ async fn tool_cancel_of_a_live_delegate_delivers_the_terminal_envelope() {
     assert_eq!(row["partialContent"], json!("half-done"));
     assert_eq!(row["cancelledAtMessage"], json!(2));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_releases_a_queued_child_and_the_live_action_request() {
+    let question = json!({
+        "question": "Delete this session?",
+        "recommended": "yes",
+        "options": [{"id": "yes", "label": "Yes"}, {"id": "no", "label": "No"}],
+        "async": true,
+    });
+    let question_text = question.to_string();
+    let (base, provider) = provider(vec![
+        (
+            "root-delete",
+            vec![tool_turn("ask-delete", "actionRequest", &question_text)],
+        ),
+        ("child-delete", vec![answered("child answer")]),
+    ])
+    .await;
+    let fixture = Fixture::new("delete-lifecycle", base, provider).await;
+    let id = fixture.session("instruct").await;
+
+    // Put the root and the delegated child on the SAME default-agent lane. The root parks on an
+    // actionRequest while the child remains queued behind it.
+    let thread_id = {
+        let mut inner = fixture.store.lock();
+        let state = inner.session_mut(&id).expect("the fixture session");
+        state
+            .resolve_thread(None, "instruct")
+            .expect("the default thread")
+    };
+    let root = fixture
+        .store
+        .submit_queued(
+            &id,
+            SubmitTaskRequest {
+                input: "root-delete".to_owned(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                thread_id: Some(thread_id.clone()),
+            },
+        )
+        .await
+        .expect("the root turn is accepted");
+
+    let request_id = fixture
+        .wait_until("the root action request to open", || {
+            let inner = fixture.store.lock();
+            let state = inner.session(&id)?;
+            state
+                .pending_actions
+                .iter()
+                .find(|entry| entry.is_live())
+                .map(|entry| entry.request.request_id.clone())
+        })
+        .await;
+
+    let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let closed_session = id.clone();
+    let _subscription = fixture.store.hub().subscribe(Arc::new(
+        move |event: &typecrate_harness::events::HubEvent| {
+            if event.kind == "action.closed"
+                && event.session_id.as_deref() == Some(closed_session.as_str())
+            {
+                let _ = closed_tx.send(event.payload.clone());
+            }
+        },
+    ));
+
+    let root_token = {
+        let inner = fixture.store.lock();
+        let state = inner.session(&id).expect("the root session");
+        state
+            .active
+            .iter()
+            .find(|run| run.turn_id == root.turn_id)
+            .expect("the root is live")
+            .cancel
+            .clone()
+    };
+    let host = Arc::new(store::turns::SessionDelegationHost::new(
+        &fixture.store,
+        &id,
+    ));
+    let board = typecrate_harness::scheduler::RunBoard::new();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let child_host = Arc::clone(&host);
+    let child_thread = thread_id.clone();
+    let child_scope = root.turn_id.clone();
+
+    board
+        .board
+        .schedule(
+            typecrate_harness::scheduler::ScheduleSpec {
+                scope: root.turn_id.clone(),
+                agent: "instruct".to_owned(),
+                call_id: "delegate-delete".to_owned(),
+                name: "delegate".to_owned(),
+                parent: Some(root_token),
+            },
+            move |signal| {
+                let host = Arc::clone(&child_host);
+                let request = DelegationRequest {
+                    target: "instruct".to_owned(),
+                    input: "child-delete".to_owned(),
+                    limit: 4_096,
+                    timeout_ms: None,
+                    max_turns: None,
+                    scope_tools: None,
+                    caller_thread_id: child_thread.clone(),
+                    parent_call_id: "call-delete".to_owned(),
+                    parent_scope: child_scope.clone(),
+                    lineage: Vec::new(),
+                    caller_agent: String::new(),
+                    depth: 0,
+                    signal,
+                };
+
+                async move {
+                    let result = host.run_child(request).await;
+                    let _ = done_tx.send(result);
+                    Ok::<(), String>(())
+                }
+            },
+            |_| {},
+        )
+        .expect("the delegated child is scheduled");
+
+    let child_turn_id = fixture
+        .wait_until("the delegated child to queue behind the root", || {
+            let inner = fixture.store.lock();
+            let state = inner.session(&id)?;
+            state
+                .turns
+                .values()
+                .find(|turn| turn.record.prompt == "child-delete")
+                .map(|turn| turn.record.id.clone())
+        })
+        .await;
+    assert_eq!(fixture.request_count("child-delete"), 0);
+
+    fixture
+        .store
+        .delete_session(&id)
+        .await
+        .expect("the session deletes with live work");
+
+    let closed = tokio::time::timeout(Duration::from_secs(2), closed_rx.recv())
+        .await
+        .expect("DELETE closes the live action request")
+        .expect("the action.closed frame");
+    assert_eq!(
+        closed,
+        json!({"action_closed": {"request_id": request_id, "reason": "expired"}})
+    );
+
+    let child = tokio::time::timeout(Duration::from_secs(2), done_rx)
+        .await
+        .expect("the queued delegated scheduler body finishes after DELETE")
+        .expect("the delegated body reports its result");
+    match child {
+        Err(error) => assert_eq!(
+            error,
+            "Delegation to \"instruct\" did not start: its turn was released before it ran."
+        ),
+        Ok(_) => panic!("the deleted child must not produce an outcome"),
+    }
+
+    assert!(fixture.store.lock().session(&id).is_none());
+    assert!(store::turns::release_action_requests_for_call(&root.turn_id).is_empty());
+    assert!(store::turns::release_action_requests_for_call(&child_turn_id).is_empty());
+
+    // The old host cannot write into a missing session or recreate it as a side effect.
+    let late = host
+        .run_child(DelegationRequest {
+            target: "instruct".to_owned(),
+            input: "late-delete".to_owned(),
+            limit: 4_096,
+            timeout_ms: None,
+            max_turns: None,
+            scope_tools: None,
+            caller_thread_id: thread_id,
+            parent_call_id: "late-delete".to_owned(),
+            parent_scope: root.turn_id,
+            lineage: Vec::new(),
+            caller_agent: String::new(),
+            depth: 0,
+            signal: CancellationToken::new(),
+        })
+        .await;
+    assert!(
+        matches!(late, Err(error) if error == format!("Session \"{id}\" is no longer available, so the delegation cannot run."))
+    );
+    assert!(fixture.store.lock().session(&id).is_none());
+}

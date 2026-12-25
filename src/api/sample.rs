@@ -13,7 +13,7 @@
 //! committed history projected by the regenerate preview rules, plus the caller's `messages`
 //! appended VERBATIM. The preview brain is a history-free sibling of the conversation's own agent
 //! (`store/turns.rs` `preview_turn_input`, the seam `postThreadRegenerate` uses) and the host's
-//! preview shaper would be applied through the same read - the IDENTITY here, stated below.
+//! preview shaper is applied once through the store's LIVE preload policy before the brain runs.
 //!
 //! THE ONE PROMISE THESE ROUTES MAKE: nothing is written. There is deliberately no turn record,
 //! transcript write, display op, journal row, attachment, or revision bump; the appended entries
@@ -29,9 +29,8 @@
 //! nothing was written to repaint.
 //!
 //! STATED DIVERGENCES (each where it lives):
-//!   * the preview shaper (`store.previewTranscriptFor`) is the IDENTITY here, as in regenerate: no
-//!     preset report member exists in this crate, so `{ stop }` and the shaper-throws 500 have no
-//!     producer;
+//!   * the preview shaper is the same LIVE chat-preload policy as regenerate, invoked once in the
+//!     shared preparation leg; `{ stop }` is the pre-stream HTTP 422 refusal;
 //!   * `sampleFailureOf`'s provider-family 502 branch has no code carrier (`HarnessErrorInfo` is
 //!     message-only and the transport emits no attempt-diagnostics codes): the context-length
 //!     refusal keeps 422 via `core_pruning::is_context_overflow_error`, and every other failure is
@@ -232,7 +231,7 @@ async fn prepare_session_sample(
     // THE VALIDATION LEG's second half: the unreadable transcript and the registered brain, then
     // the transcript snapshot (`api.ts:6055-6079`). No revision guard follows - there is no write
     // to protect.
-    let prepared = {
+    let mut prepared = {
         let store = ctx.runtime.store.as_ref();
         let inner = store.lock();
         let state = inner
@@ -269,6 +268,22 @@ async fn prepare_session_sample(
             agent,
             transcript,
             model,
+        }
+    };
+
+    // Both sample arms share this ONE shaping chance, before the brain/provider request and before
+    // the stream arm opens SSE. The source read is request-only; a stop is an ordinary HTTP 422.
+    let unshaped = std::mem::take(&mut prepared.transcript);
+
+    prepared.transcript = match crate::store::Store::shape_preview_transcript_for_agent(
+        &ctx.runtime.store,
+        &session_id,
+        &prepared.agent,
+        &unshaped,
+    ) {
+        crate::plugin::ChatPreloadPreviewResult::Transcript(transcript) => transcript,
+        crate::plugin::ChatPreloadPreviewResult::Stop(reason) => {
+            return Err(ApiError::new(422, reason));
         }
     };
 

@@ -65,7 +65,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const EPOCH_HEADER: HeaderName = HeaderName::from_static("x-harness-epoch");
 const REVISION_HEADER: HeaderName = HeaderName::from_static("x-harness-revision");
 
-/// The five shipped presets, in the listing order `presets.ts:391-397` fixes (`instruct` first).
+/// The eight shipped presets, in the listing order `presets.ts:522-528` fixes (`general` first).
 /// Card order is the contract: it is the order `GET /harnesses` returns, the order a picker
 /// renders, and the order the frontend palette assigns tones by (`presets.ts:522-538`).
 const SHIPPED_HARNESSES: [&str; 8] = [
@@ -1655,6 +1655,20 @@ async fn a_harness_write_round_trips_persists_and_deletes() {
         "`remove` is direct-name only, so an alias cannot be deleted"
     );
 
+    // The deployment-required chat card refuses deletion without writing a tombstone. The ordinary
+    // planner tombstone above remains the only durable deletion.
+    let required = Reply::send(client().delete(server.url("/v1/harness/harnesses/chat"))).await;
+
+    assert_eq!(required.status, StatusCode::CONFLICT);
+    assert_eq!(
+        required.message(),
+        "Harness \"chat\" is required by this deployment and cannot be deleted."
+    );
+    assert_eq!(root.state()["deleted"], json!(["planner"]));
+    let chat_still = Reply::send(client().get(server.url("/v1/harness/harnesses/chat"))).await;
+
+    assert_eq!(chat_still.status, StatusCode::OK);
+
     server.stop().await;
 
     runtime::evict_runtime(&root.path);
@@ -1742,7 +1756,8 @@ async fn the_agent_surface_lists_reads_persists_and_retires() {
             "workspace",
             "reviewer",
             "planner",
-            "debugger"
+            "debugger",
+            "chat"
         ]),
         "only the harness registry knows which definitions select this profile"
     );
@@ -1770,15 +1785,16 @@ async fn the_agent_surface_lists_reads_persists_and_retires() {
             "guidelines": json!(shipped.guidelines),
             "instruction_source": "global",
             "overridden_fields": ["instruction"],
-            // Every delegating card selects the `instruct` profile; `general` and `chat` run it
-            // as their only member, and `chat` runs the `general` profile instead.
+            // Every delegating card selects the `instruct` profile; `general` runs its own sole
+            // member, and the required `chat` card also runs `instruct` as its sole member.
             "referenced_by": [
                 "instruct",
                 "research",
                 "workspace",
                 "reviewer",
                 "planner",
-                "debugger"
+                "debugger",
+                "chat"
             ],
             "revision": 2,
         })
@@ -1972,8 +1988,8 @@ async fn the_tool_read_carries_the_catalogue_the_filters_and_the_gate() {
 
     assert_eq!(
         summaries.len(),
-        41,
-        "the LISTED catalogue: 46 generated rows minus the five `listed: false` rows this table \
+        43,
+        "the LISTED catalogue: 48 generated rows minus the five `listed: false` rows this table \
          carries - TS withholds FIVE runtime names with that flag, and W8b/T18 ported \
          `threadDelete`, so the table now mirrors all five"
     );
@@ -2030,10 +2046,10 @@ async fn the_tool_read_carries_the_catalogue_the_filters_and_the_gate() {
         "`GET /tools` is the deployment catalogue, in catalogue order and unsorted, and every row \
          carries its switch"
     );
-    assert_eq!(page.body["limit"], 41);
+    assert_eq!(page.body["limit"], 43);
     assert_eq!(page.body["next_cursor"], Value::Null);
 
-    // The default page is 25 of 41 rows, so it must advertise the next one.
+    // The default page is 25 of 43 rows, so it must advertise the next one.
     let first = Reply::send(client().get(server.url("/v1/harness/tools"))).await;
 
     assert_eq!(first.body["limit"], 25);
@@ -2056,7 +2072,7 @@ async fn the_tool_read_carries_the_catalogue_the_filters_and_the_gate() {
             .map(|row| row.name.clone())
             .collect::<Vec<_>>()
     );
-    assert_eq!(second.body["limit"], 16);
+    assert_eq!(second.body["limit"], 18);
     assert_eq!(
         second.body["next_cursor"],
         Value::Null,
@@ -2959,7 +2975,7 @@ async fn every_origin_is_admitted_and_the_listener_answers_wildcard_cors() {
         headers
             .get("access-control-expose-headers")
             .and_then(|value| value.to_str().ok()),
-        Some("*")
+        Some(server::HARNESS_EXPOSE_HEADERS)
     );
     assert_eq!(
         headers
@@ -3262,8 +3278,9 @@ async fn concurrent_host_saves_and_session_commits_publish_one_consistent_docume
 /// DIRECTORY, so the atomic rename can never succeed (the same mechanism `tests/plugins.rs` uses).
 /// `commit_host_view` restores registry, agents and config under the SAME store guard it writes
 /// under; the subsequent session commit therefore reads the restored view and republishes the old
-/// host members. The candidate values are deliberately visible in every member: a `chat` tombstone,
-/// a retired `summarizer`, and a moved config model.
+/// host members. The candidate values are deliberately visible in every member: a `planner`
+/// tombstone, a retired `summarizer`, and a moved config model. (`chat` is required and cannot be
+/// used as this ordinary-delete fixture.)
 #[tokio::test]
 async fn a_failed_host_write_restores_the_previous_view_before_a_session_commit() {
     let root = Root::new("t24-host-write-rollback");
@@ -3295,7 +3312,10 @@ async fn a_failed_host_write_restores_the_previous_view_before_a_session_commit(
 
     // THE CANDIDATE HOST VIEW: a tombstone, an agent retirement and a moved provider model.
     let settings = runtime.effective_settings();
-    let candidate_registry = Arc::new(HarnessRegistry::shipped(&settings, vec!["chat".to_owned()]));
+    let candidate_registry = Arc::new(HarnessRegistry::shipped(
+        &settings,
+        vec!["planner".to_owned()],
+    ));
     let mut candidate_agents = (*runtime.store.agents()).clone();
     candidate_agents
         .delete("summarizer")
@@ -3335,8 +3355,16 @@ async fn a_failed_host_write_restores_the_previous_view_before_a_session_commit(
                 .host_registry
                 .names()
                 .iter()
-                .any(|name| name == "chat"),
+                .any(|name| name == "planner"),
             "the failed tombstone is not in the live registry"
+        );
+        assert!(
+            inner
+                .host_registry
+                .names()
+                .iter()
+                .any(|name| name == "chat"),
+            "the required chat preset remains live"
         );
         assert!(
             inner.host_registry.deleted_names().is_empty(),
@@ -3356,8 +3384,12 @@ async fn a_failed_host_write_restores_the_previous_view_before_a_session_commit(
             "the canonical document builder sees the previous config"
         );
         assert!(
+            would_write.registry.iter().any(|row| row.name == "planner"),
+            "the previous registry still has planner"
+        );
+        assert!(
             would_write.registry.iter().any(|row| row.name == "chat"),
-            "the previous registry still has chat"
+            "the required chat row is untouched"
         );
         assert_eq!(would_write.deleted, None);
     }
@@ -3401,8 +3433,16 @@ async fn a_failed_host_write_restores_the_previous_view_before_a_session_commit(
             .as_array()
             .expect("registry rows")
             .iter()
+            .any(|row| row["name"] == json!("planner")),
+        "the previous planner row is still in the document"
+    );
+    assert!(
+        after["registry"]
+            .as_array()
+            .expect("registry rows")
+            .iter()
             .any(|row| row["name"] == json!("chat")),
-        "the previous registry row is still in the document"
+        "the required chat row is still in the document"
     );
     assert!(
         !root.state_text().contains("t24/after"),
@@ -3419,6 +3459,168 @@ async fn a_failed_host_write_restores_the_previous_view_before_a_session_commit(
     assert_eq!(ids.len(), 2);
     assert!(ids.contains(&first_id.as_str()));
     assert!(ids.contains(&second_id.as_str()));
+}
+
+/// WP-08.5: the store compatibility rows stamp real turn identity without rewriting prose, and
+/// cold terminal settlement emits the authoritative row last.
+#[test]
+fn turn_state_compatibility_ops_keep_identity_prompt_and_terminal_order() {
+    let root = Root::new("turn-state-compatibility-ops");
+    let runtime = runtime::runtime_for_with(
+        &root.path,
+        ServerConfig {
+            base_url: "http://turn-state.invalid/v1".to_owned(),
+            model: "turn-state/model".to_owned(),
+            ..ServerConfig::default()
+        },
+    )
+    .expect("the runtime boots");
+
+    let mut record = persistence::SessionTurn {
+        id: "turn-42".to_owned(),
+        index: 7,
+        prompt: "s1".to_owned(),
+        status: "running".to_owned(),
+        updated_at: 1_000,
+        ..persistence::SessionTurn::default()
+    };
+    let mut state = typecrate_harness::store::TurnState::from_record(&runtime.store, &record);
+
+    let start = contract::HarnessEvent::Start {
+        agent: "primary".to_owned(),
+        model: "model-a".to_owned(),
+        thread: None,
+    };
+    let text = contract::HarnessEvent::Text {
+        agent: "primary".to_owned(),
+        delta: "s1".to_owned(),
+        thread: None,
+    };
+
+    state.record_event(&start, 1_001, None);
+    state.record_event(&text, 1_002, None);
+
+    // The record supplies id/index/prompt while the fold supplies lifecycle state. The prompt and
+    // delta both look like a section key (`s1`) and must remain content, not be rewritten.
+    let row = state.turn_op();
+
+    assert_eq!(
+        row,
+        json!({
+            "op": "turn",
+            "turnId": "turn-42",
+            "summary": {
+                "id": "turn-42",
+                "index": 7,
+                "promptPreview": "s1",
+                "promptChars": 2,
+                "status": "running",
+                "state": "streaming",
+                "updatedAt": 1_002,
+                "sectionCount": 1,
+                "stepCount": 0,
+                "activeAgents": ["primary"],
+                "blocks": [],
+                "startedAt": 1_001
+            }
+        })
+    );
+
+    let call = contract::HarnessEvent::ToolCall {
+        agent: "primary".to_owned(),
+        call: contract::HarnessToolCall {
+            id: "call-1".to_owned(),
+            name: "read".to_owned(),
+            arguments: "{}".to_owned(),
+        },
+        thread: None,
+    };
+    let result = contract::HarnessEvent::ToolResult {
+        agent: "primary".to_owned(),
+        name: "read".to_owned(),
+        content: "done".to_owned(),
+        is_error: false,
+        call_id: Some("call-1".to_owned()),
+        outcome: Some(contract::HarnessToolOutcome::Completed),
+        ui: vec![],
+        media: vec![],
+        duration_ms: Some(4),
+        // Duplicate ids are retained on the wire op; the composed notice uses the last value.
+        pending: Some(vec![
+            contract::HarnessPendingTool {
+                call_id: "call-2".to_owned(),
+                name: "shell".to_owned(),
+                elapsed_ms: 1_000,
+            },
+            contract::HarnessPendingTool {
+                call_id: "call-2".to_owned(),
+                name: "shell".to_owned(),
+                elapsed_ms: 1_500,
+            },
+        ]),
+        thread: None,
+    };
+
+    state.record_event(&call, 1_003, None);
+    let result_ops = state.record_event(&result, 1_004, None);
+    let pending_ops: Vec<Value> = result_ops
+        .iter()
+        .filter(|op| op["op"] == json!("pending:set"))
+        .cloned()
+        .collect();
+
+    assert_eq!(
+        pending_ops,
+        vec![json!({
+            "op": "pending:set",
+            "turnId": "turn-42",
+            "sectionId": "turn-42:0",
+            "pending": [
+                {"callId": "call-2", "name": "shell", "elapsedMs": 1_000},
+                {"callId": "call-2", "name": "shell", "elapsedMs": 1_500}
+            ]
+        })]
+    );
+
+    // Cold replay is independent of the live fold. It reproduces the same pending notice removal
+    // and puts the record-enriched terminal row at the terminal barrier.
+    let terminal_ops = state.settle_ops("done", 2_000);
+
+    assert!(terminal_ops.iter().any(|op| {
+        op == &json!({
+            "op": "node:remove",
+            "turnId": "turn-42",
+            "sectionId": "turn-42:0",
+            "nodeId": "pending"
+        })
+    }));
+    assert_eq!(
+        terminal_ops.last().and_then(|op| op["op"].as_str()),
+        Some("turn")
+    );
+
+    let terminal = terminal_ops.last().expect("the final turn op");
+
+    assert_eq!(terminal["turnId"], json!("turn-42"));
+    assert_eq!(terminal["summary"]["id"], json!("turn-42"));
+    assert_eq!(terminal["summary"]["index"], json!(7));
+    assert_eq!(terminal["summary"]["promptPreview"], json!("s1"));
+    assert_eq!(terminal["summary"]["promptChars"], json!(2));
+    assert_eq!(terminal["summary"]["status"], json!("done"));
+    assert_eq!(terminal["summary"]["state"], json!("done"));
+    assert_eq!(terminal["summary"]["updatedAt"], json!(2_000));
+    assert_eq!(terminal["summary"]["sectionCount"], json!(1));
+    assert_eq!(terminal["summary"]["stepCount"], json!(1));
+    assert_eq!(terminal["summary"]["activeAgents"], json!([]));
+
+    // Keep the record mutable only for the event recorder's durable parallel arrays; the cold
+    // compatibility projection itself never mutates the stored turn.
+    record.events = state.record.events.clone();
+    record.event_times = state.record.event_times.clone();
+    assert_eq!(record.events.len(), 4);
+    assert_eq!(record.event_times, Some(vec![1_001, 1_002, 1_003, 1_004]));
+
+    runtime::evict_runtime(&root.path);
 }
 
 // ---------------------------------------------------------------------------

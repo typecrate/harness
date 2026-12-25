@@ -414,7 +414,7 @@ impl SessionStore {
     /// dropped from the map (so the persisted state matches the answer), and a failed write puts the
     /// session back.
     pub async fn delete_session(&self, id: &str) -> Result<Value, ApiError> {
-        let (aborted_turns, dropped_queued, journal_dir) = {
+        let (mut aborted_turns, mut dropped_queued, journal_dir) = {
             let inner = self.lock();
             let state = require_session(&inner, id)?;
 
@@ -457,6 +457,26 @@ impl SessionStore {
         let removed = {
             let mut inner = self.lock();
 
+            // CLOSE THE ABORT/REMOVE GAP: a pump may have claimed another turn, or an old action
+            // host may have registered a question, after the first cancellation pass. Cancel and
+            // expire once more in the SAME guard that removes the row, so no live work or question
+            // can slip between the two critical sections.
+            if let Some(state) = inner.sessions.get_mut(id) {
+                // Recount after the gap-closing pass so the receipt includes any turn claimed or
+                // question registered after the first read.
+                aborted_turns = u64::try_from(state.active.len()).unwrap_or(u64::MAX);
+                dropped_queued = u64::try_from(state.pending_count()).unwrap_or(u64::MAX);
+                for run in &state.active {
+                    run.cancel.cancel();
+                }
+                let late_closed = state.expire_actions(ACTION_SESSION_GONE_MESSAGE, None);
+                self.publish_actions_closed(
+                    id,
+                    &late_closed,
+                    store::actions::action_closed_reason(ACTION_SESSION_GONE_MESSAGE),
+                );
+            }
+
             let Some(state) = inner.remove(id) else {
                 return Err(ApiError::not_found(format!("Unknown session \"{id}\".")));
             };
@@ -482,17 +502,29 @@ impl SessionStore {
             // log, never append to the deleted one.
             inner.journals.remove(id);
 
+            // Successful removal owns every runtime release attached to the removed turns. Retire
+            // the epoch only AFTER the durable write succeeds (a failed write reinserts `state`),
+            // then notify waiters and drop action doors before any same-id recreate can install new
+            // registrations. The cleanup is idempotent for the old pump's later settle/end_pump.
+            let removed_turns: Vec<String> = state.turns.keys().cloned().collect();
+            let epoch = store::turns::retire_session_epoch(id);
+            store::turns::cleanup_removed_session(id, epoch, &removed_turns);
+
             state
         };
 
         // The per-step log is part of this session's durable footprint: a deleted session must not
         // leave events behind that a restart could replay as ghost turns (`sessions.ts:8484-8495`).
-        if let Some(directory) = journal_dir {
-            let _ = std::fs::remove_dir_all(&directory);
-        } else {
-            let _ = std::fs::remove_dir_all(
-                crate::persistence::sessions_dir(&self.config.root).join(id),
-            );
+        // Memory stores never own a journal directory, so deletion must not remove one belonging to
+        // a generic or chat durable root that happens to share this config's naming hint.
+        if !self.is_memory() {
+            if let Some(directory) = journal_dir {
+                let _ = std::fs::remove_dir_all(&directory);
+            } else {
+                let _ = std::fs::remove_dir_all(
+                    crate::persistence::sessions_dir(&self.config.root).join(id),
+                );
+            }
         }
 
         drop(removed);

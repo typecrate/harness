@@ -55,7 +55,12 @@ const LIMIT_MESSAGE: &str =
 /// `src/plugins`): `async-ping.plugin.ts`, `context-compaction.plugin.ts`, then
 /// `context-trimmer.plugin.ts`. The order is contract-visible - `GET /plugins` answers in
 /// it, the pane renders it as-is, and the 404 sentence joins these names with `", "`.
-const CATALOGUE: [&str; 3] = ["async-ping", "context-compaction", "context-trimmer"];
+const CATALOGUE: [&str; 4] = [
+    "async-ping",
+    "context-compaction",
+    "context-trimmer",
+    "chat-preload",
+];
 
 /// The EFFECTIVE values of a compaction plugin nobody has touched, except the limit: the
 /// row projects every DECLARED key (`plugins.ts valuesOf`), and the compactor declares seven.
@@ -423,7 +428,7 @@ async fn the_catalogue_answers_both_builtins_with_their_declared_metadata_and_va
 
     // A two-entry catalogue fits one default page, so `limit` echoes the EFFECTIVE size and the
     // cursor ends the collection.
-    assert_eq!(page.body["limit"], 3);
+    assert_eq!(page.body["limit"], 4);
     assert_eq!(page.body["next_cursor"], Value::Null);
     assert!(page.body["observed_at"].is_u64());
 
@@ -948,14 +953,22 @@ async fn q_filters_the_catalogue_and_limit_pages_it_like_every_other_collection(
     assert_eq!(
         page_names(&third.body),
         vec!["context-trimmer"],
-        "the cursor of page two addresses the last row of the catalogue"
+        "the cursor of page two addresses the third row of the catalogue"
     );
+    assert!(third.body["next_cursor"].is_string());
+
+    let cursor = third.body["next_cursor"]
+        .as_str()
+        .expect("the third full page carries the fourth-row cursor")
+        .to_owned();
+    let fourth = list(&server, &format!("limit=1&cursor={cursor}")).await;
+
     assert_eq!(
-        third.body["next_cursor"],
-        Value::Null,
-        "the page that reaches the known total ENDS the collection instead of advertising an \
-         empty fourth page"
+        page_names(&fourth.body),
+        vec!["chat-preload"],
+        "the fourth row is the deployment-host preload descriptor"
     );
+    assert_eq!(fourth.body["next_cursor"], Value::Null);
 
     // A cursor PAST the end answers an empty page rather than an error, like every other route. The
     // token is OPAQUE, so the fixture issues it through the crate's own encoder rather than spelling
@@ -1338,7 +1351,7 @@ async fn an_unknown_plugin_is_a_404_naming_the_catalogue_this_build_ships() {
     assert_eq!(refused.status, StatusCode::NOT_FOUND);
     assert_eq!(
         refused.message(),
-        "Unknown plugin \"nope\". This build ships: async-ping, context-compaction, context-trimmer."
+        "Unknown plugin \"nope\". This build ships: async-ping, context-compaction, context-trimmer, chat-preload."
     );
     assert!(
         refused.header(&REVISION_HEADER).is_none(),
@@ -1362,7 +1375,7 @@ async fn an_unknown_plugin_is_a_404_naming_the_catalogue_this_build_ships() {
     assert_eq!(near_miss.status, StatusCode::NOT_FOUND);
     assert_eq!(
         near_miss.message(),
-        "Unknown plugin \"Context-Compaction\". This build ships: async-ping, context-compaction, context-trimmer."
+        "Unknown plugin \"Context-Compaction\". This build ships: async-ping, context-compaction, context-trimmer, chat-preload."
     );
 
     // A percent-encoded id arrives decoded, which is what the front-end's
@@ -1377,7 +1390,7 @@ async fn an_unknown_plugin_is_a_404_naming_the_catalogue_this_build_ships() {
     assert_eq!(encoded.status, StatusCode::NOT_FOUND);
     assert_eq!(
         encoded.message(),
-        "Unknown plugin \"a b\". This build ships: async-ping, context-compaction, context-trimmer."
+        "Unknown plugin \"a b\". This build ships: async-ping, context-compaction, context-trimmer, chat-preload."
     );
 
     server.stop().await;
@@ -2440,7 +2453,7 @@ async fn a_fresh_session_answers_the_template_rows_and_starts_its_own_counter_at
     // Untouched: this session's counter is 0, and it is THIS session's counter - the template's
     // counter is a different number the moment they diverge (`api.ts:3116-3131`).
     assert_eq!(page.body["revision"], 0);
-    assert_eq!(page.body["limit"], 3);
+    assert_eq!(page.body["limit"], 4);
     assert_eq!(page.body["next_cursor"], Value::Null);
     assert!(page.body["observed_at"].is_u64());
     assert_eq!(page_names(&page.body), CATALOGUE);
@@ -2486,7 +2499,7 @@ async fn a_fresh_session_answers_the_template_rows_and_starts_its_own_counter_at
     let second_page = session_list(&server, &session, &format!("limit=2&cursor={cursor}")).await;
     assert_eq!(
         page_names(&second_page.body),
-        vec!["context-trimmer".to_owned()]
+        vec!["context-trimmer".to_owned(), "chat-preload".to_owned()]
     );
     assert_eq!(second_page.body["next_cursor"], Value::Null);
 
@@ -2965,7 +2978,7 @@ async fn every_session_plugin_refusal_says_what_was_wrong_and_changes_nothing() 
     assert_eq!(missing_write.status, StatusCode::NOT_FOUND);
     assert_eq!(
         missing_write.message(),
-        "Unknown plugin \"nope\". This build ships: async-ping, context-compaction, context-trimmer."
+        "Unknown plugin \"nope\". This build ships: async-ping, context-compaction, context-trimmer, chat-preload."
     );
 
     // An unknown SESSION is a 404 on both routes, and on both it is the FIRST thing checked - before

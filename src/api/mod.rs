@@ -708,6 +708,143 @@ pub enum Operation {
     StreamRoute,
 }
 
+impl Operation {
+    /// Rust-owned request/response schema names for every mounted operation.
+    /// None means that the operation has no JSON schema in that position.
+    pub fn request_response(self) -> (Option<&'static str>, Option<&'static str>) {
+        match self {
+            Operation::GetRoot => (None, Some("ServiceInfo")),
+            Operation::GetHealth => (None, Some("HealthResponse")),
+            Operation::GetConfig => (None, Some("GlobalConfigDocument")),
+            Operation::PatchConfig => (
+                Some("GlobalConfigUpdateRequest"),
+                Some("GlobalConfigDocument"),
+            ),
+            Operation::GetHarnesses => (None, Some("HarnessCardPage")),
+            Operation::PostHarness => (
+                Some("CreateHarnessRequest"),
+                Some("HarnessDefinitionResponse"),
+            ),
+            Operation::GetHarness => (None, Some("HarnessDefinitionResponse")),
+            Operation::PatchHarness => (
+                Some("UpdateHarnessRequest"),
+                Some("HarnessDefinitionResponse"),
+            ),
+            Operation::DeleteHarness => (None, Some("DeleteHarnessResult")),
+            Operation::GetHarnessInstructions => (None, Some("HarnessInstructionIndexResponse")),
+            Operation::GetHarnessInstructionText => (None, Some("HarnessInstructionTextResponse")),
+            Operation::GetAgents => (None, Some("AgentSummaryPage")),
+            Operation::GetAgent => (None, Some("AgentProfileResponse")),
+            Operation::PatchAgent => (Some("UpdateAgentRequest"), Some("AgentProfileResponse")),
+            Operation::DeleteAgent => (None, Some("DeleteAgentResult")),
+            Operation::GetTools => (None, Some("ToolSummaryPage")),
+            Operation::GetTool => (None, Some("ToolDetailEntryResponse")),
+            Operation::PatchTool => (
+                Some("PatchHarnessToolRequest"),
+                Some("ToolDetailEntryResponse"),
+            ),
+            Operation::PostToolExecution => {
+                (Some("GlobalToolExecutionRequest"), Some("ToolCallResult"))
+            }
+            Operation::GetPlugins => (None, Some("PluginSummaryPage")),
+            Operation::PatchPlugin => (Some("PluginSettingsUpdate"), Some("PluginDetailResponse")),
+            Operation::PostModels => (Some("ModelDiscoveryRequest"), Some("ModelIndex")),
+            Operation::GetSessions => (None, Some("SessionSummaryPage")),
+            Operation::PostSession => (Some("CreateSessionRequest"), Some("SessionResponse")),
+            Operation::GetSession => (None, Some("SessionResponse")),
+            Operation::PatchSession => (Some("UpdateSessionRequest"), Some("SessionResponse")),
+            Operation::DeleteSession => (None, Some("DeleteSessionResult")),
+            Operation::GetSessionDefinition => (None, Some("SessionDefinitionResponse")),
+            Operation::GetSessionUsage => (None, Some("SessionUsageResponse")),
+            Operation::GetSessionCommands => (None, Some("CommandPage")),
+            Operation::GetSessionRecords => (None, Some("RecordsSnapshotResponse")),
+            Operation::GetSessionQueue => (None, Some("QueuedTaskPage")),
+            Operation::PostSessionTask => (Some("SubmitTaskRequest"), Some("TaskReceipt")),
+            Operation::PostSessionReset => (None, Some("ResetSessionResult")),
+            Operation::PostSessionCancel => {
+                (Some("CancelSessionRequest"), Some("CancelSessionResult"))
+            }
+            Operation::GetSessionActions => (None, Some("PendingActionListResponse")),
+            Operation::PostActionAnswer => {
+                (Some("AnswerActionRequest"), Some("AnswerActionResult"))
+            }
+            Operation::GetSessionAgents => (None, Some("SessionAgentListResponse")),
+            Operation::PostSessionAgent => (
+                Some("CreateSessionAgentRequest"),
+                Some("SessionAgentResponse"),
+            ),
+            Operation::GetSessionAgent => (None, Some("SessionAgentResponse")),
+            Operation::PatchSessionAgent => (
+                Some("UpdateSessionAgentRequest"),
+                Some("SessionAgentResponse"),
+            ),
+            Operation::DeleteSessionAgent => (None, Some("DeleteSessionAgentResult")),
+            Operation::GetSessionAgentInstruction => (None, Some("SessionInstructionTextResponse")),
+            Operation::PatchSessionAgentInstruction => (
+                Some("UpdateSessionAgentInstructionRequest"),
+                Some("SessionInstructionTextResponse"),
+            ),
+            Operation::GetSessionAgentPrefix => (None, Some("SessionPrefixTurnsResponse")),
+            Operation::GetSessionTools => (None, Some("SessionToolPage")),
+            Operation::PostSessionTool => (
+                Some("CreateSessionToolRequest"),
+                Some("SessionToolRegistrationResponse"),
+            ),
+            Operation::GetSessionTool => (None, Some("SessionToolResponse")),
+            Operation::PatchSessionTool => (
+                Some("UpdateSessionToolRequest"),
+                Some("SessionToolRegistrationResponse"),
+            ),
+            Operation::DeleteSessionTool => (None, Some("DeleteSessionToolResult")),
+            Operation::GetSessionToolSource => (None, Some("SessionToolSourceResponse")),
+            Operation::PostSessionToolExecution => {
+                (Some("SessionToolExecutionRequest"), Some("ToolCallResult"))
+            }
+            Operation::GetSessionPlugins => (None, Some("PluginSummaryPage")),
+            Operation::GetSessionPlugin => (None, Some("PluginDetailResponse")),
+            Operation::PatchSessionPlugin => {
+                (Some("PluginSettingsUpdate"), Some("PluginDetailResponse"))
+            }
+            Operation::GetSessionThreads => (None, Some("ThreadSummaryPage")),
+            Operation::PostSessionThread => {
+                (Some("CreateSessionThreadRequest"), Some("ThreadResponse"))
+            }
+            Operation::GetSessionThread => (None, Some("ThreadResponse")),
+            Operation::DeleteSessionThread => (None, Some("DeleteThreadResult")),
+            Operation::PostThreadCancel => (None, Some("CancelThreadResult")),
+            Operation::PostThreadResume => (None, Some("TaskReceipt")),
+            Operation::GetTranscriptMetadata => (None, Some("TranscriptMetadataResponse")),
+            Operation::PutTranscript => (
+                Some("UpdateThreadTranscriptRequest"),
+                Some("TranscriptWriteReceipt"),
+            ),
+            Operation::GetTranscriptMessages => (None, Some("TranscriptMessagePage")),
+            Operation::GetTranscriptDocument => (None, Some("TranscriptDocumentResponse")),
+            Operation::PostThreadRegenerate => (
+                Some("RegenerateThreadMessageRequest"),
+                Some("RegenerateStreamFrame"),
+            ),
+            Operation::PostSessionSample => {
+                (Some("SampleThreadRequest"), Some("SampleThreadResponse"))
+            }
+            Operation::PostSessionSampleStream => {
+                (Some("SampleThreadRequest"), Some("SampleStreamFrame"))
+            }
+            Operation::GetSessionTurns => (None, Some("TurnSummaryPage")),
+            Operation::GetSessionTurn => (None, Some("TurnResponse")),
+            Operation::GetSessionTurnDisplay => (None, Some("TurnDisplayResponse")),
+            Operation::GetSessionTurnEvents => (None, Some("TurnEventPage")),
+            Operation::GetSessionTurnStep => (None, Some("TurnStepDetailResponse")),
+            Operation::GetSessionTurnBlock => (None, Some("TurnBlockDetailResponse")),
+            Operation::PatchSessionTurnBlock => {
+                (Some("PatchTurnBlockRequest"), Some("TurnBlockWriteReceipt"))
+            }
+            Operation::GetSessionTurnAttachment => (None, Some("AttachmentResponse")),
+            Operation::StreamRoute => (None, None),
+        }
+    }
+}
+
 /// `(METHOD, operation)` in one place per route, so a template and its verbs cannot drift apart
 /// (which is what `api.ts:613-615` protects against).
 const fn operations(

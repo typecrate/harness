@@ -1192,7 +1192,7 @@ impl TurnExecutor for PromptEchoExecutor {
                     stop_reason: typecrate_harness::contract::HarnessStopReason::Stop,
                     usage: None,
                 },
-                pending: Vec::new(),
+                pending: None,
                 thread: None,
             });
 
@@ -1331,6 +1331,7 @@ async fn round(
         iteration,
         actor_key: format!("thread:{thread}"),
         branch_id: branch.map(str::to_owned),
+        thread_status: None,
         estimated_tokens: 0.0,
     });
 
@@ -2189,6 +2190,7 @@ async fn the_pass_parks_writes_every_member_and_resumes_in_one_window() {
         iteration: 1,
         actor_key: "thread:thread-rec".to_owned(),
         branch_id: None,
+        thread_status: None,
         estimated_tokens: 0.0,
     });
 

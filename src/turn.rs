@@ -99,10 +99,12 @@ use crate::contract::{
     HarnessThread, HarnessToolCall, HarnessToolOutcome, HarnessUsage, MessageRole, ToolCall,
     ToolDecl, TurnOutcome,
 };
+use crate::core_pruning::{ContextTokenAnchor, anchor_from_usage, transcript_chars};
 use crate::plugin::event::{
     AsyncLifecycle, LifecycleEvent, Payload, PendingTool, RunLifecycle, ToolAfterPayload,
-    ToolBeforePayload,
+    ToolBeforePayload, TurnAfterPayload, TurnDecision,
 };
+use crate::plugin::hooks::ModelRound;
 use crate::ports::{ToolExecCtx, TurnExecutor, TurnInput};
 use crate::scheduler::{ScheduledTask, ScheduledTaskStatus, TaskAborted};
 use crate::transport::{OpenAiClient, StreamEvent, TransportError};
@@ -142,6 +144,10 @@ impl TurnExecutor for AgentExecutor {
     /// [`TurnInput::emit`] as it happens.
     fn run(&self, input: TurnInput) -> BoxFuture<'static, TurnOutcome> {
         Box::pin(run_turn(input))
+    }
+
+    fn supports_model_round_hooks(&self) -> bool {
+        true
     }
 }
 
@@ -287,8 +293,17 @@ struct Run<'a> {
     history: Vec<HarnessMessage>,
     /// The transcript the store handed in: what a failed or cancelled run hands back.
     original: Vec<HarnessMessage>,
+    /// A plugin stop occurs before the provider call, after the submitted prompt has entered the
+    /// run history. Preserve that accepted prompt (and any canonical writer's commit) instead of
+    /// rolling the run back to the pre-submit transcript.
+    preserve_history_on_stop: bool,
     /// The running token tally (`TurnOutcome::usage`).
     usage: Option<HarnessUsage>,
+    /// Provider-anchored estimate of the exact request sent by the previous model round.
+    token_anchor: Option<ContextTokenAnchor>,
+    /// Character weight of the non-overlay request base used to anchor the next model round.
+    /// The exact sent request (including any overlay) is still used for anchor validation.
+    pending_request_chars: f64,
     /// The attempt index and bound of the LAST successful request, which the boundary
     /// frames report.
     last_attempt: u64,
@@ -352,6 +367,120 @@ struct Run<'a> {
     saw_retry: bool,
 }
 
+/// Projects one canonical run history with the executor's pairing and pending-call rules. The
+/// same function backs ordinary requests and the model-round re-projection callback.
+fn project_request_messages(
+    history: &[HarnessMessage],
+    system_instruction: &str,
+    pending: &HashMap<String, u64>,
+) -> Vec<HarnessMessage> {
+    let mut messages: Vec<HarnessMessage> = Vec::with_capacity(history.len() + 1);
+
+    if !history
+        .first()
+        .is_some_and(|message| matches!(message, HarnessMessage::System { .. }))
+    {
+        messages.push(HarnessMessage::System {
+            content: system_instruction.to_owned(),
+            // A REQUEST projection copy, and TS's `withIncluded` (`core/agent.ts:476-503`)
+            // strips the id and any non-`false` flag from every one of these - which is
+            // exactly the shape an unflagged entry projects to.
+            included: None,
+            message_id: None,
+        });
+    }
+
+    // WHICH COMMITTED RESULTS ARE SWITCHED OFF, by call id (`harness.ts:12172-12184`),
+    // read in ONE pass: a result is not guaranteed to sit next to the block it answers
+    // (a late background answer splices back at its original position, and a host edit can
+    // park one anywhere). This set is what tells the loop below two different silences
+    // apart: "this call never produced a result" (pending placeholder) and "its result
+    // exists and the reader switched it off" (withheld placeholder).
+    let withheld_result_call_ids: HashSet<String> = history
+        .iter()
+        .filter_map(|message| match message {
+            HarnessMessage::Tool {
+                tool_call_id,
+                included,
+                ..
+            } if *included == Some(false) => Some(tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+
+    // The pending board is supplied by the caller as the same call-id/elapsed map used by
+    // the ordinary request projection.
+    let mut index = 0;
+
+    while index < history.len() {
+        let message = history[index].clone();
+
+        index += 1;
+
+        // A withheld entry skips ONLY itself (`harness.ts:12191-12194`): its neighbours
+        // (including the results of a withheld tool block) are re-read by the next loop
+        // iteration and answer for themselves - that is how a truncated request keeps its
+        // response.
+        if message.is_withheld() {
+            continue;
+        }
+
+        messages.push(request_copy_of(&message));
+
+        let tool_calls: Vec<HarnessToolCall> = match &message {
+            HarnessMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty() => {
+                tool_calls.clone()
+            }
+            _ => continue,
+        };
+
+        // Consume the contiguous tool block that belongs to this assistant message,
+        // keyed by call id (`harness.ts:12200-12218`). A flagged (`included: false`)
+        // result is deliberately NOT collected: it must not be emitted under its own
+        // content, and dropping it from this map is what routes the call to the withheld
+        // placeholder below.
+        let mut real_by_id: HashMap<String, HarnessMessage> = HashMap::new();
+
+        while index < history.len() {
+            let HarnessMessage::Tool {
+                tool_call_id,
+                included,
+                ..
+            } = &history[index]
+            else {
+                break;
+            };
+
+            if *included != Some(false) && tool_calls.iter().any(|call| &call.id == tool_call_id) {
+                real_by_id.insert(tool_call_id.clone(), history[index].clone());
+            }
+
+            index += 1;
+        }
+
+        for call in &tool_calls {
+            match real_by_id.get(&call.id) {
+                Some(real) => messages.push(request_copy_of(real)),
+                // THE RESULT WAS SWITCHED OFF (`harness.ts:12231-12248`): the slot stays -
+                // an emitted `tool_calls[]` entry without a following tool message is what
+                // a strict provider rejects - and the content says what actually happened,
+                // so the model is never told a finished call "has not produced a result
+                // yet" and re-runs it for nothing.
+                None if withheld_result_call_ids.contains(&call.id) => {
+                    messages.push(withheld_placeholder(&call.id, &call.name));
+                }
+                None => messages.push(pending_placeholder(
+                    &call.id,
+                    &call.name,
+                    pending.get(&call.id),
+                )),
+            }
+        }
+    }
+
+    messages
+}
+
 impl Run<'_> {
     /// The `thread` frame member: present on every event of a non-root run, and on a root
     /// run it is what lets the store stamp the invocation identity (`turns.rs:1362-1396`).
@@ -368,6 +497,37 @@ impl Run<'_> {
 
     fn emit(&self, event: HarnessEvent) {
         (self.input.emit)(event);
+    }
+
+    /// Emits the committed assistant boundary at the executor's own model round. The pump still
+    /// owns this event for custom executors, but AgentExecutor must emit it here so every tool
+    /// round is reported before the next request and before terminal settlement.
+    async fn emit_turn_after(&self, message: &HarnessMessage) {
+        let Some(bus) = self.input.plugin_bus.clone() else {
+            return;
+        };
+
+        if !bus.has(LifecycleEvent::TurnAfter) {
+            return;
+        }
+
+        let run = RunLifecycle {
+            thread_id: (!self.input.thread_id.is_empty()).then(|| self.input.thread_id.clone()),
+            agent: self.agent_name.clone(),
+            // The store's lifecycle payload is one-based even though the executor's internal
+            // `Run::depth` is zero-based; this matches the pump's existing root/child reporting.
+            depth: u64::from(self.depth) + 1,
+            input: self.input.prompt.clone(),
+        };
+
+        bus.emit(
+            LifecycleEvent::TurnAfter,
+            Payload::TurnAfter(TurnAfterPayload {
+                run,
+                message: message.clone(),
+            }),
+        )
+        .await;
     }
 
     /// Folds one provider report into the running tally.
@@ -498,7 +658,10 @@ async fn run_turn(mut input: TurnInput) -> TurnOutcome {
         // vanish.
         history: original.clone(),
         original,
+        preserve_history_on_stop: false,
         usage: None,
+        token_anchor: None,
+        pending_request_chars: 0.0,
         last_attempt: 1,
         max_attempts: MAX_RETRIES + 1,
         iteration: 0,
@@ -734,14 +897,23 @@ async fn run_turn(mut input: TurnInput) -> TurnOutcome {
             run.record_owed_abandonments();
             run.input.scheduler.board.abandon_scope(&run.scope);
 
-            // Rollback path: the transcript the store keeps is the one this run STARTED
-            // with, and the run reports the failure once (`runAgentCore`'s catch).
+            // Rollback path: ordinary provider failures return the transcript this run STARTED
+            // with; a plugin boundary stop instead preserves its accepted prompt and canonical
+            // writes. The run reports the failure once (`runAgentCore`'s catch).
             if failure.cancelled {
                 TurnOutcome {
                     usage: run.usage,
-                    error: None,
+                    // A plugin stop is a cancellation with its policy reason still visible to the
+                    // caller. Ordinary aborts retain the historical empty error field.
+                    error: run
+                        .preserve_history_on_stop
+                        .then(|| failure.message.clone()),
                     cancelled: true,
-                    messages: run.original.clone(),
+                    messages: if run.preserve_history_on_stop {
+                        run.history.clone()
+                    } else {
+                        run.original.clone()
+                    },
                     stop_reason: None,
                     // A STOP discards the guidance by contract (`stopThreadState`, `harness.ts:6775-6786`:
                     // the record is marked stopped, its epoch is bumped and `state.queue.length = 0`
@@ -763,7 +935,13 @@ async fn run_turn(mut input: TurnInput) -> TurnOutcome {
                     usage: run.usage,
                     error: Some(failure.message),
                     cancelled: false,
-                    messages: run.original.clone(),
+                    messages: if run.preserve_history_on_stop {
+                        // A stop decision is not a provider rollback: the accepted user prompt and
+                        // explicit canonical writes have already landed in this run history.
+                        run.history.clone()
+                    } else {
+                        run.original.clone()
+                    },
                     stop_reason: None,
                     // R5 preservation, HERE ONLY: every steer this run drained is rolled back with the
                     // transcript, so it goes back to the store in arrival order. TypeScript inverted
@@ -913,14 +1091,88 @@ impl Run<'_> {
                 self.emit_commit();
             }
 
-            let streamed =
-                self.request_with_retries()
-                    .await
-                    .map_err(|(message, stop_reason)| Failure {
-                        message,
-                        cancelled: self.input.signal.is_cancelled(),
-                        stop_reason,
-                    })?;
+            // THE ACTUAL MODEL ROUND. Budget writers see the reservation from the high-priority
+            // preload handler, and the low-priority preload injector sees their final projection.
+            // The shaped array is used for every retry of THIS iteration only; canonical history
+            // is changed only by explicit canonical writers.
+            let mut round_messages = self.request_messages();
+            let model_round_bus = self.input.plugin_bus.clone();
+            // The store bridge records the exact non-overlay request weight on the bus. Custom
+            // bridges leave it absent and the executor uses the shaped request weight directly.
+            let mut request_anchor_chars = None;
+
+            if let Some(bus) = model_round_bus.clone() {
+                let pending: HashMap<String, u64> = self
+                    .pending_wire()
+                    .into_iter()
+                    .map(|entry| (entry.call_id, entry.elapsed_ms))
+                    .collect();
+                let system_instruction = self.input.system_instruction.clone();
+                let projector: crate::plugin::hooks::ModelRoundProjector =
+                    Arc::new(move |history| {
+                        project_request_messages(history, &system_instruction, &pending)
+                    });
+                let round = ModelRound {
+                    thread_id: self.input.thread_id.clone(),
+                    agent: self.agent_name.clone(),
+                    actor_key: self.agent_key.clone(),
+                    branch_id: self
+                        .input
+                        .agent
+                        .branch
+                        .as_ref()
+                        .map(|branch| branch.branch_id.clone()),
+                    iteration: self.iteration,
+                    canonical: self.history.clone(),
+                    projection: round_messages.clone(),
+                    projector,
+                    anchor: self.token_anchor,
+                };
+                let outcome = bus.dispatch_model_round(round).await;
+                request_anchor_chars = bus.take_model_round_anchor_chars(
+                    &self.input.thread_id,
+                    &self.agent_key,
+                    self.iteration,
+                );
+
+                if let Some(canonical) = outcome.canonical_transcript {
+                    self.history = canonical.clone();
+                    // A persistent canonical writer (notably compaction's instruction) must
+                    // survive a later provider failure, just as it did when the old pump rewrote
+                    // TurnInput before handing it to the executor.
+                    if !self.input.thread_id.is_empty() {
+                        self.original = canonical;
+                    }
+                }
+
+                round_messages = outcome.request_transcript;
+
+                if let Some(TurnDecision::Stop { reason }) = outcome.contribution.decision {
+                    self.preserve_history_on_stop = true;
+
+                    return Err(Failure {
+                        message: reason.unwrap_or_else(|| {
+                            "A plugin stopped the run at the turn boundary.".to_owned()
+                        }),
+                        cancelled: true,
+                        stop_reason: None,
+                    });
+                }
+            }
+
+            // Pair usage with the request base, excluding a preload overlay already present in the
+            // shaped request. The anchor API uses f64 while the canonical counter is a usize count.
+            self.pending_request_chars = request_anchor_chars
+                .unwrap_or_else(|| transcript_chars(&round_messages, &[]) as f64);
+
+            let streamed = self
+                .request_with_retries(model_round_bus.map(|_| round_messages))
+                .await
+                .map_err(|(message, stop_reason)| Failure {
+                    message,
+                    cancelled: self.input.signal.is_cancelled(),
+                    stop_reason,
+                })?;
 
             // The success boundary is now known: everything that streamed belongs to a
             // committed request.
@@ -947,7 +1199,7 @@ impl Run<'_> {
                 &self.history,
             );
 
-            self.history.push(assistant);
+            self.history.push(assistant.clone());
 
             // P1-A (`harness.ts:18033-18040`): a completion may have landed WHILE this
             // request was in flight; drain before deciding anything is final.
@@ -956,6 +1208,10 @@ impl Run<'_> {
             let changed_during_request = self.dirty;
 
             self.dirty = false;
+
+            // The assistant is canonical now. Report `turn.after` at this exact commit, before a
+            // tool-free answer is parked/continued or a tool round launches the next request.
+            self.emit_turn_after(&assistant).await;
 
             if response.tool_calls.is_empty() {
                 // A tool-free turn that OWNS pending work is paused, not finished
@@ -980,7 +1236,8 @@ impl Run<'_> {
                             stop_reason: stop_reason_enum(response.stop_reason.as_deref()),
                             usage: response.usage.clone(),
                         },
-                        pending,
+                        // The paused response owns work, so the array is present and non-empty.
+                        pending: Some(pending),
                         thread: Some(self.thread()),
                     });
 
@@ -1051,7 +1308,8 @@ impl Run<'_> {
                         stop_reason: stop_reason_enum(response.stop_reason.as_deref()),
                         usage: response.usage.clone(),
                     },
-                    pending: Vec::new(),
+                    // A terminal answer omits `pending`; it does not invent an explicit drain.
+                    pending: None,
                     thread: Some(self.thread()),
                 });
 
@@ -1157,6 +1415,7 @@ impl Run<'_> {
     /// attempt that failed.
     async fn request_with_retries(
         &mut self,
+        round_messages: Option<Vec<HarnessMessage>>,
     ) -> Result<StreamedResponse, (String, Option<&'static str>)> {
         let max_attempts = MAX_RETRIES + 1;
         let mut attempt = 0u64;
@@ -1173,7 +1432,11 @@ impl Run<'_> {
             // store read (through the live ledger) and returns an owned vector, so the transport
             // call below borrows a stable slice for this attempt only.
             let tools = self.current_declarations();
-            let messages = self.request_messages();
+            // A model round computes its shaped transcript once, before the retry loop; retries
+            // replay that same request while declarations remain live per attempt.
+            let messages = round_messages
+                .clone()
+                .unwrap_or_else(|| self.request_messages());
 
             // The sink is cloned OUT of the run so the streaming closure never borrows
             // `self`, which the transport call also borrows.
@@ -1207,6 +1470,19 @@ impl Run<'_> {
             match outcome {
                 Ok(response) => {
                     if let Some(usage) = response.usage.as_ref() {
+                        // Pair the provider's count with the exact post-override request just
+                        // sent. The next model round can then extrapolate growth without billing
+                        // the preload block twice.
+                        if let Some(mut anchor) = anchor_from_usage(
+                            usage.input as f64,
+                            transcript_chars(&messages, &[]) as f64,
+                        ) {
+                            // Validate against the exact sent request, then retain the non-overlay
+                            // base so the next round does not count an unchanged preload twice.
+                            anchor.chars = self.pending_request_chars;
+                            self.token_anchor = Some(anchor);
+                        }
+
                         self.add_usage(usage);
                         self.emit(HarnessEvent::Usage {
                             agent: PRIMARY_AGENT.to_owned(),
@@ -1295,121 +1571,15 @@ impl Run<'_> {
     /// call's slot to the `withheld` placeholder. A policy that wants the pair gone writes
     /// BOTH entries.
     fn request_messages(&self) -> Vec<HarnessMessage> {
-        let mut messages: Vec<HarnessMessage> = Vec::with_capacity(self.history.len() + 1);
-
-        if !self
-            .history
-            .first()
-            .is_some_and(|message| matches!(message, HarnessMessage::System { .. }))
-        {
-            messages.push(HarnessMessage::System {
-                content: self.input.system_instruction.clone(),
-                // A REQUEST projection copy, and TS's `withIncluded` (`core/agent.ts:476-503`)
-                // strips the id and any non-`false` flag from every one of these - which is
-                // exactly the shape an unflagged entry projects to.
-                included: None,
-                message_id: None,
-            });
-        }
-
-        // WHICH COMMITTED RESULTS ARE SWITCHED OFF, by call id (`harness.ts:12172-12184`),
-        // read in ONE pass: a result is not guaranteed to sit next to the block it answers
-        // (a late background answer splices back at its original position, and a host edit can
-        // park one anywhere). This set is what tells the loop below two different silences
-        // apart: "this call never produced a result" (pending placeholder) and "its result
-        // exists and the reader switched it off" (withheld placeholder).
-        let withheld_result_call_ids: HashSet<String> = self
-            .history
-            .iter()
-            .filter_map(|message| match message {
-                HarnessMessage::Tool {
-                    tool_call_id,
-                    included,
-                    ..
-                } if *included == Some(false) => Some(tool_call_id.clone()),
-                _ => None,
-            })
-            .collect();
-
-        // The pending board of THIS run's scope, keyed for the placeholder lookup
-        // (`pendingById`, `harness.ts:12161`).
+        // The projector consumes call-id/elapsed pairs, not the wire pending rows. Build the same
+        // map used by the model-round closure so both request paths pair pending calls identically.
         let pending: HashMap<String, u64> = self
             .pending_wire()
             .into_iter()
             .map(|entry| (entry.call_id, entry.elapsed_ms))
             .collect();
 
-        let mut index = 0;
-
-        while index < self.history.len() {
-            let message = self.history[index].clone();
-
-            index += 1;
-
-            // A withheld entry skips ONLY itself (`harness.ts:12191-12194`): its neighbours
-            // (including the results of a withheld tool block) are re-read by the next loop
-            // iteration and answer for themselves - that is how a truncated request keeps its
-            // response.
-            if message.is_withheld() {
-                continue;
-            }
-
-            messages.push(request_copy_of(&message));
-
-            let tool_calls: Vec<HarnessToolCall> = match &message {
-                HarnessMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty() => {
-                    tool_calls.clone()
-                }
-                _ => continue,
-            };
-
-            // Consume the contiguous tool block that belongs to this assistant message,
-            // keyed by call id (`harness.ts:12200-12218`). A flagged (`included: false`)
-            // result is deliberately NOT collected: it must not be emitted under its own
-            // content, and dropping it from this map is what routes the call to the withheld
-            // placeholder below.
-            let mut real_by_id: HashMap<String, HarnessMessage> = HashMap::new();
-
-            while index < self.history.len() {
-                let HarnessMessage::Tool {
-                    tool_call_id,
-                    included,
-                    ..
-                } = &self.history[index]
-                else {
-                    break;
-                };
-
-                if *included != Some(false)
-                    && tool_calls.iter().any(|call| &call.id == tool_call_id)
-                {
-                    real_by_id.insert(tool_call_id.clone(), self.history[index].clone());
-                }
-
-                index += 1;
-            }
-
-            for call in &tool_calls {
-                match real_by_id.get(&call.id) {
-                    Some(real) => messages.push(request_copy_of(real)),
-                    // THE RESULT WAS SWITCHED OFF (`harness.ts:12231-12248`): the slot stays -
-                    // an emitted `tool_calls[]` entry without a following tool message is what
-                    // a strict provider rejects - and the content says what actually happened,
-                    // so the model is never told a finished call "has not produced a result
-                    // yet" and re-runs it for nothing.
-                    None if withheld_result_call_ids.contains(&call.id) => {
-                        messages.push(withheld_placeholder(&call.id, &call.name));
-                    }
-                    None => messages.push(pending_placeholder(
-                        &call.id,
-                        &call.name,
-                        pending.get(&call.id),
-                    )),
-                }
-            }
-        }
-
-        messages
+        project_request_messages(&self.history, &self.input.system_instruction, &pending)
     }
 
     /// The declarations the NEXT provider attempt is offered, read from the live ledger at the
@@ -2760,7 +2930,9 @@ impl Run<'_> {
             ui: panels.and_then(value_to_panels).unwrap_or_default(),
             media: media.and_then(value_to_media).unwrap_or_default(),
             duration_ms,
-            pending,
+            // The reference omits an empty list: absence tells the projector to prune only the
+            // settled call, while `Some([])` remains available for an authoritative drain.
+            pending: (!pending.is_empty()).then_some(pending),
             thread: Some(self.thread()),
         });
 
@@ -3459,9 +3631,12 @@ fn capture_answer_candidates(
 mod tests {
     use super::{
         OwedDebt, provider_exit_stop_reason, record_owed_debt, request_copy_of,
-        take_owed_deliveries,
+        take_owed_deliveries, value_to_media,
     };
-    use crate::contract::{HarnessMessage, HarnessToolOutcome};
+    use crate::contract::{
+        AttachmentKind, HarnessAttachment, HarnessMessage, HarnessToolOutcome, ToolMediaDescriptor,
+    };
+    use crate::tools::result::media_value_with_quality;
 
     /// The three provider legs, exact (`HarnessRunStopReason`'s members).
     #[test]
@@ -3533,6 +3708,52 @@ mod tests {
 
         assert!(
             matches!(copy, HarnessMessage::Assistant { reasoning: Some(text), .. } if text == "because")
+        );
+    }
+
+    #[test]
+    fn media_quality_survives_the_untyped_ports_decode() {
+        let attachment = HarnessAttachment {
+            id: "shot-1".to_owned(),
+            kind: AttachmentKind::Image,
+            marker: "[Image 1]".to_owned(),
+            name: "screenshot.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: 5,
+            data: "aGVsbG8=".to_owned(),
+        };
+        let ordinary = value_to_media(media_value_with_quality(
+            std::slice::from_ref(&attachment),
+            false,
+        ))
+        .expect("ordinary media decodes");
+        let reduced = value_to_media(media_value_with_quality(
+            std::slice::from_ref(&attachment),
+            true,
+        ))
+        .expect("reduced media decodes");
+
+        assert_eq!(
+            ordinary,
+            vec![ToolMediaDescriptor {
+                id: "shot-1".to_owned(),
+                kind: AttachmentKind::Image,
+                name: "screenshot.png".to_owned(),
+                mime: "image/png".to_owned(),
+                size: 5,
+                quality_reduced: false,
+            }]
+        );
+        assert_eq!(
+            reduced,
+            vec![ToolMediaDescriptor {
+                id: "shot-1".to_owned(),
+                kind: AttachmentKind::Image,
+                name: "screenshot.png".to_owned(),
+                mime: "image/png".to_owned(),
+                size: 5,
+                quality_reduced: true,
+            }]
         );
     }
 

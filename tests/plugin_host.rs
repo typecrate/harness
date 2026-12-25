@@ -77,6 +77,7 @@ fn turn_payload() -> Payload {
         iteration: 1,
         actor_key: "thread:t-1".to_owned(),
         branch_id: None,
+        thread_status: None,
         estimated_tokens: 1200.0,
     })
 }

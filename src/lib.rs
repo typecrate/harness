@@ -96,10 +96,14 @@ pub mod action_wire;
 pub mod agents;
 pub mod api;
 pub mod attachments;
+/// The standalone `/v1/chat-assistant` facade; listener/route mounting is owned by A6.
+pub mod chat_assistant;
 pub mod config;
 pub mod contract;
 pub mod core_pruning;
 pub mod core_trimming;
+/// A9 native deployment JSON parsing, validation, and pre-readiness composition.
+pub mod deployment;
 pub mod environment;
 pub mod error;
 pub mod events;

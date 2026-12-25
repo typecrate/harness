@@ -361,7 +361,13 @@ impl Store {
                 .model
                 .clone()
                 .filter(|model| !model.trim().is_empty()),
-            instruction: None,
+            // Creation carries the same complete-prompt override as a later binding patch. The
+            // flattened guidance copy above remains useful for roster counts, but the instruction
+            // ladder must also see this session-scoped value after a durable restart.
+            instruction: request
+                .instruction
+                .clone()
+                .filter(|text| !text.trim().is_empty()),
             created_at,
             extra,
         };

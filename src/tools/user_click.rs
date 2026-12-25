@@ -15,15 +15,19 @@
 //!   * `src/engine/tools/runtime/userClick.tool.ts` — the row's registration contract
 //!     (session-bound, searchable, `activation: browser`, root `oneOf` over the ids).
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::browser::capture::{DEFAULT_TIMEOUT_MS, TIMEOUT_MS_MAX, TIMEOUT_MS_MIN};
+use crate::tools::browser::capture::{
+    DEFAULT_INTERACTION_TIMEOUT_MS, TIMEOUT_MS_MAX, TIMEOUT_MS_MIN,
+};
 use crate::tools::browser::instances::ClickSpec;
 use crate::tools::browser::{BrowserRegistry, InstanceLauncher, MouseButton};
 use crate::tools::surface::{
-    self, blocked_navigation_note, read_boolean, read_enum, read_number, read_selector,
+    self, read_boolean, read_dialog_policy, read_enum, read_number, read_selector,
 };
+
+use super::browser_tool::{current_page, current_popup_opened, page_interaction_receipt};
 
 const BUTTONS: [&str; 3] = ["left", "right", "middle"];
 
@@ -57,6 +61,7 @@ pub async fn click<L: InstanceLauncher>(
         router,
         surface::InteractionVerb::Click,
     )?;
+    let page_id = surface::read_page_id("userClick", object.get("page"))?;
 
     let selector = read_selector("userClick", object.get("selector"), "selector")?;
     let button = read_enum(
@@ -67,13 +72,16 @@ pub async fn click<L: InstanceLauncher>(
         "left",
     )?;
     let double_click = read_boolean("userClick", object.get("doubleClick"), "doubleClick", false)?;
+    // S4: the policy belongs to THIS click only. The core resets its slot at the next
+    // operation, so an accept/prompt choice can never wedge a later call.
+    let dialog = read_dialog_policy("userClick", object.get("dialog"))?;
     let timeout_ms = read_number(
         "userClick",
         object.get("timeoutMs"),
         "timeoutMs",
         TIMEOUT_MS_MIN,
         TIMEOUT_MS_MAX,
-        DEFAULT_TIMEOUT_MS,
+        DEFAULT_INTERACTION_TIMEOUT_MS,
     )?;
 
     let button = match button.as_str() {
@@ -93,24 +101,34 @@ pub async fn click<L: InstanceLauncher>(
         timeout_ms,
     };
 
-    tokio::select! {
+    let operation = async {
+        match page_id.as_deref() {
+            Some(page_id) => {
+                registry
+                    .click_page_with_dialog(&id, page_id, &spec, dialog.clone())
+                    .await
+            }
+            None => registry.click_with_dialog(&id, &spec, dialog.clone()).await,
+        }
+    };
+    let report = tokio::select! {
         biased;
         () = signal.cancelled() => Err(cancelled),
-        outcome = registry.click(&id, &spec) => outcome.map(|report| {
-            // The POST-click facts: a click may navigate, and an agent that asked for a
-            // click wants to know where the page ended up. The gate clause rides along
-            // when the navigation this click triggered was refused (TS `:707-717`).
-            let mut result = serde_json::Map::new();
-            result.insert("browserId".to_owned(), json!(report.id));
-            result.insert("clicked".to_owned(), json!(true));
-            result.insert("url".to_owned(), json!(report.url));
-            result.insert("title".to_owned(), json!(report.title));
+        outcome = operation => outcome.map_err(|error| error.0),
+    }?;
+    let page = match page_id.as_deref() {
+        Some(page_id) => Some(current_page(registry, &id, Some(page_id)).await?),
+        None => None,
+    };
+    let opened = current_popup_opened(registry, &id, page_id.as_deref()).await?;
 
-            if let Some(reason) = report.blocked_navigation.as_deref() {
-                result.insert("blockedNavigation".to_owned(), json!(blocked_navigation_note(reason)));
-            }
-
-            Value::Object(result)
-        }).map_err(|error| error.0),
-    }
+    // The POST-click facts come from the core's settled document report. Dialog, popup,
+    // blocked-request, and mid-navigation news ride along only when present.
+    Ok(page_interaction_receipt(
+        &report,
+        "browserId",
+        Some("clicked"),
+        page.as_ref(),
+        &opened,
+    ))
 }

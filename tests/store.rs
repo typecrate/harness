@@ -363,7 +363,7 @@ fn stream(
             stop_reason: HarnessStopReason::Stop,
             usage: Some(billed.clone()),
         },
-        pending: Vec::new(),
+        pending: None,
         thread: None,
     });
 }
@@ -6120,7 +6120,7 @@ async fn the_session_plugin_store_refuses_an_unknown_session_or_plugin_before_an
         ),
         (
             404,
-            "Unknown plugin \"nope\". This build ships: async-ping, context-compaction, context-trimmer."
+            "Unknown plugin \"nope\". This build ships: async-ping, context-compaction, context-trimmer, chat-preload."
                 .to_owned(),
         )
     );
@@ -6188,6 +6188,110 @@ fn restart(fixture: &Fixture) -> Store {
     )
 }
 
+/// The current map and the legacy Vec carry the SAME complete binding entry. The name-list fallback
+/// is exercised only when the core has no override shape at all.
+#[test]
+fn session_agent_restore_accepts_both_durable_shapes_without_losing_entry_data() {
+    let entry = store::SessionAgentEntry {
+        agent_id: "summarizer".to_owned(),
+        profile: "summarizer-profile".to_owned(),
+        origin: contract::BindingOrigin::Session,
+        role: contract::AgentRole::Subagent,
+        model: Some("model/raw".to_owned()),
+        instruction: Some(" \nSession prompt\nsecond line \t".to_owned()),
+        created_at: 99,
+        extra: serde_json::Map::from_iter([
+            ("rank".to_owned(), json!("C")),
+            ("guidelines".to_owned(), json!(["one", "two"])),
+        ]),
+    };
+    let map = std::collections::BTreeMap::from([("summarizer".to_owned(), entry.clone())]);
+    let expected = serde_json::to_value(&map).expect("the map fixture serializes");
+
+    let map_record = persistence::HarnessSessionRecord {
+        core: Value::Object(serde_json::Map::from_iter([(
+            store::CORE_SESSION_AGENTS.to_owned(),
+            expected.clone(),
+        )])),
+        session_agents: Some(vec!["fallback".to_owned()]),
+        ..Default::default()
+    };
+    let restored_map = store::restore_session_agents(&map_record);
+    assert_eq!(
+        serde_json::to_value(restored_map).expect("the restored map serializes"),
+        expected,
+        "the map restores complete entries and the raw instruction override"
+    );
+
+    let mut mixed = expected.clone();
+    mixed
+        .as_object_mut()
+        .expect("the map fixture is an object")
+        .insert("broken".to_owned(), json!({ "agentId": 7 }));
+    let mixed_record = persistence::HarnessSessionRecord {
+        core: Value::Object(serde_json::Map::from_iter([(
+            store::CORE_SESSION_AGENTS.to_owned(),
+            mixed,
+        )])),
+        session_agents: Some(vec!["fallback".to_owned()]),
+        ..Default::default()
+    };
+    let recovered = store::restore_session_agents(&mixed_record);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(
+        recovered["summarizer"].instruction.as_deref(),
+        entry.instruction.as_deref(),
+        "one malformed map member never discards the valid entry beside it"
+    );
+
+    let vector_record = persistence::HarnessSessionRecord {
+        core: Value::Object(serde_json::Map::from_iter([(
+            store::CORE_SESSION_AGENTS.to_owned(),
+            Value::Array(vec![
+                serde_json::to_value(entry).expect("the entry serializes"),
+            ]),
+        )])),
+        session_agents: Some(vec!["fallback".to_owned()]),
+        ..Default::default()
+    };
+    let restored_vector = store::restore_session_agents(&vector_record);
+    assert_eq!(
+        serde_json::to_value(restored_vector).expect("the restored vector map serializes"),
+        expected,
+        "the legacy Vec path restores the same complete entry"
+    );
+
+    let fallback_record = persistence::HarnessSessionRecord {
+        core: json!({}),
+        session_agents: Some(vec!["fallback".to_owned()]),
+        agent_models: Some(std::collections::BTreeMap::from([(
+            "fallback".to_owned(),
+            "model/fallback".to_owned(),
+        )])),
+        created_at: 7,
+        ..Default::default()
+    };
+    let fallback = store::restore_session_agents(&fallback_record);
+    let fallback_entry = fallback.get("fallback").expect("the name-list fallback");
+    assert_eq!(fallback_entry.profile.as_str(), "fallback");
+    assert_eq!(fallback_entry.model.as_deref(), Some("model/fallback"));
+    assert!(fallback_entry.instruction.is_none());
+    assert_eq!(fallback_entry.created_at, 7);
+
+    // Present empty shapes are still shapes: they must not resurrect the name-list fallback.
+    for empty_shape in [json!({}), json!([])] {
+        let record = persistence::HarnessSessionRecord {
+            core: Value::Object(serde_json::Map::from_iter([(
+                store::CORE_SESSION_AGENTS.to_owned(),
+                empty_shape,
+            )])),
+            session_agents: Some(vec!["fallback".to_owned()]),
+            ..Default::default()
+        };
+        assert!(store::restore_session_agents(&record).is_empty());
+    }
+}
+
 /// THE RANK MEMBER IS ADDITIVE, BOTH WAYS (R1/R2, against the tolerant-durable rule at
 /// `knowledge.md:303-310`).
 ///
@@ -6196,10 +6300,9 @@ fn restart(fixture: &Fixture) -> Store {
 /// 1. A session-scoped rank written by a bind rides the binding entry's flattened `extra` map inside
 ///    `core.sessionAgentOverrides`, ONE KEY in a document this build already wrote. That is why no
 ///    `HARNESS_DATABASE_VERSION` moved and why no durable type gained `deny_unknown_fields`.
-/// 2. A restart still boots the session and its roster, and the restored row resolves the member through
-///    the same ladder the live roster uses. What it answers there, and the pre-existing restore gap behind
-///    it, are pinned where the assertion is - the gap costs the rank's NEIGHBOURS too, which is how the
-///    reader can tell it is not a rank defect.
+/// 2. A restart still boots the session and its roster. The map decoder restores the complete binding,
+///    so the restored row resolves the member through the same ladder the live roster uses: rank C and
+///    the session instruction override survive alongside the definition's origin.
 /// 3. The SAME document with the `rank` key removed - exactly what a build from before this change wrote -
 ///    still restores the session and its binding, and the row falls through to the harness descriptor's
 ///    letter. A missing additive member is a defaulted read, never a failed boot: a store that refused an
@@ -6212,7 +6315,7 @@ async fn a_session_agent_rank_is_durable_and_a_legacy_document_still_restores() 
 
     // The member is a shipped delegate of the `instruct` card, so the bind path is reached the way the
     // route reaches it: detach, then bind with the contract's `rank` member. The instruction is along for
-    // the ride as the entry's other non-column state, which assertion 2 reads as the restore gap's witness.
+    // the ride as the entry's other non-column state, which the restart assertions read back verbatim.
     store
         .delete_session_agent(&id, "summarizer")
         .await
@@ -6260,22 +6363,14 @@ async fn a_session_agent_rank_is_durable_and_a_legacy_document_still_restores() 
         .find(|row| row["agent_id"].as_str() == Some("summarizer"))
         .expect("the bound member comes back");
 
-    // WHAT A RESTORED ROSTER ANSWERS, AND WHY IT IS NOT "C". The letter resolves through the same ladder
-    // the live roster does, and a restored binding states NO override — see the restore gap below — so the
-    // row falls through to the harness descriptor's own letter for the member. That is `rankOfMember`'s arm
-    // (`api-reads.ts:1487-1489`): the fall-through is the contract's answer, not a lossy one.
-    //
-    // THE GAP THIS TEST REPORTS RATHER THAN PAPERs OVER: `restore_session_agents` (`store/mod.rs:2942-2983`)
-    // decodes `core.sessionAgentOverrides` as a `Vec`, while `save` writes it as a map keyed by agent id
-    // (`store/mod.rs:2034-2037`, the shape asserted above), so the decode answers empty and the name-list arm
-    // behind it rebuilds every entry from the descriptor. It costs the rank AND the instruction override this
-    // same bind wrote - the row below reads back `instruction_source: "catalogue"` at `revision: 0` - so it
-    // is one pre-existing gap in a file outside this change, and the additive member is all the rank needs
-    // from it: the key is written, and a reader that reaches the entry reads it (`store::agents::entry_rank`).
+    // THE MAP ROUND TRIP: `save` writes `core.sessionAgentOverrides` as a map keyed by agent id, and
+    // `restore_session_agents` decodes that map before trying the legacy Vec shape. The flattened rank
+    // and the raw instruction override therefore survive the restart; the member remains a definition
+    // member of the instruct roster, so its origin stays `definition`.
     assert_eq!(
         row["rank"],
-        json!("B"),
-        "a restored roster resolves the member to the harness descriptor's letter"
+        json!("C"),
+        "the restored binding keeps the rank written in its flattened extra map"
     );
     assert_eq!(
         row["origin"],
@@ -6284,9 +6379,8 @@ async fn a_session_agent_rank_is_durable_and_a_legacy_document_still_restores() 
     );
     assert_eq!(
         row["instruction_source"],
-        json!("catalogue"),
-        "the same gap, stated as the neighbour it costs: an instruction override a bind wrote in the SAME \
-         entry does not come back either, which is why the rank's absence here is not a rank bug"
+        json!("session"),
+        "the complete map entry also restores the session instruction override"
     );
 
     // HALF 2 - THE OLDER DOCUMENT. Every `rank` member is stripped from the bindings, which is the exact

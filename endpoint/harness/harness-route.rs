@@ -1,76 +1,87 @@
-//! Route bridge for the `/v1/harness` mount, discovered by `typecrate-services`.
+//! Route bridge for the generic and chat `/v1/harness` mounts.
 //!
-//! `packages/typecrate/services/build.rs` walks the repository root and compiles every
-//! `<stem>-route.rs` inside an `endpoint`/`endpoints` tree into the services crate as a
-//! module of its own (`build_support/mod.rs` "Route file contract"): this file is a route
-//! source because of its NAME and its directory, never because of its contents, and the
-//! generated `service_routes.rs` pulls it in with an absolute `#[path]`.
+//! The default listener keeps the original Harness root and environment. The chat groups declare
+//! port 5182 and select `<AppState.database_root>/chat`; both profiles call the same Rust dispatcher
+//! and WebSocket implementation. The chat groups also mount the existing `/v1/chat-assistant`
+//! facade on that listener, without creating a second generation engine.
 //!
-//! There is no harness logic in here. The whole `/v1/harness` REST + stream contract lives in
-//! the `typecrate-harness` crate (`packages/typecrate/harness/src/api/mod.rs`), which this file
-//! only addresses; `AppState::database_root` is handed over as the harness runtime root, so the
-//! services gateway and the standalone `typecrate-harness-server` serve the identical
-//! dispatcher. That crate must never depend back on services (no cycle), which is why the
-//! delegation goes one way, from the generated route module into the library.
-//!
-//! Two rules the registration below has to keep, both proven by
-//! `packages/typecrate/services/tests/harness_gateway.rs`:
-//!
-//! * the STATIC `/v1/harness/stream` must win over the `{*rest}` catch-all - matchit prefers a
-//!   static segment to a catch-all, so the WebSocket upgrade never reaches the JSON dispatcher
-//!   (which would answer its non-upgrade 400 instead of handing the socket over);
-//! * nothing here may shadow a services builtin (`/`, `/playground.css`, `/playground.js`,
-//!   `/v1/services/routes`), and no other path is mounted: the harness owns `/v1/harness` only.
-//!
-//! `ANY` rather than a verb list is deliberate and matches the standalone router
-//! (`packages/typecrate/harness/src/server.rs:53-62`): the harness dispatcher prints the 405
-//! sentence naming the allowed verbs of the route it matched, so axum must not answer the verb
-//! test itself - and the same is true of the WebSocket upgrade, which is a `GET` that axum would
-//! otherwise 405 before the harness sees its upgrade headers.
+//! The static `/v1/harness/stream` route must continue to win over `{*rest}` so the `harness.v1`
+//! upgrade reaches `api::handle_stream`. `ANY` is deliberate: the dispatcher and stream own their
+//! verb-specific 400/405 responses.
 
 use axum::extract::{Request, State};
 use axum::response::Response;
 
-/// `ANY /v1/harness` - the bootstrap document (`api::handle_request`, `api.ts:1292-1317`).
+/// `ANY /v1/harness` on the generic listener.
 pub async fn harness_root(
     State(state): State<crate::server::AppState>,
     request: Request,
 ) -> Response {
-    typecrate_harness::api::handle_request(state.database_root, request).await
+    typecrate_harness::api::handle_request(state.harness_runtime_root().into_path(), request).await
 }
 
-/// `ANY /v1/harness/stream` - the `harness.v1` WebSocket mount (`api::handle_stream`).
-///
-/// Verb-agnostic for the same reason as the two other handlers: `crate::stream::upgrade` owns the
-/// gate order (origin, capability, method, upgrade tokens, key, version, exact path) and prints its
-/// own refusals, so the router has to deliver every verb to it intact - a `GET`-only registration
-/// would answer a 405 before the harness ever saw the upgrade headers.
+/// `ANY /v1/harness/stream` on the generic listener.
 pub async fn harness_stream(
     State(state): State<crate::server::AppState>,
     request: Request,
 ) -> Response {
-    typecrate_harness::api::handle_stream(state.database_root, request).await
+    typecrate_harness::api::handle_stream(state.harness_runtime_root().into_path(), request).await
 }
 
-/// `ANY /v1/harness/{*rest}` - every other mount-relative resource, answered by the same
-/// dispatcher: its `Unknown API route: GET /v1/harness/...` 404 and its
-/// `Use GET for /v1/harness/...` 405 are part of the contract, and the catch-all's only job is to
-/// hand the request over untouched.
+/// `ANY /v1/harness/{*rest}` on the generic listener.
 pub async fn harness_api(
     State(state): State<crate::server::AppState>,
     request: Request,
 ) -> Response {
-    typecrate_harness::api::handle_request(state.database_root, request).await
+    typecrate_harness::api::handle_request(state.harness_runtime_root().into_path(), request).await
 }
 
-// The one place the three mounts are written: path first, `ANY` inside that path's handler
-// group. `ANY` has no `axum::routing::MethodFilter` constant, so the `service_routes!` macro
-// routes it through `axum::routing::any` and lists it as the literal `"ANY"`
-// (`packages/typecrate/services/src/server/metadata.rs`); the listing is still generated from
-// these same tokens, so it cannot disagree with the router. No group declares a port, so all
-// three mounts belong to the default listener - the harness owns `/v1/harness` on that one
-// listener, and a second listener would have to declare its own group here.
+/// Chat REST root on port 5182, using the isolated child root and chat-first provider settings.
+pub async fn chat_harness_root(
+    State(state): State<crate::server::AppState>,
+    request: Request,
+) -> Response {
+    typecrate_harness::server::handle_chat_request(state.chat_runtime_root(), request).await
+}
+
+/// Chat WebSocket upgrade on port 5182, sharing the chat root's cached runtime with REST.
+pub async fn chat_harness_stream(
+    State(state): State<crate::server::AppState>,
+    request: Request,
+) -> Response {
+    typecrate_harness::server::handle_chat_stream(state.chat_runtime_root(), request).await
+}
+
+/// Chat REST resources on port 5182, using the same isolated root as the other two mounts.
+pub async fn chat_harness_api(
+    State(state): State<crate::server::AppState>,
+    request: Request,
+) -> Response {
+    typecrate_harness::server::handle_chat_request(state.chat_runtime_root(), request).await
+}
+
+/// The existing public facade on the chat listener. Constructing the mount is pure identity work;
+/// `handle_request` answers early health before it resolves the chat runtime.
+pub async fn chat_assistant_facade(
+    State(state): State<crate::server::AppState>,
+    request: Request,
+) -> Response {
+    let mount = request
+        .extensions()
+        .get::<typecrate_harness::chat_assistant::ChatAssistantMount>()
+        .cloned()
+        .unwrap_or_else(|| {
+            typecrate_harness::chat_assistant::ChatAssistantMount::new(
+                state.chat_runtime_root(),
+                crate::server::CHAT_SERVICE_PORT,
+            )
+        });
+
+    typecrate_harness::chat_assistant::handle_request(&mount, request).await
+}
+
 crate::service_routes! {
+    // Generic listener: unchanged root and runtime independence.
     "/v1/harness" => {
         ANY: harness_root, "Underload harness service document";
     };
@@ -82,4 +93,30 @@ crate::service_routes! {
     "/v1/harness/{*rest}" => {
         ANY: harness_api, "Underload harness API resources";
     };
+
+    // Chat listener: the same three mounts, a distinct port and the child `chat` root.
+    "/v1/harness" => {
+        ANY: chat_harness_root, "Chat Harness service document on port 5182";
+    }, port: 5182;
+
+    "/v1/harness/stream" => {
+        ANY: chat_harness_stream, "Chat Harness realtime stream on port 5182 (harness.v1 WebSocket)";
+    }, port: 5182;
+
+    "/v1/harness/{*rest}" => {
+        ANY: chat_harness_api, "Chat Harness API resources on port 5182";
+    }, port: 5182;
+
+    // The public facade shares the chat listener and child root. Its early health arm does not
+    // resolve the store; data operations delegate through the same chat dispatcher as above.
+    "/v1/chat-assistant" => {
+        ANY: chat_assistant_facade, "Chat assistant service document on port 5182";
+    }, port: 5182;
+
+    "/v1/chat-assistant/{*rest}" => {
+        ANY: chat_assistant_facade, "Chat assistant API resources on port 5182";
+    }, port: 5182;
 }
+
+// Memory-root integration remains separate: A3's Store::open_memory work will replace the durable
+// root handle at the runtime/server boundary without changing these listener or facade mounts.

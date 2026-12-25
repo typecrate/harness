@@ -25,13 +25,13 @@
 //! is clamped at the same profile, so a fit that meets the target cannot then be refused.
 //!
 //! THE LIVE ARM'S SEAM (W4b, closed): [`crate::tools::browser::hosts::SessionBrowserHost`]
-//! implements [`BrowserHost::instance`] as the CALLING session's `BrowserRegistry::session` —
-//! the live page of a `browser-N` id — so the `browserId` arm captures end to end
-//! (`tests/browser_tools.rs`), and the no-session bucket answers the registry's own
-//! unknown-id sentence for an absent session.
+//! implements [`BrowserHost::instance`] as the CALLING session's primary
+//! `BrowserRegistry::session`. Dispatch also supplies that registry so an explicit stable `page`
+//! is resolved through `session_for_page`; the no-session bucket answers unknown-id sentences.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -47,13 +47,16 @@ use crate::tools::browser::capture::{
     DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, FILE_EXTENSIONS,
 };
 use crate::tools::browser::gate::{GatePosture, gate_page_url, normalize_page_url};
+use crate::tools::browser::instances::BrowserRegistry;
 use crate::tools::browser::{
-    BrowserSession, CaptureSpec, CapturedImage, ColorScheme, DocumentSize, EngineError,
-    OpenRequest, PageSource, SettleRequest, ViewportSpec, WaitUntil,
+    BrowserSession, CaptureSpec, CapturedImage, Clip, ColorScheme, DocumentSize, EngineError,
+    HostLauncher, InstanceLauncher, OpenRequest, PageSource, SettleRequest, ViewportSpec,
+    WaitUntil,
 };
 use crate::tools::fit::{
-    CaptureSink, band_geometry_matches, band_pixel_size, clamp_target, fit_labels_for_target,
-    fit_screenshot, read_image_dimensions,
+    CaptureSink, band_geometry_matches, band_pixel_size, clamp_target, default_fit_labels,
+    fit_labels_for_live, fit_labels_for_live_region_target, fit_labels_for_region_target,
+    fit_labels_for_target, fit_screenshot_best_effort, read_image_dimensions,
 };
 use crate::tools::result::{MAX_DOWNLOAD_ATTACHMENT_BYTES, TOOL_MEDIA_BRAND};
 
@@ -69,6 +72,9 @@ pub const MAX_SELECTOR_CHARS: usize = 512;
 pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 /// The settle-delay default (TS `DEFAULT_DELAY_MS`).
 pub const DEFAULT_DELAY_MS: u64 = 300;
+/// The largest region component accepted by the public schema. This is the browser family's
+/// viewport ceiling; a region is a crop of that current viewport, not a second document camera.
+pub const REGION_MAX_CSS_PIXELS: f64 = 4_096.0;
 
 // ---------------------------------------------------------------------------
 // The refusal sentences — TS-verbatim (`index.ts:225-323`, `:717-891`)
@@ -88,10 +94,13 @@ const FILE_EMPTY: &str =
     "screenshot \"file\" must be a path to a local .html, .htm, .xhtml, or .svg file.";
 const FILE_NUL: &str = "screenshot \"file\" must not contain a NUL character.";
 const VIEWPORT_SHAPE: &str = "screenshot \"viewport\" must be an object with \"width\", \"height\", and optional \"deviceScaleFactor\".";
+const REGION_SHAPE: &str = "screenshot \"region\" must be an object with finite \"x\", \"y\", \"width\", and \"height\" numbers.";
+const REGION_FULL_PAGE_CONFLICT: &str = "screenshot \"region\" and \"fullPage\": true are mutually exclusive; capture either the current viewport region or the full document.";
 const SELECTOR_EMPTY: &str = "screenshot \"waitForSelector\" must be a non-empty CSS selector.";
 const BROWSER_ID_SHAPE: &str = "screenshot \"browserId\" must be an instance id the browser tool reported, like \"browser-1\".";
 const VIEWPORT_WITH_INSTANCE: &str = "screenshot \"viewport\" is not accepted with \"browserId\"; the instance keeps the viewport `browser` action \"start\" opened it with.";
 const LOAD_ARGS_WITH_INSTANCE: &str = "screenshot \"waitUntil\" and \"colorScheme\" describe a page being loaded and are not accepted with \"browserId\"; the instance is already on its page.";
+const PAGE_WITH_ONE_SHOT: &str = "screenshot \"page\" is only accepted with \"browserId\"; a one-shot render has no live page id.";
 // The host seam the builders wire (the `task_host` pattern's sentence shape): a deployment
 // that configured the browser MUST reach one engine per run.
 const HOST_NONE: &str = "screenshot needs this deployment's browser host, and this run has none.";
@@ -319,6 +328,96 @@ impl CaptureSink for BandCapturer<'_> {
 }
 
 // ---------------------------------------------------------------------------
+// The viewport-region capturer
+// ---------------------------------------------------------------------------
+
+/// One open session bound to a CURRENT-VIEWPORT-relative crop. Unlike [`BandCapturer`], this
+/// sink never turns a rung into a document-relative band: every encoding rung keeps the caller's
+/// rectangle and asks Chromium for a non-full-page clipped capture. In particular it never calls
+/// `set_viewport` or `scroll_to`, so a region observation does not move the live page's camera.
+pub struct RegionCapturer<'a> {
+    session: &'a dyn BrowserSession,
+    /// CSS-pixel clip rectangle; `with_scroll_offset` has translated its origin to the document.
+    region: Clip,
+}
+
+impl<'a> RegionCapturer<'a> {
+    /// Bind one session and its viewport-relative region at the document origin. A fresh one-shot
+    /// page starts here; the live-arm integration supplies the current scroll offset explicitly.
+    #[must_use]
+    pub fn new(session: &'a dyn BrowserSession, region: Clip) -> Self {
+        Self::with_scroll_offset(session, region, 0.0, 0.0)
+    }
+
+    /// Bind a region after translating its viewport-relative origin into CDP's page-relative
+    /// clip coordinates. This is the browser-core seam: pass `window.scrollX/scrollY` here without
+    /// moving the page. The default [`RegionCapturer::new`] keeps the fresh-page case at zero.
+    #[must_use]
+    pub fn with_scroll_offset(
+        session: &'a dyn BrowserSession,
+        region: Clip,
+        scroll_x: f64,
+        scroll_y: f64,
+    ) -> Self {
+        Self {
+            session,
+            region: Clip {
+                x: region.x + scroll_x,
+                y: region.y + scroll_y,
+                width: region.width,
+                height: region.height,
+            },
+        }
+    }
+}
+
+impl CaptureSink for RegionCapturer<'_> {
+    fn capture(&self, spec: &CaptureSpec) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
+        // Copy the rung out of the borrow; only the owned rectangle and the session survive in
+        // the boxed future. The fitter supplies no band clip for a non-full-page request, and the
+        // region is authoritative even if a custom caller supplies one.
+        let kind = spec.kind;
+        let scale = spec.scale;
+        let quality = spec.quality;
+        let region = self.region;
+
+        async move {
+            // [`RegionCapturer::with_scroll_offset`] has already translated the viewport-relative
+            // rectangle into CDP's page-relative clip coordinates. `run_one_shot` and `run_live`
+            // supply the selected page's current origin once before the ladder. No fallback
+            // resize/scroll is allowed here: doing either would change the meaning of a
+            // current-viewport region.
+            self.session
+                .capture(&CaptureSpec {
+                    kind,
+                    scale,
+                    quality,
+                    clip: Some(region),
+                    full_page: false,
+                })
+                .await
+        }
+        .boxed()
+    }
+}
+
+/// Select the capture mechanics for one validated request without changing the fit ladder's
+/// public contract. Region requests stay in the single-image, non-full-page ladder branch.
+enum ScreenshotCapturer<'a> {
+    Band(BandCapturer<'a>),
+    Region(RegionCapturer<'a>),
+}
+
+impl CaptureSink for ScreenshotCapturer<'_> {
+    fn capture(&self, spec: &CaptureSpec) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
+        match self {
+            Self::Band(capturer) => capturer.capture(spec),
+            Self::Region(capturer) => capturer.capture(spec),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The media tail (media.ts:91-108)
 // ---------------------------------------------------------------------------
 
@@ -351,17 +450,23 @@ fn attachment_for(image: &CapturedImage, index: usize) -> HarnessAttachment {
 }
 
 // `toolMedia('', attachments)` (index.ts:942): the image IS the result — empty content, one
-// attachment per fitted image, and nothing else. The dispatch gate validates this envelope
-// against the download profile before the outcome may commit.
-fn media_envelope(images: &[CapturedImage]) -> Value {
-    json!({
+// attachment per fitted image, and nothing else. A target miss adds the sibling qualityReduced
+// marker; the dispatch gate still validates every attachment against the download profile.
+fn media_envelope(images: &[CapturedImage], quality_reduced: bool) -> Value {
+    let mut envelope = json!({
         TOOL_MEDIA_BRAND: images
             .iter()
             .enumerate()
             .map(|(index, image)| attachment_for(image, index))
             .collect::<Vec<HarnessAttachment>>(),
         "content": "",
-    })
+    });
+
+    if quality_reduced {
+        envelope["qualityReduced"] = json!(true);
+    }
+
+    envelope
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +613,59 @@ fn read_viewport(value: Option<&Value>) -> Result<ViewportSpec, String> {
     })
 }
 
+// `screenshot.region` is the browser-side counterpart of `userView.region`: four finite CSS-pixel
+// numbers, with non-negative origins and strictly positive extents. The schema repeats the same
+// bounds; this body read also covers direct callers that bypass catalogue validation.
+fn read_region(value: Option<&Value>) -> Result<Option<Clip>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+
+    let Some(object) = value.as_object() else {
+        return Err(REGION_SHAPE.to_owned());
+    };
+
+    for field in ["x", "y", "width", "height"] {
+        if !object.contains_key(field) {
+            return Err(REGION_SHAPE.to_owned());
+        }
+    }
+
+    let component = |field: &str, positive: bool| -> Result<f64, String> {
+        let sentence = || {
+            if positive {
+                format!(
+                    "screenshot \"region.{field}\" must be a finite number greater than 0 and at most {REGION_MAX_CSS_PIXELS}."
+                )
+            } else {
+                format!(
+                    "screenshot \"region.{field}\" must be a finite number between 0 and {REGION_MAX_CSS_PIXELS}."
+                )
+            }
+        };
+        let Some(parsed) = object.get(field).and_then(Value::as_f64) else {
+            return Err(sentence());
+        };
+
+        if !parsed.is_finite()
+            || parsed < 0.0
+            || parsed > REGION_MAX_CSS_PIXELS
+            || (positive && parsed <= 0.0)
+        {
+            return Err(sentence());
+        }
+
+        Ok(parsed)
+    };
+
+    Ok(Some(Clip {
+        x: component("x", false)?,
+        y: component("y", false)?,
+        width: component("width", true)?,
+        height: component("height", true)?,
+    }))
+}
+
 // The `browser-N` id grammar (TS `BROWSER_ID_EXPRESSION`): the prefix plus at least one
 // digit, nothing else.
 fn is_browser_id(value: &str) -> bool {
@@ -534,14 +692,19 @@ enum Parsed {
         wait_for_selector: Option<String>,
         delay_ms: u64,
         full_page: bool,
+        region: Option<Clip>,
         max_bytes: u64,
     },
-    /// The live `browserId` capture: the instance's own page, no navigation.
+    /// The live `browserId` capture: the instance's own page, no navigation. `timeout_ms` is the
+    /// single public deadline for this arm; it is not the instance's launch timeout.
     Live {
         id: String,
+        page: Option<String>,
+        timeout_ms: u64,
         wait_for_selector: Option<String>,
         delay_ms: u64,
         full_page: bool,
+        region: Option<Clip>,
         max_bytes: u64,
     },
 }
@@ -605,6 +768,10 @@ async fn parse(browser: &BrowserOptions, arguments: &Value, cwd: &Path) -> Resul
     let html = object.get("html");
     let file = object.get("file");
     let browser_id = object.get("browserId");
+    let page = crate::tools::surface::read_page_id("screenshot", object.get("page"))?;
+    if browser_id.is_none() && page.is_some() {
+        return Err(PAGE_WITH_ONE_SHOT.to_owned());
+    }
 
     let sources = source_count(object);
 
@@ -620,6 +787,14 @@ async fn parse(browser: &BrowserOptions, arguments: &Value, cwd: &Path) -> Resul
     // is refused even on the `browserId` arm (the argument is still read there).
     let viewport = read_viewport(object.get("viewport"))?;
     let full_page = read_boolean(object.get("fullPage"), "fullPage", false)?;
+    let region = read_region(object.get("region"))?;
+
+    // A region is always a crop of the CURRENT viewport. It must never silently become a
+    // full-document request when the caller also asks for `fullPage`.
+    if region.is_some() && full_page {
+        return Err(REGION_FULL_PAGE_CONFLICT.to_owned());
+    }
+
     let wait_until = read_enum(
         object.get("waitUntil"),
         "waitUntil",
@@ -688,9 +863,12 @@ async fn parse(browser: &BrowserOptions, arguments: &Value, cwd: &Path) -> Resul
 
         return Ok(Parsed::Live {
             id: id.to_owned(),
+            page,
+            timeout_ms,
             wait_for_selector,
             delay_ms,
             full_page,
+            region,
             max_bytes,
         });
     }
@@ -711,25 +889,34 @@ async fn parse(browser: &BrowserOptions, arguments: &Value, cwd: &Path) -> Resul
     };
 
     let source = if let Some(url) = url {
-        // `fetchableUrl` owns the SHAPE (absolute http(s), no userinfo, at most 2,048
-        // characters). Checked before the posture block: a pure argument mistake must not wait
-        // on a DNS lookup, and must not be masked by a posture refusal of the same URL
-        // (TS `:801-831`).
         let raw = url.as_str().ok_or(URL_INVALID)?;
-        let normalized = normalize_page_url(raw).ok_or(URL_INVALID)?;
+        // A file URL is a local source, not an HTTP URL to be weakened through the generic
+        // gate. Normalize it first so `PageSource::File` carries the directory grant.
+        let file_path = crate::tools::browser_tool::file_url_path(raw);
+        let normalized = if file_path.is_some() {
+            None
+        } else {
+            // `fetchableUrl` owns the HTTP(S) SHAPE (absolute, no userinfo, at most 2,048
+            // characters). Invalid file URLs and HTTP credentials take this same refusal.
+            Some(normalize_page_url(raw).ok_or(URL_INVALID)?)
+        };
 
         if object.contains_key("baseUrl") {
             return Err(BASEURL_WITH_URL.to_owned());
         }
 
-        // §6, applied to the TOP-LEVEL url before a browser is paid for: Chromium reports a
-        // blocked navigation as `net::ERR_FAILED`, which names neither the rule nor the
-        // `allowedHosts` escape hatch — the engine's gate owns the sentences (TS `:833-855`).
-        PageSource::Url(
-            gate_page_url(&normalized, "screenshot", &posture)
-                .await
-                .map_err(|error| error.0)?,
-        )
+        match (file_path, normalized) {
+            (Some(path), _) => PageSource::File(read_local_file_source(&path, cwd)?),
+            (None, Some(normalized)) => {
+                // §6 still applies to every HTTP(S) top-level URL before a browser is paid for.
+                PageSource::Url(
+                    gate_page_url(&normalized, "screenshot", &posture)
+                        .await
+                        .map_err(|error| error.0)?,
+                )
+            }
+            (None, None) => return Err(URL_INVALID.to_owned()),
+        }
     } else if let Some(html) = html {
         // No size cap on raw HTML (§6): it is trusted host input at the same level as `read`,
         // and a document the host already holds in memory is not an amplification.
@@ -773,6 +960,7 @@ async fn parse(browser: &BrowserOptions, arguments: &Value, cwd: &Path) -> Resul
         wait_for_selector,
         delay_ms,
         full_page,
+        region,
         max_bytes,
     })
 }
@@ -790,6 +978,7 @@ async fn run_one_shot(
     wait_for_selector: Option<String>,
     delay_ms: u64,
     full_page: bool,
+    region: Option<Clip>,
     max_bytes: u64,
 ) -> Result<Value, String> {
     let Some(host) = host else {
@@ -836,29 +1025,58 @@ async fn run_one_shot(
             }
         };
 
-        // §7's target formula, clamped against the media profile the attachment is validated
-        // against, and the target-specific labels (R6): a lower effective target says
-        // `maxBytes` and its number, a target clamped UP to the profile keeps the
-        // attachment-limit wording.
+        // §7's target formula is clamped against the hard media profile. A lower target is a
+        // preference, not a reason to discard every valid encoding; the profile labels remain
+        // separate for the case where no attachment can be emitted at all.
         let target = clamp_target(max_bytes, browser.max_bytes, MAX_DOWNLOAD_ATTACHMENT_BYTES);
-        let labels = fit_labels_for_target(target, MAX_DOWNLOAD_ATTACHMENT_BYTES);
-        let sink = BandCapturer::new(
-            session.as_ref(),
-            viewport,
-            full_page,
-            labels.fit_failure.clone(),
-        );
-        let fitted = fit_screenshot(
+        let region_requested = region.is_some();
+        let labels = if region_requested {
+            fit_labels_for_region_target(target, MAX_DOWNLOAD_ATTACHMENT_BYTES)
+        } else {
+            fit_labels_for_target(target, MAX_DOWNLOAD_ATTACHMENT_BYTES)
+        };
+        let profile_labels = if region_requested {
+            // A zero target selects the hard-profile sentence, not the per-call target remedy.
+            fit_labels_for_region_target(0, MAX_DOWNLOAD_ATTACHMENT_BYTES)
+        } else {
+            default_fit_labels()
+        };
+        // A region uses the clipped, non-scrolling sink; ordinary captures retain the document
+        // band/fallback mechanics. Both sinks speak the same `CaptureSink` ladder contract.
+        let sink = match region {
+            Some(region) => {
+                // Read the selected page's origin once, after settlement and immediately before
+                // the first clipped rung. The default trait implementation keeps legacy sessions
+                // at zero; Chromium reads the actual main-frame offset without moving the page.
+                let (scroll_x, scroll_y) =
+                    session.scroll_offset().await.map_err(|error| error.0)?;
+                ScreenshotCapturer::Region(RegionCapturer::with_scroll_offset(
+                    session.as_ref(),
+                    region,
+                    scroll_x,
+                    scroll_y,
+                ))
+            }
+            None => ScreenshotCapturer::Band(BandCapturer::new(
+                session.as_ref(),
+                viewport,
+                full_page,
+                profile_labels.fit_failure.clone(),
+            )),
+        };
+        let fitted = fit_screenshot_best_effort(
             &sink,
             target,
+            MAX_DOWNLOAD_ATTACHMENT_BYTES,
             measured.width,
             measured.height,
             full_page,
             &labels,
+            &profile_labels,
         )
         .await?;
 
-        Ok(media_envelope(&fitted.images))
+        Ok(media_envelope(&fitted.images, fitted.quality_reduced))
     }
     .await;
 
@@ -870,29 +1088,51 @@ async fn run_one_shot(
 /// The live `browserId` capture (TS `instances.ts:773-815` + `index.ts:637-682`): the SAME
 /// settle/ladder/media code on the instance's own page. The page is the one the instance is
 /// already showing — that is the entire point of the argument — so nothing navigates and
-/// nothing closes. TS hands `timeoutMs` to the instance's settle/capture; this port's
-/// [`SettleRequest`] carries no timeout (the session bounds its own waits), so the argument
-/// is validated by the shared reads and otherwise spent by the engine.
-async fn run_live(
+/// nothing closes. The outer [`run_live`] deadline supplies the public per-call `timeoutMs`;
+/// the instance handle's launch timeout remains a separate launch concern.
+#[allow(clippy::too_many_arguments)]
+async fn run_live_inner<L: InstanceLauncher>(
     host: Option<&Arc<dyn BrowserHost>>,
+    registry: Option<&BrowserRegistry<L>>,
     browser: &BrowserOptions,
     id: &str,
+    page: Option<&str>,
     wait_for_selector: Option<String>,
     delay_ms: u64,
     full_page: bool,
+    region: Option<Clip>,
     max_bytes: u64,
 ) -> Result<Value, String> {
-    let Some(host) = host else {
-        return Err(HOST_NONE.to_owned());
-    };
-
     // The registry's own unknown-id sentence (TS `requireEntry(input.id, 'screenshot')`):
     // an id this harness never issued is a FAILURE, never a fall-through to the one-shot
     // path, which would render a different page and report it as if it were the instance.
-    let Some(session) = host.instance(id) else {
-        return Err(format!(
-            "screenshot has no live instance \"{id}\"; action \"start\" opens one, action \"list\" reports the live ids."
-        ));
+    // An explicit page is resolved ONLY through the core `session_for_page` adapter in this
+    // live-capture path; one-shot captures never consult it.
+    let session = if let Some(page_id) = page {
+        let registry = registry.ok_or_else(|| {
+            "screenshot page selection requires the calling session's browser registry.".to_string()
+        })?;
+        if registry.session(id).is_none() {
+            return Err(format!(
+                "screenshot has no live instance \"{id}\"; action \"start\" opens one, action \"list\" reports the live ids."
+            ));
+        }
+        registry
+            .session_for_page(id, page_id)
+            .await
+            .map_err(|error| error.0)?
+    } else {
+        host.and_then(|host| host.instance(id))
+            .or_else(|| registry.and_then(|registry| registry.session(id)))
+            .ok_or_else(|| {
+                if host.is_none() && registry.is_none() {
+                    HOST_NONE.to_owned()
+                } else {
+                    format!(
+                        "screenshot has no live instance \"{id}\"; action \"start\" opens one, action \"list\" reports the live ids."
+                    )
+                }
+            })?
     };
 
     session
@@ -903,40 +1143,97 @@ async fn run_live(
         .await
         .map_err(|error| error.0)?;
 
-    // The box a viewport capture runs against. TS reads the INSTANCE's stored viewport
-    // (`entry.viewport`); the registry does not expose one and neither does the session
-    // seam, so the deployment default stands in — it only feeds the tile planner's width/height
-    // on a tall or escalated `fullPage` capture, and the reported gap is W3's follow-up.
+    // Read the selected page's actual emulated geometry. This keeps band fallback restoration
+    // truthful after `browser action \"resize\"`; region and fit ladder mechanics are unchanged.
+    let viewport = session.current_viewport().await.map_err(|error| error.0)?;
     let measured = if full_page {
         session.measure().await.map_err(|error| error.0)?
     } else {
         DocumentSize {
-            width: u64::from(DEFAULT_VIEWPORT_WIDTH),
-            height: u64::from(DEFAULT_VIEWPORT_HEIGHT),
+            width: u64::from(viewport.width),
+            height: u64::from(viewport.height),
         }
     };
 
     let target = clamp_target(max_bytes, browser.max_bytes, MAX_DOWNLOAD_ATTACHMENT_BYTES);
-    let labels = fit_labels_for_target(target, MAX_DOWNLOAD_ATTACHMENT_BYTES);
-    let sink = BandCapturer::new(
-        session.as_ref(),
-        ViewportSpec::default(),
-        full_page,
-        labels.fit_failure.clone(),
-    );
-    let fitted = fit_screenshot(
+    // `browserId` forbids `viewport` in this call. The live labels name fullPage, maxBytes,
+    // and the kill/restart lifecycle instead of recommending an argument this call rejects.
+    let labels = if region.is_some() {
+        fit_labels_for_live_region_target(target, MAX_DOWNLOAD_ATTACHMENT_BYTES)
+    } else {
+        fit_labels_for_live(target, MAX_DOWNLOAD_ATTACHMENT_BYTES)
+    };
+    let sink = match region {
+        Some(region) => {
+            // The live session is the selected page: read its main-frame origin once, after
+            // settlement and immediately before the first clipped rung. No scroll mutation or
+            // fallback resize is permitted; the trait's zero default serves legacy handles.
+            let (scroll_x, scroll_y) = session.scroll_offset().await.map_err(|error| error.0)?;
+            ScreenshotCapturer::Region(RegionCapturer::with_scroll_offset(
+                session.as_ref(),
+                region,
+                scroll_x,
+                scroll_y,
+            ))
+        }
+        None => ScreenshotCapturer::Band(BandCapturer::new(
+            session.as_ref(),
+            viewport,
+            full_page,
+            labels.fit_failure.clone(),
+        )),
+    };
+    let fitted = fit_screenshot_best_effort(
         &sink,
         target,
+        MAX_DOWNLOAD_ATTACHMENT_BYTES,
         measured.width,
         measured.height,
         full_page,
+        &labels,
         &labels,
     )
     .await?;
 
     // The image IS the result — no summary, no url, no title (the live page's url and title
     // are the `browser` tool's to report, through action "list").
-    Ok(media_envelope(&fitted.images))
+    Ok(media_envelope(&fitted.images, fitted.quality_reduced))
+}
+
+/// Run the complete live settle/measure/fit/capture/report path under ONE public per-call
+/// deadline. The instance handle's launch timeout remains separate; no second default 30 s stage
+/// is introduced, and dropping the inner future on expiry bounds the underlying capture directly.
+#[allow(clippy::too_many_arguments)]
+async fn run_live<L: InstanceLauncher>(
+    host: Option<&Arc<dyn BrowserHost>>,
+    registry: Option<&BrowserRegistry<L>>,
+    browser: &BrowserOptions,
+    id: &str,
+    page: Option<&str>,
+    timeout_ms: u64,
+    wait_for_selector: Option<String>,
+    delay_ms: u64,
+    full_page: bool,
+    region: Option<Clip>,
+    max_bytes: u64,
+) -> Result<Value, String> {
+    tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        run_live_inner(
+            host,
+            registry,
+            browser,
+            id,
+            page,
+            wait_for_selector,
+            delay_ms,
+            full_page,
+            region,
+            max_bytes,
+        ),
+    )
+    .await
+    .map_err(|_| format!("screenshot of {id} timed out after {timeout_ms} ms."))?
 }
 
 /// The tool body: parse, then run the resolved arm inside the call's cancellation bound (the
@@ -946,8 +1243,9 @@ async fn run_live(
 ///
 /// The refusal or engine sentence the model reads (TS `HarnessError`'s role); the dispatch
 /// turns it into `Tool "screenshot" failed: <message>`.
-pub async fn capture(
+async fn capture_inner<L: InstanceLauncher>(
     host: Option<&Arc<dyn BrowserHost>>,
+    registry: Option<&BrowserRegistry<L>>,
     browser: &BrowserOptions,
     arguments: &Value,
     cwd: &Path,
@@ -958,14 +1256,17 @@ pub async fn capture(
     match parsed {
         Parsed::Live {
             id,
+            page,
+            timeout_ms,
             wait_for_selector,
             delay_ms,
             full_page,
+            region,
             max_bytes,
         } => tokio::select! {
             biased;
             () = signal.cancelled() => Err(format!("screenshot of {id} was cancelled.")),
-            outcome = run_live(host, browser, &id, wait_for_selector, delay_ms, full_page, max_bytes) => outcome,
+            outcome = run_live(host, registry, browser, &id, page.as_deref(), timeout_ms, wait_for_selector, delay_ms, full_page, region, max_bytes) => outcome,
         },
         Parsed::OneShot {
             source,
@@ -976,11 +1277,37 @@ pub async fn capture(
             wait_for_selector,
             delay_ms,
             full_page,
+            region,
             max_bytes,
         } => tokio::select! {
             biased;
             () = signal.cancelled() => Err(CANCELLED.to_owned()),
-            outcome = run_one_shot(host, browser, source, viewport, wait_until, color_scheme, timeout_ms, wait_for_selector, delay_ms, full_page, max_bytes) => outcome,
+            outcome = run_one_shot(host, browser, source, viewport, wait_until, color_scheme, timeout_ms, wait_for_selector, delay_ms, full_page, region, max_bytes) => outcome,
         },
     }
+}
+
+/// The original screenshot door. It retains the host-only live path for callers that do not have
+/// a session registry; dispatch uses [`capture_with_registry`] when it can select a stable page.
+pub async fn capture(
+    host: Option<&Arc<dyn BrowserHost>>,
+    browser: &BrowserOptions,
+    arguments: &Value,
+    cwd: &Path,
+    signal: &CancellationToken,
+) -> Result<Value, String> {
+    capture_inner::<HostLauncher>(host, None, browser, arguments, cwd, signal).await
+}
+
+/// The dispatch-shaped screenshot door. The registry is used only by the live `browserId` arm;
+/// one-shot rendering continues through [`BrowserHost::open`] exactly as before.
+pub async fn capture_with_registry<L: InstanceLauncher>(
+    host: Option<&Arc<dyn BrowserHost>>,
+    registry: Option<&BrowserRegistry<L>>,
+    browser: &BrowserOptions,
+    arguments: &Value,
+    cwd: &Path,
+    signal: &CancellationToken,
+) -> Result<Value, String> {
+    capture_inner(host, registry, browser, arguments, cwd, signal).await
 }

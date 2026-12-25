@@ -545,6 +545,9 @@ pub struct StoreActionHost {
     turn_id: String,
     thread_id: Option<String>,
     agent: String,
+    /// Runtime admission epoch; `None` is the bare test host, while store-built runs pin it so a
+    /// same-id session recreate cannot accept this host's late writes.
+    epoch: Option<u64>,
 }
 
 impl std::fmt::Debug for StoreActionHost {
@@ -581,7 +584,24 @@ impl StoreActionHost {
             turn_id: turn_id.to_owned(),
             thread_id: thread_id.map(str::to_owned),
             agent: agent.to_owned(),
+            epoch: None,
         }
+    }
+
+    /// Store-built run host with the admission epoch captured by `build_input`.
+    #[must_use]
+    pub(crate) fn new_for_epoch(
+        inner: Arc<Mutex<StoreInner>>,
+        hub: Arc<crate::events::EventHub>,
+        session_id: &str,
+        turn_id: &str,
+        thread_id: Option<&str>,
+        agent: &str,
+        epoch: u64,
+    ) -> Self {
+        let mut host = Self::new(inner, hub, session_id, turn_id, thread_id, agent);
+        host.epoch = Some(epoch);
+        host
     }
 
     pub fn session_id(&self) -> &str {
@@ -617,6 +637,7 @@ impl ActionHost for StoreActionHost {
         let turn_id = self.turn_id.clone();
         let thread_id = self.thread_id.clone();
         let agent = self.agent.clone();
+        let epoch = self.epoch;
 
         Box::pin(async move {
             // The runtime's parser is the authority on the SHAPE; a malformed question is a tool
@@ -633,6 +654,11 @@ impl ActionHost for StoreActionHost {
                 let mut guard = inner
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if epoch.is_some_and(|wanted| {
+                    crate::store::turns::current_session_epoch(&session_id) != Some(wanted)
+                }) {
+                    return Err("This session is no longer running.".to_owned());
+                }
                 let Some(state) = guard.sessions.get_mut(&session_id) else {
                     return Err("This session is no longer running.".to_owned());
                 };
@@ -757,6 +783,12 @@ impl ActionHost for StoreActionHost {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if self.epoch.is_some_and(|wanted| {
+            crate::store::turns::current_session_epoch(&self.session_id) != Some(wanted)
+        }) {
+            return false;
+        }
 
         guard.sessions.get(&self.session_id).is_some_and(|state| {
             state

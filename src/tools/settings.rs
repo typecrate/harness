@@ -55,9 +55,9 @@ struct ToolSwitchState {
 ///
 /// The mutex is a leaf: no caller holds it while taking the store lock or any host lock, so the
 /// documented `host -> store` order cannot invert through this module.
-static TOOL_SWITCHES: OnceLock<Mutex<BTreeMap<PathBuf, ToolSwitchState>>> = OnceLock::new();
+static TOOL_SWITCHES: OnceLock<Mutex<BTreeMap<(bool, PathBuf), ToolSwitchState>>> = OnceLock::new();
 
-fn tool_switches() -> &'static Mutex<BTreeMap<PathBuf, ToolSwitchState>> {
+fn tool_switches() -> &'static Mutex<BTreeMap<(bool, PathBuf), ToolSwitchState>> {
     TOOL_SWITCHES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -85,42 +85,72 @@ fn read_disabled_names(root: &Path) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-/// Runs `read` under the table lock, seeding this root from its document on first use.
-fn with_state<T>(root: &Path, read: impl FnOnce(&mut ToolSwitchState) -> T) -> T {
+/// Runs `read` under the table lock. Durable roots seed from `state.json`; memory roots start with
+/// an empty switch set and never call the persistence reader. The boolean is part of the key so a
+/// durable path and a memory naming hint with the same text cannot share switch state.
+fn with_state<T>(root: &Path, memory: bool, read: impl FnOnce(&mut ToolSwitchState) -> T) -> T {
+    // Keep the memory registration alive until the table guard is released. Its Drop prunes this
+    // table, so holding it here also makes concurrent eviction safe.
+    let _memory_root = memory.then(|| crate::runtime::RuntimeRoot::from_path(root));
     let mut table = tool_switches()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let state = table.entry(root.to_path_buf()).or_default();
+    let key = if memory {
+        crate::package_root::normalize_lexically(root)
+    } else {
+        root.to_path_buf()
+    };
+    let state = table.entry((memory, key)).or_default();
 
     if !state.seeded {
-        state.disabled = read_disabled_names(root);
+        state.disabled = if memory {
+            BTreeSet::new()
+        } else {
+            read_disabled_names(root)
+        };
         state.seeded = true;
     }
 
     read(state)
 }
 
+/// Path-only API adapters recover the root's memory representation from the runtime registry.
+fn is_memory_root(root: &Path) -> bool {
+    crate::runtime::RuntimeRoot::from_path(root).is_memory()
+}
+
+/// Prunes only the memory switch entry. A durable entry at the same naming hint is untouched.
+pub(crate) fn evict_memory(root: &Path) {
+    let key = crate::package_root::normalize_lexically(root);
+    tool_switches()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&(true, key));
+}
+
+fn enabled_for(root: &Path, name: &str, memory: bool) -> bool {
+    with_state(root, memory, |state| !state.disabled.contains(name))
+}
+
 /// Whether one tool is enabled for EVERY session on this deployment
 /// (`toolEnablementOf(name)`, `tool-settings.ts` "everything is enabled unless it is listed").
 #[must_use]
 pub fn enabled(root: &Path, name: &str) -> bool {
-    with_state(root, |state| !state.disabled.contains(name))
+    enabled_for(root, name, is_memory_root(root))
+}
+
+fn revision_for(root: &Path, memory: bool) -> u64 {
+    with_state(root, memory, |state| state.revision)
 }
 
 /// The counter one `PATCH {root}/tools/{id}` answers with (`toolSettings.revision()`).
 #[must_use]
 pub fn revision(root: &Path) -> u64 {
-    with_state(root, |state| state.revision)
+    revision_for(root, is_memory_root(root))
 }
 
-/// Applies one switch to the LIVE value and answers the sorted deny list plus the new revision.
-///
-/// The caller owns durability: the route writes the document under the store lock AFTER this call,
-/// because a failed write must not roll the live value back (`api.ts:2224-2227`: "the sessions
-/// already honour it and a rollback would claim a failure the running conversations did not have").
-#[must_use]
-pub fn set_enabled(root: &Path, name: &str, enabled: bool) -> (Vec<String>, u64) {
-    with_state(root, |state| {
+fn set_enabled_for(root: &Path, name: &str, enabled: bool, memory: bool) -> (Vec<String>, u64) {
+    with_state(root, memory, |state| {
         if enabled {
             state.disabled.remove(name);
         } else {
@@ -134,10 +164,26 @@ pub fn set_enabled(root: &Path, name: &str, enabled: bool) -> (Vec<String>, u64)
     })
 }
 
+/// Applies one switch to the LIVE value and answers the sorted deny list plus the new revision.
+///
+/// The caller owns durability: the route writes the document under the store lock AFTER this call,
+/// because a failed write must not roll the live value back (`api.ts:2224-2227`: "the sessions
+/// already honour it and a rollback would claim a failure the running conversations did not have").
+#[must_use]
+pub fn set_enabled(root: &Path, name: &str, enabled: bool) -> (Vec<String>, u64) {
+    set_enabled_for(root, name, enabled, is_memory_root(root))
+}
+
+fn disabled_for(root: &Path, memory: bool) -> Vec<String> {
+    with_state(root, memory, |state| {
+        state.disabled.iter().cloned().collect()
+    })
+}
+
 /// The sorted deny list in force for one root, seeded from the document on first use.
 #[must_use]
 pub fn disabled(root: &Path) -> Vec<String> {
-    with_state(root, |state| state.disabled.iter().cloned().collect())
+    disabled_for(root, is_memory_root(root))
 }
 
 /// A deployment switch handle, carried by [`crate::tools::Options`] so the registry can answer
@@ -150,6 +196,8 @@ pub fn disabled(root: &Path) -> Vec<String> {
 #[derive(Clone, Debug, Default)]
 pub struct ToolSettings {
     root: Option<PathBuf>,
+    /// `false` for the durable path-backed handle, `true` for an explicitly memory-only handle.
+    memory: bool,
 }
 
 impl ToolSettings {
@@ -159,25 +207,43 @@ impl ToolSettings {
     pub fn at(root: impl Into<PathBuf>) -> Self {
         Self {
             root: Some(root.into()),
+            memory: false,
+        }
+    }
+
+    /// The handle for an independent memory runtime. The path is only a cache/naming hint: reads
+    /// start empty and never touch `state.json`, while writes remain live for this runtime only.
+    #[must_use]
+    pub(crate) fn memory(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: Some(root.into()),
+            memory: true,
         }
     }
 
     /// Whether this deployment may reach one tool. A handle with no root allows everything.
     #[must_use]
     pub fn enabled(&self, name: &str) -> bool {
-        self.root.as_deref().is_none_or(|root| enabled(root, name))
+        self.root
+            .as_deref()
+            .is_none_or(|root| enabled_for(root, name, self.memory))
     }
 
     /// The settings-store counter, or `0` for a handle with no root.
     #[must_use]
     pub fn revision(&self) -> u64 {
-        self.root.as_deref().map_or(0, revision)
+        self.root
+            .as_deref()
+            .map_or(0, |root| revision_for(root, self.memory))
     }
 
     /// The sorted deny list, empty for a handle with no root.
     #[must_use]
     pub fn disabled(&self) -> Vec<String> {
-        self.root.as_deref().map(disabled).unwrap_or_default()
+        self.root
+            .as_deref()
+            .map(|root| disabled_for(root, self.memory))
+            .unwrap_or_default()
     }
 
     /// Applies one switch and answers `(sorted deny list, revision)`.
@@ -201,7 +267,7 @@ impl ToolSettings {
             return Err("This deployment has no tool-settings store.".to_owned());
         };
 
-        Ok(set_enabled(root, trimmed, enabled))
+        Ok(set_enabled_for(root, trimmed, enabled, self.memory))
     }
 }
 

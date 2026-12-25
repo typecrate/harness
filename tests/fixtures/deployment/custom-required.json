@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "include_shipped": false,
+  "required_presets": ["chat", " pure "],
+  "presets": [
+    {
+      "name": "pure",
+      "title": "Pure required",
+      "entry": "instruct",
+      "ranks": { "instruct": "A" },
+      "agents": ["instruct"],
+      "tools": [],
+      "native": true
+    }
+  ],
+  "plugins": []
+}

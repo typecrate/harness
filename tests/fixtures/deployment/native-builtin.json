@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "include_shipped": false,
+  "required_presets": ["general"],
+  "presets": [
+    {
+      "name": "general",
+      "title": "general",
+      "entry": "instruct",
+      "ranks": { "instruct": "A" },
+      "agents": ["instruct"],
+      "tools": [],
+      "builtin": true,
+      "editable": true,
+      "native": true,
+      "nativeBuiltin": true
+    }
+  ],
+  "plugins": []
+}

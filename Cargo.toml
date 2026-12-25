@@ -58,6 +58,11 @@ path = "src/lib.rs"
 name = "typecrate-harness-server"
 path = "src/bin/server.rs"
 
+# `src/bin/chat-server.rs` is intentionally left to Cargo's existing auto-discovery policy:
+# its file stem is the `chat-server` binary name. A second explicit `[[bin]]` with that same name
+# would duplicate the auto-discovered target; the generic `typecrate-harness-server` target above
+# remains explicit and keeps its 5181 default.
+
 [dependencies]
 # The canonical `/v1/harness` mount: JSON bodies, query strings (limit/cursor/filters)
 # and the WebSocket upgrade at `/v1/harness/stream` (the TS package speaks SSE on the
@@ -160,8 +165,9 @@ chromiumoxide = "0.9"
 
 [dev-dependencies]
 # tests/ drive the hub and (later) the listener on a real runtime; `full` keeps the
-# integration tests from needing per-test feature plumbing.
-tokio = { version = "1", features = ["full"] }
+# integration tests from needing per-test feature plumbing. `test-util` is narrowly enabled for
+# the deterministic paused-clock interaction deadline tests; production keeps the original list.
+tokio = { version = "1", features = ["full", "test-util"] }
 # The services graph enables this through typecrate-comfy. Enable it for the
 # chromiumoxide regression tests too, so they exercise the same feature unification.
 serde_json = { version = "1", features = ["arbitrary_precision"] }

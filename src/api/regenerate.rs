@@ -29,8 +29,8 @@
 //!   * the worker-lane 409 (`store.workerExecution`) has no carrier here - this build REFUSES a
 //!     worker deployment at boot (`runtime::validate_supported_execution`), so the guard could
 //!     never fire;
-//!   * the preview shaper (`store.previewTranscriptFor`) is the IDENTITY here: no preset report
-//!     member exists in this crate, so the transcript passes through unshaped;
+//!   * the preview shaper is the store's LIVE chat-preload policy, invoked once before
+//!     `preview_turn_input`; a `Stop` becomes the terminal `preload-unavailable` frame;
 //!   * the transcript guard is TWO counters, not three: the hub `transcript` counter (TS's
 //!     `expectedRevision`) and the record's `transcriptRevision` (this port's carrier of the
 //!     in-memory GENERATION). TS's third guard - the canonical digest - catches writes that bypass
@@ -575,8 +575,36 @@ pub async fn post_thread_regenerate(ctx: &mut Ctx) -> Result<SseStream, ApiError
             }
         }
 
-        // THE PREVIEW SHAPER: the identity here (the crate has no preset report member), so the
-        // prefix passes through unshaped - TS's `{ stop }` refusal channel has no producer.
+        if task_cancel.is_cancelled() {
+            return;
+        }
+
+        // THE PREVIEW SHAPER runs once, before the history-free preview input is built. A stop is
+        // a terminal SSE refusal (the headers are already out) and never reaches the provider.
+        let prefix = match crate::store::Store::shape_preview_transcript_for_agent(
+            &store,
+            &session_id,
+            &agent,
+            &prefix,
+        ) {
+            crate::plugin::ChatPreloadPreviewResult::Transcript(prefix) => prefix,
+            crate::plugin::ChatPreloadPreviewResult::Stop(reason) => {
+                if !task_cancel.is_cancelled() {
+                    let _ = frames_tx.send(
+                        serde_json::to_value(contract::RegenerateStreamFrame::Error {
+                            error: contract::StreamErrorPayload {
+                                message: reason,
+                                code: Some("preload-unavailable".to_owned()),
+                            },
+                        })
+                        .unwrap_or(Value::Null),
+                    );
+                }
+
+                return;
+            }
+        };
+
         let input = {
             let inner = store.lock();
 

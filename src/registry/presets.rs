@@ -25,15 +25,12 @@
 //! upstream deleted them (`presets.ts:20-35`), and a card a user can pick has to be a configuration
 //! that actually runs a model on the shared toolbox.
 //!
-//! TWO CARDS NAME AGENTS THIS PORT DOES NOT SHIP
-//! ---------------------------------------------
+//! THE PROFILE CATALOGUE IS COMPLETE
+//! --------------------------------
 //! `general` and `debugger` are trusted profiles in the TypeScript catalogue
-//! (`src/agents/index.ts`) and this crate ships six profiles (`src/agents/profiles.rs`), so three of
-//! the eight cards (`general`, `chat`, and every delegating roster) name ids outside this build's
-//! agent catalogue. Nothing breaks - a shipped preset is DATA, and only a `POST /harnesses` roster is
-//! validated against the catalogue - but an instruction-summary row for such a member reports the
-//! `catalogue` source with 0 chars, and `debugger`/`general` cannot be SELECTED by a created harness
-//! until the agent catalogue catches up. That gap is reported, not papered over here.
+//! (`src/agents/index.ts`) and this crate ships all eight profiles (`src/agents/profiles.rs`). Every
+//! shipped card therefore names an identity this build can select, including the required `chat`
+//! card, whose public name differs from its sole `instruct` member.
 
 use std::collections::BTreeMap;
 
@@ -82,6 +79,32 @@ pub const SPECIALIST_AGENT_NAMES: [&str; 7] = [
 /// `summarizer` stays in every built-in team so the `textSummarize` delegated path keeps working in
 /// the real presets (`presets.ts:156-158`; it condenses locally when absent).
 pub const SUMMARIZER_AGENT_NAME: &str = "summarizer";
+
+/// The single member and exact system prompt of the deployment's required `chat` card
+/// (`packages/underload/chat/src/server/presets.ts`: `CHAT_AGENT_NAME` / `CHAT_SYSTEM_PROMPT`).
+/// The card reuses the trusted profile so global instruction and model overrides still resolve.
+pub const CHAT_AGENT_NAME: &str = "instruct";
+
+/// The chat policy is ONE space-joined sentence block, byte-for-byte equal to the TypeScript
+/// `CHAT_SYSTEM_PROMPT` array's `.join(' ')` result. It is stored as the card's harness instruction
+/// override, so the default profile guideline block is not appended to it.
+pub const CHAT_SYSTEM_PROMPT: &str = concat!(
+    "You are a helpful assistant in a one-on-one chat.",
+    " Answer the user directly and concisely, in the language they wrote in.",
+    " When a request is ambiguous, state the reading you are taking rather than asking a follow-up for every detail.",
+    " Never invent a fact you cannot support, and say plainly when you do not know."
+);
+
+/// Presets this deployment cannot delete and cannot lose to a stale durable tombstone
+/// (`createChatHarnessRegistry({ requiredPresets: ['chat'] })`). Other built-ins keep the ordinary
+/// delete/tombstone policy.
+pub const REQUIRED_PRESET_NAMES: [&str; 1] = ["chat"];
+
+/// Whether `name` is required by this deployment (`registry.ts` `required.has(name)`).
+#[must_use]
+pub fn is_required_preset(name: &str) -> bool {
+    REQUIRED_PRESET_NAMES.contains(&name)
+}
 
 /// The Rank letters the shipped cards use, named once so a rank map reads as a decision rather than
 /// a letter (`presets.ts:168`): `ENTRY_RANK` is the card's own agent, `TEAM_RANK` everyone it may hand
@@ -261,6 +284,29 @@ fn live_preset(
     }
 }
 
+/// The required tool-less chat card (`packages/underload/chat/src/server/presets.ts`).
+///
+/// `live_preset` supplies the ordinary empty override maps; this card's one exception is the exact
+/// chat policy stored for its sole `instruct` member. The empty `tools` and `environment_tools`
+/// lists remain deliberate: only the harness-owned core rows can exist on this card.
+#[must_use]
+fn chat_preset() -> HarnessDescriptor {
+    let mut preset = live_preset(
+        "chat",
+        "Chat",
+        "A single answer with no toolbox: the Instruct profile on an empty catalogue (no file, search, delegation, or record tool is registered), so it cannot read or write the server host \u{2014} the only tools it can ever call are the harness-owned core rows. It carries no iteration budget, so it keeps going until the model answers.",
+        CHAT_AGENT_NAME,
+        &[CHAT_AGENT_NAME],
+        &[],
+        &[],
+    );
+
+    preset.agent_instructions =
+        BTreeMap::from([(CHAT_AGENT_NAME.to_string(), CHAT_SYSTEM_PROMPT.to_string())]);
+
+    preset
+}
+
 /// THE PRODUCTION CATALOGUE, in UI/CLI order - `general` is the default/first card
 /// (`presets.ts:529-538`).
 ///
@@ -344,19 +390,9 @@ pub fn shipped_presets() -> Vec<HarnessDescriptor> {
             &SHARED_TOOL_NAMES,
             &ENVIRONMENT_TOOL_NAMES,
         ),
-        // THE TOOL-LESS CARD (`presets.ts:455-478`): the trusted `general` profile on an EMPTY
-        // catalogue. `tools: []` with no `environmentTools` is the load-bearing line - a card that
-        // declared the shared set would promise a toolbox the factory does not register. It is last
-        // in the catalogue because it is not a team and never joins one.
-        live_preset(
-            "chat",
-            "Chat",
-            "A single answer with no toolbox: the General profile on an empty catalogue (no file, search, delegation, or record tool is registered), so it cannot read or write the server host \u{2014} the only tools it can ever call are the harness-owned core rows. It carries no iteration budget, so it keeps going until the model answers.",
-            "general",
-            &["general"],
-            &[],
-            &[],
-        ),
+        // THE REQUIRED TOOL-LESS CARD: the trusted `instruct` profile on an EMPTY catalogue with
+        // the exact chat policy. It is last because it is not a team and never joins one.
+        chat_preset(),
     ]
 }
 
@@ -621,6 +657,24 @@ pub fn legacy_preset_definitions() -> BTreeMap<&'static str, LegacyPresetDefinit
                 agents: vec!["workspace".to_string()],
                 tools: shared,
                 environment_tools: web,
+                template: "live".to_string(),
+            },
+        ),
+        (
+            // The pre-uplift chat row used the `general` profile and had no instruction override.
+            // Recognising that exact executable shape lets restart refresh it to the required
+            // `instruct` + `CHAT_SYSTEM_PROMPT` card without replaying a stale default over the new
+            // template. A genuine prose edit is still carried by `from_records`.
+            "chat",
+            LegacyPresetDefinition {
+                title: "Chat".to_string(),
+                description: "A single answer with no toolbox: the General profile on an empty catalogue (no file, search, delegation, or record tool is registered), so it cannot read or write the server host \u{2014} the only tools it can ever call are the harness-owned core rows. It carries no iteration budget, so it keeps going until the model answers.".to_string(),
+                requires_endpoint: true,
+                entry: "general".to_string(),
+                ranks: BTreeMap::from([("general".to_string(), AgentRank::A)]),
+                agents: vec!["general".to_string()],
+                tools: Vec::new(),
+                environment_tools: Vec::new(),
                 template: "live".to_string(),
             },
         ),

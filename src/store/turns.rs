@@ -68,6 +68,44 @@ use crate::store::{
     session::require_session, session::require_session_mut, session::validate_input, turn_key,
 };
 
+// A session id can be reused after DELETE. The epoch is runtime-only: a pump, host, or release
+// door captures it at admission and every later cleanup checks it before touching the static
+// tables. Retiring the id on DELETE makes the next same-id session receive a fresh epoch, so a
+// late pump from the old conversation cannot clear the new conversation's lanes or releases.
+static SESSION_EPOCHS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static NEXT_SESSION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn session_epoch(session_id: &str) -> u64 {
+    let mut epochs = SESSION_EPOCHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if let Some(epoch) = epochs.get(session_id) {
+        return *epoch;
+    }
+
+    let epoch = NEXT_SESSION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    epochs.insert(session_id.to_owned(), epoch);
+    epoch
+}
+
+pub(crate) fn current_session_epoch(session_id: &str) -> Option<u64> {
+    SESSION_EPOCHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(session_id)
+        .copied()
+}
+
+pub(crate) fn retire_session_epoch(session_id: &str) -> Option<u64> {
+    SESSION_EPOCHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(session_id)
+}
+
 /// `PRESET_MAX_ITERATIONS` (`harnesses/toolbox.ts`): the tool-loop budget every profiled harness
 /// runs with — uncapped, because the count guard is an optional safeguard rather than policy.
 pub const PRESET_MAX_ITERATIONS: u64 = u64::MAX;
@@ -97,6 +135,12 @@ pub(crate) struct RunKey {
     /// the `turn.*` / `run.*` hook payloads name the same agent the instructions and events do.
     pub agent: String,
     pub token: CancellationToken,
+    /// The session admission epoch and the two table registrations owned by this claim. They let a
+    /// late settle remove only its own door/waiter, never a retry installed under the same turn id.
+    pub epoch: u64,
+    pub action_release: u64,
+    pub delegation_waiter: Option<u64>,
+    pub invocation_id: String,
 }
 
 /// Everything one claimed run needs to execute OUTSIDE the store guard.
@@ -596,7 +640,8 @@ impl SessionStore {
                 ui: Vec::new(),
                 media: Vec::new(),
                 duration_ms: None,
-                pending: Vec::new(),
+                // The command produced no pending snapshot: absence is not an explicit empty list.
+                pending: None,
                 thread: None,
             },
         );
@@ -613,7 +658,6 @@ impl SessionStore {
 
             turn.record.status = status.to_string();
             turn.record.updated_at = at;
-            turn.projector.settle(status, at);
         }
 
         // `session.status` is NOT touched and neither is `last_error`: a command is not a run, so an
@@ -625,15 +669,21 @@ impl SessionStore {
         // publishes the terminal row - a listener's only view is the frames - and the status is
         // downgraded to `error`, because "done" would claim a transcript the disk refused.
         let write = self.save(&inner);
+        let write_error = write.err();
 
-        let (status, row) = {
-            let state = require_session(&inner, id)?;
+        if write_error.is_some() {
+            let state = require_session_mut(&mut inner, id)?;
 
-            let row = state
-                .turns
-                .get(&turn_id)
-                .map(TurnState::row)
-                .unwrap_or(Value::Null);
+            if let Some(turn) = state.turns.get_mut(&turn_id) {
+                turn.record.status = "error".to_string();
+                turn.record.updated_at = now_millis();
+            }
+        }
+
+        // Settle ONCE at the final status (including the save-failure downgrade), then publish the
+        // row and its terminal display ops in the same order as an ordinary recorded turn.
+        let (status, row, terminal_ops) = {
+            let state = require_session_mut(&mut inner, id)?;
             let status = match state
                 .turns
                 .get(&turn_id)
@@ -643,32 +693,23 @@ impl SessionStore {
                 Some("error") => contract::SessionTurnStatus::Error,
                 _ => contract::SessionTurnStatus::Done,
             };
-
-            (status, row)
-        };
-
-        if let Err(error) = write {
-            let state = require_session_mut(&mut inner, id)?;
+            let mut terminal_ops = Vec::new();
 
             if let Some(turn) = state.turns.get_mut(&turn_id) {
-                turn.record.status = "error".to_string();
-                turn.record.updated_at = now_millis();
-                turn.projector.settle("error", turn.record.updated_at);
+                let status = turn.record.status.clone();
+                let at = turn.record.updated_at;
+
+                terminal_ops = settle_recorded_turn(turn, &status, at);
             }
 
-            store::publish(
-                &self.hub,
-                "turn.upsert",
-                &turn_resources(id, &turn_id),
-                Some(id),
-                None,
-                Some(&turn_id),
-                json!({ "turn": row }),
-                Vec::new(),
-            );
+            let row = state
+                .turns
+                .get(&turn_id)
+                .map(TurnState::row)
+                .unwrap_or(Value::Null);
 
-            return Err(error);
-        }
+            (status, row, terminal_ops)
+        };
 
         store::publish(
             &self.hub,
@@ -680,6 +721,14 @@ impl SessionStore {
             json!({ "turn": row }),
             Vec::new(),
         );
+
+        if !terminal_ops.is_empty() {
+            publish_display_ops(self, id, &turn_id, None, terminal_ops);
+        }
+
+        if let Some(error) = write_error {
+            return Err(error);
+        }
 
         let session_revision = self.hub.revision("session", Some(id));
 
@@ -800,6 +849,10 @@ impl SessionStore {
             return;
         }
 
+        // Admit this pump to the session's current epoch before spawning. A same-id session created
+        // after DELETE gets a new epoch, which keeps this old pump from clearing the new lane.
+        let epoch = session_epoch(session_id);
+
         // The flag is set SYNCHRONOUSLY before the spawn, so a concurrent submit never starts a
         // second worker for this lane (`sessions.ts:6656-6657`).
         let pumping = if lane_key.is_empty() {
@@ -824,7 +877,89 @@ impl SessionStore {
         // The handle is deliberately NOT retained: `shutting_down` plus each run's cancellation token are
         // the cooperative stop, and a pump always exits by itself once its lane is empty. Keeping the
         // `JoinHandle` would make the store own a task that owns the store.
-        tokio::spawn(async move { Self::pump_loop(store, session_id, lane_key).await });
+        tokio::spawn(async move { Self::pump_loop(store, session_id, lane_key, epoch).await });
+    }
+
+    /// Compares message content and flags while ignoring the durable message id. A request-only
+    /// projection may carry freshly minted ids while the store copy still has the old ones; the id
+    /// is an address, not preload content, and must not decide whether an insertion was found.
+    fn messages_equal(left: &[HarnessMessage], right: &[HarnessMessage]) -> bool {
+        fn without_id(message: &HarnessMessage) -> HarnessMessage {
+            let mut copy = message.clone();
+            match &mut copy {
+                HarnessMessage::System { message_id, .. }
+                | HarnessMessage::User { message_id, .. }
+                | HarnessMessage::Assistant { message_id, .. }
+                | HarnessMessage::Tool { message_id, .. } => *message_id = None,
+            }
+            copy
+        }
+
+        left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|(left, right)| without_id(left) == without_id(right))
+    }
+
+    /// Finds a contiguous request-only insertion between the canonical prefix and suffix.
+    /// `chat-preload` inserts after the leading system rows, so the canonical suffix is an exact
+    /// anchor; no message text or attachment is guessed from the provider projection.
+    fn request_only_insertion(
+        canonical: &[HarnessMessage],
+        request: &[HarnessMessage],
+    ) -> Option<(usize, Vec<HarnessMessage>)> {
+        let index = canonical
+            .iter()
+            .take_while(|message| matches!(message, HarnessMessage::System { .. }))
+            .count();
+        let suffix_len = canonical.len().checked_sub(index)?;
+
+        if request.len() < canonical.len()
+            || !Self::messages_equal(request.get(..index)?, canonical.get(..index)?)
+        {
+            return None;
+        }
+
+        let split = request.len().checked_sub(suffix_len)?;
+        if split < index || !Self::messages_equal(request.get(split..)?, canonical.get(index..)?) {
+            return None;
+        }
+
+        let block = request.get(index..split)?.to_vec();
+        (!block.is_empty()).then_some((index, block))
+    }
+
+    /// Removes only the request-only insertion from an executor's returned transcript. The
+    /// canonical prefix and suffix must still be present, so an executor that replaced the whole
+    /// request is never mistaken for a preload-shaped result.
+    fn strip_request_only_insertion(
+        messages: &mut Vec<HarnessMessage>,
+        canonical: &[HarnessMessage],
+        index: usize,
+        block: &[HarnessMessage],
+    ) -> bool {
+        if index > canonical.len() {
+            return false;
+        }
+        let suffix_len = canonical.len() - index;
+        let Some(suffix_start) = index.checked_add(block.len()) else {
+            return false;
+        };
+        let Some(suffix_end) = suffix_start.checked_add(suffix_len) else {
+            return false;
+        };
+
+        if messages.len() < suffix_end
+            || !Self::messages_equal(&messages[..index], &canonical[..index])
+            || !Self::messages_equal(&messages[index..suffix_start], block)
+            || !Self::messages_equal(&messages[suffix_start..suffix_end], &canonical[index..])
+        {
+            return false;
+        }
+
+        messages.drain(index..suffix_start);
+        true
     }
 
     /// Drains ONE lane, strictly FIFO, while sibling lanes keep running (`sessions.ts:6648-6699`
@@ -839,9 +974,9 @@ impl SessionStore {
     /// emits `thread.idle` when the conversation really came to rest. Those four events are exactly
     /// the hooks `ContextCompactionPlugin` registers, which is what makes the keep/revert half of
     /// its lane machine reachable in production too.
-    async fn pump_loop(store: SessionStore, session_id: String, lane_key: String) {
+    async fn pump_loop(store: SessionStore, session_id: String, lane_key: String, epoch: u64) {
         loop {
-            let Some(mut plan) = store.claim_next_turn(&session_id, &lane_key) else {
+            let Some(mut plan) = store.claim_next_turn(&session_id, &lane_key, epoch) else {
                 break;
             };
 
@@ -854,6 +989,10 @@ impl SessionStore {
                 thread_id: run_thread,
                 agent: run_agent,
                 token,
+                epoch: run_epoch,
+                action_release: run_action_release,
+                delegation_waiter: run_delegation_waiter,
+                invocation_id: run_invocation_id,
             } = plan.key;
             let executor = Arc::clone(&store.executor);
 
@@ -862,40 +1001,93 @@ impl SessionStore {
             // in `build_input`, because the bus installer takes the store lock and the
             // claim above held it. Every emit site is `has`-guarded, so `None` is silent.
             plan.input.plugin_bus = store.session_plugin_bus(&run_session);
+            // Keep the admitted canonical history separate from the request projection. The
+            // pump-level fallback can rewrite `input.transcript` with a request-only overlay;
+            // a boundary stop must still preserve the canonical history and accepted prompt.
+            let admitted_transcript = plan.input.transcript.clone();
 
             // THE PRODUCTION `turn.before` ROUND. It may rewrite `plan.input.transcript` (a
             // `replaceHistory` commit, a returned transcript, or `setTranscript`), and it may
             // return a run-level decision. The store lock is not held here: every control write
             // takes it for one short commit.
-            let decision = store
-                .dispatch_turn_before(
-                    &run_session,
-                    &run_turn,
-                    run_thread.as_deref(),
-                    &run_agent,
-                    &mut plan.input,
-                )
-                .await;
+            // AgentExecutor owns the actual model loop and dispatches here once per iteration.
+            // Custom executors retain the historical pump-level first-request boundary.
+            let decision = if store.executor.supports_model_round_hooks() {
+                None
+            } else {
+                store
+                    .dispatch_turn_before(
+                        &run_session,
+                        &run_turn,
+                        run_thread.as_deref(),
+                        &run_agent,
+                        &mut plan.input,
+                    )
+                    .await
+            };
 
             let prompt = plan.input.prompt.clone();
+            // Canonical writes made by the fallback round are already durable. Keep the whole
+            // canonical vector, not just its length: the custom-executor fallback returns a full
+            // transcript and must have any request-only insertion removed before settlement.
+            let canonical_transcript = run_thread
+                .as_deref()
+                .and_then(|thread_id| store.thread_messages(&run_session, thread_id))
+                .map(crate::turn::backfill_message_ids)
+                .unwrap_or_else(|| admitted_transcript.clone());
+            let admitted_len = admitted_transcript.len();
+            let request_only_insertion =
+                Self::request_only_insertion(&canonical_transcript, &plan.input.transcript);
             // The length the executor's returned transcript starts from: everything after this
             // prefix was produced by THIS run, which is what `turn.after` must report.
-            let request_len = plan.input.transcript.len();
+            let mut request_len = plan.input.transcript.len();
 
             // A plugin `stop` decision ends the run before a provider byte is sent (`applyTurnDecision`
             // in `requestTurn`). Every other decision leaves the request path unchanged: `pause` was
             // applied to the thread inside the round, `replace` already rides the transcript channel.
-            let outcome = match decision {
-                Some(TurnDecision::Stop { reason }) => contract::TurnOutcome {
-                    usage: None,
-                    error: Some(reason.unwrap_or_else(|| {
-                        "A plugin stopped the run at the turn boundary.".to_owned()
-                    })),
-                    cancelled: true,
-                    messages: Vec::new(),
-                    stop_reason: None,
-                    unused_steering: Vec::new(),
-                },
+            let mut outcome = match decision {
+                Some(TurnDecision::Stop { reason }) => {
+                    // A boundary stop happens after admission but before the executor appends its
+                    // prompt. Commit the canonical store history plus that accepted prompt, never
+                    // the request-only projection (which may carry a preload or another writer).
+                    let mut stopped_messages =
+                        crate::turn::backfill_message_ids(canonical_transcript.clone());
+                    // Only inspect the post-admission tail: an earlier turn may have the same text,
+                    // and a canonical compaction instruction may follow the current prompt.
+                    let has_prompt = stopped_messages.iter().skip(admitted_len).any(|message| {
+                        matches!(message, HarnessMessage::User { content, attachments, .. }
+                            if content == &plan.input.prompt
+                                && attachments == &plan.input.attachments)
+                    });
+
+                    if plan.input.append_prompt && !has_prompt {
+                        let prompt = crate::turn::assign_message_id(
+                            HarnessMessage::User {
+                                content: plan.input.prompt.clone(),
+                                attachments: plan.input.attachments.clone(),
+                                included: None,
+                                message_id: None,
+                            },
+                            &stopped_messages,
+                        );
+                        stopped_messages.push(prompt);
+                    }
+
+                    // No assistant was produced by this boundary, so turn.after has an empty new
+                    // range even when a canonical writer changed the history length.
+                    request_len = stopped_messages.len();
+
+                    contract::TurnOutcome {
+                        usage: None,
+                        error: Some(reason.unwrap_or_else(|| {
+                            "A plugin stopped the run at the turn boundary.".to_owned()
+                        })),
+                        cancelled: true,
+                        messages: stopped_messages,
+                        stop_reason: None,
+                        unused_steering: Vec::new(),
+                    }
+                }
                 _ => {
                     // The run executes with NO guard held, and a panic becomes a failed turn rather
                     // than a wedged lane (`sessions.ts:6620-6632`, same last-resort guard).
@@ -918,19 +1110,37 @@ impl SessionStore {
                 }
             };
 
+            // A custom executor returns the REQUEST transcript it was handed. Remove only the
+            // contiguous request-only insertion, leaving the canonical history and the accepted
+            // prompt untouched; AgentExecutor already returns canonical history and needs no strip.
+            if let Some((index, block)) = request_only_insertion
+                && Self::strip_request_only_insertion(
+                    &mut outcome.messages,
+                    &canonical_transcript,
+                    index,
+                    &block,
+                )
+            {
+                request_len = request_len.saturating_sub(block.len());
+            }
+
             // `turn.after` BEFORE the terminal events: `ContextCompactionPlugin` flips its
             // `compacting` phase to `finishing` on the tool-free answer here, which is what makes
             // the terminal nets leave the lane raised.
-            store
-                .dispatch_turn_after(
-                    &run_session,
-                    run_thread.as_deref(),
-                    &run_agent,
-                    &prompt,
-                    request_len,
-                    &outcome,
-                )
-                .await;
+            // AgentExecutor emits `turn.after` at each actual assistant commit. Custom executors
+            // retain the pump-level post-return boundary; emitting both would duplicate the event.
+            if !store.executor.supports_model_round_hooks() {
+                store
+                    .dispatch_turn_after(
+                        &run_session,
+                        run_thread.as_deref(),
+                        &run_agent,
+                        &prompt,
+                        request_len,
+                        &outcome,
+                    )
+                    .await;
+            }
 
             // Only one of the pair is emitted (`run.finished` for a run that answered,
             // `run.failed` for every other exit), so a handler never sees both.
@@ -959,6 +1169,10 @@ impl SessionStore {
                 run_thread.as_deref(),
                 &token,
                 outcome,
+                run_epoch,
+                run_action_release,
+                run_delegation_waiter,
+                &run_invocation_id,
             );
 
             // The conversation really came to rest: `thread.idle` is the compaction plugin's keep
@@ -974,7 +1188,7 @@ impl SessionStore {
             }
         }
 
-        store.end_pump(&session_id, &lane_key);
+        store.end_pump(&session_id, &lane_key, epoch);
     }
 
     /// Emits one production `turn.before` round for a claimed run and applies what it decided.
@@ -1040,6 +1254,9 @@ impl SessionStore {
                 .map(|id| format!("thread:{id}"))
                 .unwrap_or_else(|| agent.to_owned()),
             branch_id: None,
+            thread_status: thread_id
+                .and_then(|thread_id| self.thread_record(session_id, thread_id))
+                .map(|record| record.status),
             estimated_tokens: entry_estimate,
         });
 
@@ -1067,10 +1284,12 @@ impl SessionStore {
             // handed). An override built from the round's PROJECTION - compaction's `setTranscript`
             // is exactly that (`currentMessages()` is transcript + prompt) - already carries the
             // prompt entry, so handing the override over whole would make the run append a SECOND
-            // copy of the user's words. Drop the projection's own entry (the first one equal to
-            // the prompt this round built) and let the executor place it; an override that names
-            // no prompt entry passes through untouched.
-            match request.iter().position(|message| message == &prompt) {
+            // copy of the user's words. Drop the projection's own entry and let the executor place
+            // it. The appended prompt is the LAST equal entry: a preload may legitimately contain
+            // the same user text in its source history, and a first-match search would remove that
+            // source row instead of the target prompt. An override with no prompt entry passes
+            // through untouched.
+            match request.iter().rposition(|message| message == &prompt) {
                 Some(position) => {
                     let mut stripped = request;
                     stripped.remove(position);
@@ -1226,10 +1445,10 @@ impl SessionStore {
     /// Returns `None` when the lane is empty, the session is gone, the session was disposed, or the
     /// store is closing - in every one of those cases the pump exits and the lane flag is cleared by
     /// [`SessionStore::end_pump`].
-    fn claim_next_turn(&self, session_id: &str, lane_key: &str) -> Option<RunPlan> {
+    fn claim_next_turn(&self, session_id: &str, lane_key: &str, epoch: u64) -> Option<RunPlan> {
         let mut inner = self.lock();
 
-        if inner.shutting_down {
+        if inner.shutting_down || current_session_epoch(session_id) != Some(epoch) {
             return None;
         }
 
@@ -1338,6 +1557,15 @@ impl SessionStore {
             .map(|link| link.child_token())
             .unwrap_or_default();
 
+        // Capture this claim's waiter registration before the input is built. The waiter belongs to
+        // the delegated child, while the action door belongs to the claim itself; both identities
+        // must travel with RunKey so a late cleanup cannot remove a replacement registration.
+        let delegation_waiter = delegation_waiter_registration(session_id, epoch, &turn_id);
+        let invocation_id = run_seed
+            .as_ref()
+            .map(|seed| seed.invocation_id.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
         // The steering channel: one per conversation, owned by the run (`sessions.ts:6461-6495`). A
         // conversation that already has a channel (a run that was never settled) keeps the old one.
         let receiver = thread_id.as_deref().map(|thread_id| {
@@ -1417,13 +1645,14 @@ impl SessionStore {
         // loop head re-parks on it. The `actionRequest` call itself still declares sync, so the
         // batch gate keeps holding the common shape; the head hold is what closes the soft-wake
         // gap between the gate's release and the next request.
-        let action_host = Arc::new(crate::store::actions::StoreActionHost::new(
+        let action_host = Arc::new(crate::store::actions::StoreActionHost::new_for_epoch(
             self.inner_arc(),
             self.hub_arc(),
             session_id,
             &turn_id,
             thread_id.as_deref(),
             &agent,
+            epoch,
         ));
 
         if let Some(run) = state.active.iter_mut().find(|run| run.turn_id == turn_id) {
@@ -1454,13 +1683,14 @@ impl SessionStore {
             let turn_id = turn_id.clone();
 
             Arc::new(move |event: HarnessEvent| {
-                store.record_event(&session_id, &turn_id, event);
+                store.record_event_for_epoch(&session_id, epoch, &turn_id, event);
             }) as Arc<dyn Fn(HarnessEvent) + Send + Sync>
         };
 
-        let input = self.build_input(
+        let (input, action_release) = self.build_input(
             &inner,
             session_id,
+            epoch,
             &turn_id,
             thread_id.as_deref(),
             index,
@@ -1479,19 +1709,29 @@ impl SessionStore {
         // lane flag cannot get stuck.
         if let Err(error) = self.save(&inner) {
             let state = inner.sessions.get_mut(session_id)?;
+            let mut terminal_ops = Vec::new();
 
             if let Some(turn) = state.turns.get_mut(&turn_id) {
                 turn.record.status = "error".to_string();
                 turn.record.updated_at = now_millis();
-                turn.projector.settle("error", turn.record.updated_at);
+                terminal_ops = settle_recorded_turn(turn, "error", turn.record.updated_at);
             }
 
             state.record.last_error = Some(error.message.clone());
             state.active.retain(|run| run.turn_id != turn_id);
             state.record.status = "error".to_string();
 
-            // The run never started, so its release door is spent before it existed.
-            remove_action_release(&turn_id);
+            // The run never started, so its release door and delegated waiter are spent before it
+            // existed. Both removals are fenced to THIS claim, not to a retry of the same turn id.
+            remove_action_release_generation(session_id, epoch, &turn_id, action_release);
+            notify_delegation_settled_generation(
+                session_id,
+                epoch,
+                &turn_id,
+                delegation_waiter,
+                &invocation_id,
+                None,
+            );
 
             if let Some(lane) = state.lanes.get_mut(lane_key) {
                 lane.active_turn = None;
@@ -1517,6 +1757,16 @@ impl SessionStore {
                 json!({ "turn": row }),
                 Vec::new(),
             );
+
+            if !terminal_ops.is_empty() {
+                publish_display_ops(
+                    self,
+                    session_id,
+                    &turn_id,
+                    thread_id.as_deref(),
+                    terminal_ops,
+                );
+            }
 
             return None;
         }
@@ -1561,6 +1811,10 @@ impl SessionStore {
                 thread_id,
                 agent,
                 token,
+                epoch,
+                action_release,
+                delegation_waiter,
+                invocation_id,
             },
             input,
         })
@@ -1568,10 +1822,20 @@ impl SessionStore {
 
     /// Releases one lane's pump flag and announces the drain when the whole session settled
     /// (`sessions.ts:6688-6698` `pumpLane`'s `finally`).
-    fn end_pump(&self, session_id: &str, lane_key: &str) {
+    fn end_pump(&self, session_id: &str, lane_key: &str, epoch: u64) {
         let mut inner = self.lock();
 
+        // DELETE retires the epoch before the old pump's final cleanup. If a same-id session has
+        // already been recreated, its epoch differs and this pump must not clear its lane or tables.
+        if current_session_epoch(session_id) != Some(epoch) {
+            cleanup_session_releases(session_id, Some(epoch));
+            return;
+        }
+
         let Some(state) = inner.sessions.get_mut(session_id) else {
+            // Defense for a removal that did not go through the normal DELETE retire path: the
+            // missing session still owes every waiter/door from this epoch a terminal release.
+            cleanup_session_releases(session_id, Some(epoch));
             return;
         };
 
@@ -1584,9 +1848,10 @@ impl SessionStore {
         // THE WAITER DRAIN (W7): the pump finished this lane WITHOUT settling every delegated
         // child's turn — a stop request, a dispose, a claim-time save failure — so the host reads
         // `None` ("the child never started") instead of hanging on a sender nobody owns.
-        drain_delegation_waiters_for_lane(state, lane_key);
+        drain_turn_releases_for_lane(state, session_id, epoch, lane_key);
 
         if state.disposed {
+            cleanup_session_releases(session_id, Some(epoch));
             return;
         }
 
@@ -1631,26 +1896,37 @@ impl SessionStore {
         thread_id: Option<&str>,
         token: &CancellationToken,
         outcome: contract::TurnOutcome,
+        epoch: u64,
+        action_release: u64,
+        delegation_waiter: Option<u64>,
+        invocation_id: &str,
     ) -> bool {
         let at = now_millis();
         let mut inner = self.lock();
 
-        let Some(state) = inner.sessions.get_mut(session_id) else {
-            // THE WAITER RELEASE (W7): the session is gone mid-run, so the turn will never
-            // settle — the delegated child's host reads `None` ("never started") rather than
-            // hanging on a sender nobody owns.
-            notify_delegation_settled(turn_id, None);
+        // A same-id recreate has a different epoch. Settle only the old claim's registrations and
+        // never write the old outcome into the fresh session, even if it reused this turn id.
+        if current_session_epoch(session_id) != Some(epoch) {
+            // The whole old admission is gone (or a same-id recreate owns the id now). Drain every
+            // old waiter/door, not only this settling turn; the epoch fence protects the new one.
+            cleanup_session_releases(session_id, Some(epoch));
+            return false;
+        }
 
+        let Some(state) = inner.sessions.get_mut(session_id) else {
+            // THE WAITER RELEASE (W7): the session is gone mid-run, so no removed turn can settle.
+            // Drain the whole old epoch; end_pump may run later and finds an idempotent empty set.
+            cleanup_session_releases(session_id, Some(epoch));
             return false;
         };
 
         if state.disposed {
-            notify_delegation_settled(turn_id, None);
-
+            cleanup_session_releases(session_id, Some(epoch));
             return false;
         }
 
-        let cancelled = token.is_cancelled()
+        let cancelled = outcome.cancelled
+            || token.is_cancelled()
             || state
                 .active_run_of(turn_id)
                 .is_some_and(|run| run.cancel_requested);
@@ -1672,7 +1948,15 @@ impl SessionStore {
         };
 
         let Some(turn) = state.turns.get_mut(turn_id) else {
-            notify_delegation_settled(turn_id, None);
+            cleanup_run_releases(
+                session_id,
+                epoch,
+                turn_id,
+                action_release,
+                delegation_waiter,
+                invocation_id,
+                None,
+            );
 
             return false;
         };
@@ -1709,7 +1993,9 @@ impl SessionStore {
 
         // The fold closes HERE, at the terminal status, before the session is touched again: `turn` is a
         // mutable borrow of `state.turns`, and the transcript write below needs `state.threads`.
-        turn.projector.settle(status, at);
+        // The op-returning concrete fold is retained for the dedicated terminal publication below;
+        // scripted projectors fall back to their legacy unit-returning settlement seam.
+        let terminal_ops = settle_recorded_turn(turn, status, at);
 
         if transcript_changed
             && let Some(conversation) = thread_id
@@ -1730,8 +2016,8 @@ impl SessionStore {
         state.active.retain(|run| run.turn_id != turn_id);
 
         // The run's release door goes with it: a settled run has just expired its own
-        // questions (N4 below), so the door is spent.
-        remove_action_release(turn_id);
+        // questions (N4 below), so the door is spent. The registration fence protects a retry.
+        remove_action_release_generation(session_id, epoch, turn_id, action_release);
 
         if let Some(lane) = state.lanes.get_mut(lane_key)
             && lane.active_turn.as_deref() == Some(turn_id)
@@ -1847,7 +2133,9 @@ impl SessionStore {
         }
 
         let Some(state) = inner.sessions.get(session_id) else {
-            // The session was removed while this run was in flight: nothing left to announce.
+            // The session was removed while this run was in flight: release every old-epoch table
+            // entry before returning, without announcing a row that no longer exists.
+            cleanup_session_releases(session_id, Some(epoch));
             return false;
         };
 
@@ -1867,6 +2155,11 @@ impl SessionStore {
             json!({ "turn": row }),
             Vec::new(),
         );
+
+        // The terminal row is published first; the display publication then moves the three fold
+        // counters once and reports their new display revision. No cold replay is needed, and
+        // previews never enter this ordinary recording path.
+        publish_display_ops(self, session_id, turn_id, thread_id, terminal_ops);
 
         // `usage.updated` is announced once per DISTINCT figure set (`api.ts:1082-1092`): the store
         // may reach the terminal tally on more than one frame of one transition.
@@ -1910,7 +2203,14 @@ impl SessionStore {
         // THE WAITER NOTIFY (W7): a delegated child's settlement reaches the delegating tool's
         // task through the turn-keyed waiter. Taken under this guard, sent after the table lock
         // releases — the send is unbounded and the receiver only reads facts already committed.
-        notify_delegation_settled(turn_id, Some(outcome));
+        notify_delegation_settled_generation(
+            session_id,
+            epoch,
+            turn_id,
+            delegation_waiter,
+            invocation_id,
+            Some(outcome),
+        );
 
         // THE FORK BACKSTOP (W7b): a branch conversation settled while its branch record is
         // STILL `running` means `await_branch` never terminalised it — the fork task died
@@ -1979,7 +2279,34 @@ impl SessionStore {
     ///   6. checkpoint the whole document on a bounded interval, never once per step;
     ///   7. publish.
     pub(crate) fn record_event(&self, session_id: &str, turn_id: &str, event: HarnessEvent) {
+        self.record_event_inner(session_id, None, turn_id, event);
+    }
+
+    /// Records an event only while the emitting run still belongs to this session admission. The
+    /// epoch check is INSIDE the store guard, so DELETE cannot slip between the check and the write
+    /// and let an old run publish into a freshly recreated same-id session.
+    fn record_event_for_epoch(
+        &self,
+        session_id: &str,
+        epoch: u64,
+        turn_id: &str,
+        event: HarnessEvent,
+    ) {
+        self.record_event_inner(session_id, Some(epoch), turn_id, event);
+    }
+
+    fn record_event_inner(
+        &self,
+        session_id: &str,
+        expected_epoch: Option<u64>,
+        turn_id: &str,
+        event: HarnessEvent,
+    ) {
         let mut inner = self.lock();
+
+        if expected_epoch.is_some_and(|epoch| current_session_epoch(session_id) != Some(epoch)) {
+            return;
+        }
 
         // The recorder writes to TWO halves of the store in one guard region — the turn row (in `sessions`)
         // and the replay log (in `journals`) — so the guard is destructured into its fields, which is the
@@ -2088,6 +2415,7 @@ impl SessionStore {
             journal_problems,
             &self.config.sessions_dir(),
             session_id,
+            self.is_memory(),
         ) && let Err(error) = journal.append(turn_id, index, at, &event, false)
         {
             journal_problems.push(error.message);
@@ -2134,6 +2462,7 @@ impl SessionStore {
         &self,
         inner: &StoreInner,
         session_id: &str,
+        epoch: u64,
         turn_id: &str,
         thread_id: Option<&str>,
         index: u64,
@@ -2144,142 +2473,153 @@ impl SessionStore {
         emit: Arc<dyn Fn(HarnessEvent) + Send + Sync>,
         action_host: Option<Arc<crate::store::actions::StoreActionHost>>,
         run_seed: Option<crate::ports::RunSeed>,
-    ) -> Option<TurnInput> {
+    ) -> Option<(TurnInput, u64)> {
         let state = inner.find(session_id)?;
         let turn = state.turn(turn_id)?;
 
         // THE QUESTION-RELEASE DOOR (W5b-ii): the run's `toolCancel` intercept reaches
         // the store's question table through this door (the `TurnInput` seam carries no
         // store handle). See the section header for why the door is turn-scoped.
-        install_action_release(
+        let action_release = install_action_release(
+            session_id,
+            epoch,
             turn_id,
             Arc::new({
                 let store = self.clone();
+                let session_id = session_id.to_owned();
                 let turn_id = turn_id.to_owned();
-                move || store.release_turn_action_requests(&turn_id)
+                move || {
+                    if current_session_epoch(&session_id) != Some(epoch) {
+                        return Vec::new();
+                    }
+                    store.release_turn_action_requests(&turn_id)
+                }
             }),
         );
 
-        Some(TurnInput {
-            session_id: session_id.to_owned(),
-            turn_id: turn_id.to_owned(),
-            index,
-            prompt: turn.record.prompt.clone(),
-            // A submitted turn is `stream()`-shaped: the prompt IS the new user entry
-            // (`TurnInput::append_prompt`'s doc names the TS rule).
-            append_prompt: true,
-            // `TurnInput::thread_id` is a plain String: a thread-less turn (a slash command) has no
-            // conversation to address, and the empty string is the store's spelling of that.
-            thread_id: thread_id.unwrap_or_default().to_owned(),
-            // THE RESOLVED CALLER IDENTITY (W6): the turn's own agent (the thread's binding when
-            // the submit named a conversation, else the entry agent — resolved by the caller
-            // above) with the rank and model ladders `read` states, so the run and every tool
-            // call it launches carry the identity the session actually runs it under.
-            agent: crate::ports::AgentIdentity {
-                name: agent.to_owned(),
-                rank: read::session_agent_rank(
-                    agent,
-                    state.session_agents.get(agent),
-                    &state.definition(),
-                ),
-                model: state.agent_model(agent),
-                // THE ANCESTRY (W7): a delegated child's chain comes from its seed; a root
-                // run carries none. The turn loop flows it onto every tool context, which is
-                // what the child's own `delegate` door reads for its cycle guard.
-                lineage: run_seed
-                    .as_ref()
-                    .map(|seed| seed.lineage.clone())
+        Some((
+            TurnInput {
+                session_id: session_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                index,
+                prompt: turn.record.prompt.clone(),
+                // A submitted turn is `stream()`-shaped: the prompt IS the new user entry
+                // (`TurnInput::append_prompt`'s doc names the TS rule).
+                append_prompt: true,
+                // `TurnInput::thread_id` is a plain String: a thread-less turn (a slash command) has no
+                // conversation to address, and the empty string is the store's spelling of that.
+                thread_id: thread_id.unwrap_or_default().to_owned(),
+                // THE RESOLVED CALLER IDENTITY (W6): the turn's own agent (the thread's binding when
+                // the submit named a conversation, else the entry agent — resolved by the caller
+                // above) with the rank and model ladders `read` states, so the run and every tool
+                // call it launches carry the identity the session actually runs it under.
+                agent: crate::ports::AgentIdentity {
+                    name: agent.to_owned(),
+                    rank: read::session_agent_rank(
+                        agent,
+                        state.session_agents.get(agent),
+                        &state.definition(),
+                    ),
+                    model: state.agent_model(agent),
+                    // THE ANCESTRY (W7): a delegated child's chain comes from its seed; a root
+                    // run carries none. The turn loop flows it onto every tool context, which is
+                    // what the child's own `delegate` door reads for its cycle guard.
+                    lineage: run_seed
+                        .as_ref()
+                        .map(|seed| seed.lineage.clone())
+                        .unwrap_or_default(),
+                    // THE BRANCH CLAIM (W7b): a `threadFork` branch's seed stamps the claim onto
+                    // its identity, which is what the branch's own write doors read for the
+                    // branch-write refusal (`harness.ts:7103-7110`). A root/delegated run: none.
+                    branch: run_seed.as_ref().and_then(|seed| seed.branch.clone()),
+                },
+                system_instruction: system_instruction.to_owned(),
+                // The conversation's committed transcript, verbatim — the projector owns the DISPLAY history;
+                // the transcript is the model's input (`sessions.ts:7071-7076`).
+                //
+                // THE RESTORE BACKFILL (`core/snapshot.ts:300-332`, `core/message-id.ts:113-146`): a
+                // document written before `messageId` existed restores with id-less entries, and this
+                // claim is the first sight of it - the missing ids are minted against the transcript as
+                // it stands, entries that carry one are copied verbatim, and the run's returned
+                // transcript (which REPLACES the conversation at settle, `turns.rs:1699-1712`) makes
+                // them durable. The only-false-is-stored rule is untouched: a backfilled entry gains
+                // its id and nothing else.
+                transcript: thread_id
+                    .and_then(|thread_id| state.thread_messages(thread_id))
+                    .map(crate::turn::backfill_message_ids)
                     .unwrap_or_default(),
-                // THE BRANCH CLAIM (W7b): a `threadFork` branch's seed stamps the claim onto
-                // its identity, which is what the branch's own write doors read for the
-                // branch-write refusal (`harness.ts:7103-7110`). A root/delegated run: none.
-                branch: run_seed.as_ref().and_then(|seed| seed.branch.clone()),
-            },
-            system_instruction: system_instruction.to_owned(),
-            // The conversation's committed transcript, verbatim — the projector owns the DISPLAY history;
-            // the transcript is the model's input (`sessions.ts:7071-7076`).
-            //
-            // THE RESTORE BACKFILL (`core/snapshot.ts:300-332`, `core/message-id.ts:113-146`): a
-            // document written before `messageId` existed restores with id-less entries, and this
-            // claim is the first sight of it - the missing ids are minted against the transcript as
-            // it stands, entries that carry one are copied verbatim, and the run's returned
-            // transcript (which REPLACES the conversation at settle, `turns.rs:1699-1712`) makes
-            // them durable. The only-false-is-stored rule is untouched: a backfilled entry gains
-            // its id and nothing else.
-            transcript: thread_id
-                .and_then(|thread_id| state.thread_messages(thread_id))
-                .map(crate::turn::backfill_message_ids)
-                .unwrap_or_default(),
-            tools: self.declarations_for(state),
-            // The trio is the session override merged over the deployment, and the MODEL is the agent's
-            // own: `agentModels[agent]` wins over the frozen harness default, which wins over the session
-            // model (`read::agent_model`, `api-reads.ts:740-752`), which is the figure the roster row
-            // advertises, so a run never uses a model its own row denies.
-            provider: {
-                let mut provider = self.provider_of(inner, state);
-                provider.model = state.agent_model(agent);
+                tools: self.declarations_for(state),
+                // The trio is the session override merged over the deployment, and the MODEL is the agent's
+                // own: `agentModels[agent]` wins over the frozen harness default, which wins over the session
+                // model (`read::agent_model`, `api-reads.ts:740-752`), which is the figure the roster row
+                // advertises, so a run never uses a model its own row denies.
+                provider: {
+                    let mut provider = self.provider_of(inner, state);
+                    provider.model = state.agent_model(agent);
 
-                provider
+                    provider
+                },
+                attachments: turn.record.attachments.clone().unwrap_or_default(),
+                signal: token.clone(),
+                steering,
+                cwd: self.cwd(),
+                emit,
+                tool_runtime: Arc::clone(&self.runtime),
+                // `None` removes `actionRequest` from the run's tool set, which is exactly TS's condition
+                // (`src/harness.ts`: presence registers the tool).
+                action_host: action_host.map(|host| host as Arc<dyn crate::ports::ActionHost>),
+                task_host: self
+                    .task_host
+                    .as_ref()
+                    .map(|host| Arc::clone(host) as Arc<dyn crate::ports::TaskHost>),
+                // The session's browser host (W4b), read lock-free: this run's tool calls reach
+                // THIS session's registry-bound seam (the `screenshot` `browserId` arm and the
+                // interaction rows answer from the calling session's registry), over the same
+                // deployment-global capture pool the REST manual door uses.
+                browser_host: self.browser_host_for(session_id),
+                // The run's LIVE registry handle (`Store::tool_ledger`), not a snapshot taken here: it
+                // re-reads THIS session under the store lock on every tool call and every provider
+                // attempt, so a same-turn `toolRequest` or an operator create/switch reaches the next
+                // call. A single call still reads one `snapshot()`/`policy()`, so a create landing
+                // mid-call cannot rewrite the answer that call already gave.
+                tool_ledger: Some(self.tool_ledger(state)),
+                // The SESSION discovery port: `toolRequest` mutates the capped set through it, and the
+                // launch gate reads the same conversation switch. A clone of the store is cheap and gives
+                // the port its ordinary commit boundary; the port names this one session.
+                tool_discovery: Some(self.session_discovery(state)),
+                // THE LEDGER HANDLES (W6), wired exactly like the discovery port: the run registers
+                // its root invocation at start and commits its terminal row at terminalization
+                // through the write half, and its `agentManage`/`agentResult` calls answer through
+                // the read half. One handle, both traits (`SessionAgentRuns`).
+                agent_runs: Some(Arc::new(crate::store::session::SessionAgentRuns::new(
+                    self, session_id,
+                ))),
+                agent_ledger: Some(Arc::new(crate::store::session::SessionAgentRuns::new(
+                    self, session_id,
+                ))),
+                // I5/W7: the per-child turn bound LOWERS the harness-wide budget and never raises
+                // it (`harness.ts:7383-7386`: `maxTurns` can only lower `maxIterations`); a root
+                // run keeps the preset.
+                max_iterations: run_seed
+                    .as_ref()
+                    .and_then(|seed| seed.max_turns)
+                    .unwrap_or(PRESET_MAX_ITERATIONS),
+                // The store's ONE background board (W5b-i), handed to the run like every other
+                // collaborator. The run scopes it by its own turn id and delivers settlements
+                // through its private channel; the board never touches the store.
+                scheduler: Arc::clone(&self.scheduler),
+                // Filled in by `pump_loop` AFTER the claim (the bus installer takes the store
+                // lock, and `build_input` runs under the guard). A threadless run without a bus
+                // is a bare-executor posture: every hook site is `has`-guarded and stays silent.
+                plugin_bus: None,
+                // THE NESTED-RUN HOST (W7): wired per run exactly like the ledger handles. The
+                // run's `delegate` calls reach the child-run machinery through it.
+                delegation: Some(Arc::new(SessionDelegationHost::new(self, session_id))),
+                // THE RUN SEED (W7): moved off the turn state at claim; `None` for a root run.
+                run_seed,
             },
-            attachments: turn.record.attachments.clone().unwrap_or_default(),
-            signal: token.clone(),
-            steering,
-            cwd: self.cwd(),
-            emit,
-            tool_runtime: Arc::clone(&self.runtime),
-            // `None` removes `actionRequest` from the run's tool set, which is exactly TS's condition
-            // (`src/harness.ts`: presence registers the tool).
-            action_host: action_host.map(|host| host as Arc<dyn crate::ports::ActionHost>),
-            task_host: self
-                .task_host
-                .as_ref()
-                .map(|host| Arc::clone(host) as Arc<dyn crate::ports::TaskHost>),
-            // The session's browser host (W4b), read lock-free: this run's tool calls reach
-            // THIS session's registry-bound seam (the `screenshot` `browserId` arm and the
-            // interaction rows answer from the calling session's registry), over the same
-            // deployment-global capture pool the REST manual door uses.
-            browser_host: self.browser_host_for(session_id),
-            // The run's LIVE registry handle (`Store::tool_ledger`), not a snapshot taken here: it
-            // re-reads THIS session under the store lock on every tool call and every provider
-            // attempt, so a same-turn `toolRequest` or an operator create/switch reaches the next
-            // call. A single call still reads one `snapshot()`/`policy()`, so a create landing
-            // mid-call cannot rewrite the answer that call already gave.
-            tool_ledger: Some(self.tool_ledger(state)),
-            // The SESSION discovery port: `toolRequest` mutates the capped set through it, and the
-            // launch gate reads the same conversation switch. A clone of the store is cheap and gives
-            // the port its ordinary commit boundary; the port names this one session.
-            tool_discovery: Some(self.session_discovery(state)),
-            // THE LEDGER HANDLES (W6), wired exactly like the discovery port: the run registers
-            // its root invocation at start and commits its terminal row at terminalization
-            // through the write half, and its `agentManage`/`agentResult` calls answer through
-            // the read half. One handle, both traits (`SessionAgentRuns`).
-            agent_runs: Some(Arc::new(crate::store::session::SessionAgentRuns::new(
-                self, session_id,
-            ))),
-            agent_ledger: Some(Arc::new(crate::store::session::SessionAgentRuns::new(
-                self, session_id,
-            ))),
-            // I5/W7: the per-child turn bound LOWERS the harness-wide budget and never raises
-            // it (`harness.ts:7383-7386`: `maxTurns` can only lower `maxIterations`); a root
-            // run keeps the preset.
-            max_iterations: run_seed
-                .as_ref()
-                .and_then(|seed| seed.max_turns)
-                .unwrap_or(PRESET_MAX_ITERATIONS),
-            // The store's ONE background board (W5b-i), handed to the run like every other
-            // collaborator. The run scopes it by its own turn id and delivers settlements
-            // through its private channel; the board never touches the store.
-            scheduler: Arc::clone(&self.scheduler),
-            // Filled in by `pump_loop` AFTER the claim (the bus installer takes the store
-            // lock, and `build_input` runs under the guard). A threadless run without a bus
-            // is a bare-executor posture: every hook site is `has`-guarded and stays silent.
-            plugin_bus: None,
-            // THE NESTED-RUN HOST (W7): wired per run exactly like the ledger handles. The
-            // run's `delegate` calls reach the child-run machinery through it.
-            delegation: Some(Arc::new(SessionDelegationHost::new(self, session_id))),
-            // THE RUN SEED (W7): moved off the turn state at claim; `None` for a root run.
-            run_seed,
-        })
+            action_release,
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -2287,6 +2627,103 @@ impl SessionStore {
     // programmatically - a HISTORY-FREE sibling brain, `tools: []`, no turn
     // record - over the same executor the pump uses.
     // -----------------------------------------------------------------------
+
+    /// Shapes one regenerate/sample request transcript through the session's LIVE preload policy.
+    ///
+    /// The supported `chat` preset uses the executable chat-preload shaper; every other preset uses
+    /// the deployment's fail-clear shaper. Exactly one policy runs, after the preset read has
+    /// released the store guard, so the provider and source resolver can re-enter the store without
+    /// deadlocking. The returned transcript is request-only and is passed straight to
+    /// [`Self::preview_turn_input`]; `plugin_bus: None` therefore cannot shape it a second time.
+    #[must_use]
+    pub fn shape_preview_transcript(
+        store: &Arc<Self>,
+        session_id: &str,
+        transcript: &[HarnessMessage],
+    ) -> crate::plugin::ChatPreloadPreviewResult {
+        // Preserve the original entry-point signature for host callers. The route-specific helper
+        // below takes the actual thread agent, which can differ from the session's entry agent.
+        let agent = {
+            let inner = store.lock();
+            inner
+                .session(session_id)
+                .map(|state| state.primary_agent())
+                .unwrap_or_default()
+        };
+        Self::shape_preview_transcript_for_agent(store, session_id, &agent, transcript)
+    }
+
+    /// Agent-aware preview shaping used by regenerate/sample routes. The explicit agent is needed
+    /// because a thread can run a non-entry roster member; the compatibility wrapper above retains
+    /// the original entry-agent signature for other hosts.
+    #[must_use]
+    pub(crate) fn shape_preview_transcript_for_agent(
+        store: &Arc<Self>,
+        session_id: &str,
+        agent: &str,
+        transcript: &[HarnessMessage],
+    ) -> crate::plugin::ChatPreloadPreviewResult {
+        use crate::plugin::{
+            CHAT_PRELOAD_PLUGIN_NAME, shape_chat_preload_preview,
+            shape_unsupported_chat_preload_preview,
+        };
+        use crate::store::plugin_runtime::{StoreChatPreloadRuntime, StoreSessionSettingsProvider};
+
+        // Preset identity and the instruction ladder are snapshots only for choosing/shaping the
+        // policy. The provider itself is live: every settings/source read below re-enters the store
+        // after this guard has been dropped.
+        let (chat, system_instruction, had_leading_system) = {
+            let inner = store.lock();
+            let state = inner.session(session_id);
+            let chat = state.is_some_and(|state| state.record.preset.name == "chat");
+            let system_instruction = state
+                .map(|state| state.instruction_for(agent, &inner.host_agents).0)
+                .unwrap_or_default();
+            let had_leading_system = transcript
+                .first()
+                .is_some_and(|message| matches!(message, HarnessMessage::System { .. }));
+            (chat, system_instruction, had_leading_system)
+        };
+        let provider = StoreSessionSettingsProvider::new(
+            Arc::clone(store),
+            session_id,
+            CHAT_PRELOAD_PLUGIN_NAME,
+            crate::plugins::settings_of(CHAT_PRELOAD_PLUGIN_NAME),
+        );
+
+        let mut result = if chat {
+            let preload = StoreChatPreloadRuntime::new(Arc::clone(store), session_id);
+
+            shape_chat_preload_preview(Some(&preload), &provider, transcript)
+        } else {
+            // Unsupported presets still fail clear when a source is configured; disabled or unset
+            // settings return the original transcript unchanged.
+            shape_unsupported_chat_preload_preview(Some(&provider), transcript)
+        };
+
+        // A preview starts without the ordinary turn's request-only system projection. If preload
+        // inserted its source system message at byte zero, the executor would otherwise mistake
+        // that source message for the already-present target instruction and omit the target one.
+        // Restore the target instruction only in that injection case; disabled/unset previews keep
+        // their identity transcript and the executor retains its normal system projection rule.
+        if !had_leading_system
+            && let crate::plugin::ChatPreloadPreviewResult::Transcript(messages) = &mut result
+            && messages
+                .first()
+                .is_some_and(|message| matches!(message, HarnessMessage::System { .. }))
+        {
+            messages.insert(
+                0,
+                HarnessMessage::System {
+                    content: system_instruction,
+                    included: None,
+                    message_id: None,
+                },
+            );
+        }
+
+        result
+    }
 
     /// The [`TurnInput`] of one PREVIEW run: TS's `createThreadAgent(brain)` +
     /// `preview.turn({ transcript, tools: [], signal })` (`api.ts` `postThreadRegenerate` /
@@ -2652,7 +3089,12 @@ fn journal_of<'a>(
     problems: &mut Vec<String>,
     sessions_dir: &std::path::Path,
     session_id: &str,
+    memory: bool,
 ) -> Option<&'a mut HarnessJournal> {
+    if memory {
+        return None;
+    }
+
     if !journals.contains_key(session_id) {
         match HarnessJournal::open(sessions_dir, session_id, None) {
             Ok(journal) => {
@@ -2702,28 +3144,80 @@ fn journal_of<'a>(
 /// One run's release door: release every live question the run owns.
 type TurnActionDoor = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
-/// turn id → the owning run's release door, installed by `build_input` and removed by
-/// the run's settle paths.
-static TURN_ACTION_DOORS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, TurnActionDoor>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+/// A door plus the admission/registration identities that fence late cleanup. The turn id remains
+/// the lookup key, while the epoch and registration prevent an old run from evicting a retry.
+struct ActionReleaseEntry {
+    session_id: String,
+    epoch: u64,
+    registration: u64,
+    door: TurnActionDoor,
+}
 
-fn door_lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, TurnActionDoor>>
-{
+static TURN_ACTION_DOORS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, ActionReleaseEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static NEXT_ACTION_RELEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn door_lock()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, ActionReleaseEntry>> {
     TURN_ACTION_DOORS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Installs the run's release door (W5b-ii). Called from `build_input`, once per claimed
-/// run; a second install under the same key replaces the first (turn ids are unique).
-fn install_action_release(turn_id: &str, door: TurnActionDoor) {
-    door_lock().insert(turn_id.to_owned(), door);
+/// Installs the run's release door and returns the registration carried by `RunKey`.
+fn install_action_release(
+    session_id: &str,
+    epoch: u64,
+    turn_id: &str,
+    door: TurnActionDoor,
+) -> u64 {
+    let registration = NEXT_ACTION_RELEASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    door_lock().insert(
+        turn_id.to_owned(),
+        ActionReleaseEntry {
+            session_id: session_id.to_owned(),
+            epoch,
+            registration,
+            door,
+        },
+    );
+    registration
 }
 
-/// Removes the run's release door at its settle. Idempotent: an unknown turn is a no-op.
+/// Removes the current door for DELETE's removed-turn enumeration. The store guard is still held,
+/// so no same-id recreate can install a replacement between removal and this cleanup.
 fn remove_action_release(turn_id: &str) {
     door_lock().remove(turn_id);
+}
+
+/// Removes only the door installed by this claim. A replacement under the same turn id survives.
+fn remove_action_release_generation(
+    session_id: &str,
+    epoch: u64,
+    turn_id: &str,
+    registration: u64,
+) {
+    let mut doors = door_lock();
+    if doors.get(turn_id).is_some_and(|entry| {
+        entry.session_id.as_str() == session_id
+            && entry.epoch == epoch
+            && entry.registration == registration
+    }) {
+        doors.remove(turn_id);
+    }
+}
+
+fn remove_action_releases_for_turn(session_id: &str, epoch: u64, turn_id: &str) {
+    door_lock().retain(|id, entry| {
+        id.as_str() != turn_id || entry.session_id.as_str() != session_id || entry.epoch != epoch
+    });
+}
+
+fn remove_action_releases_for_session(session_id: &str, epoch: Option<u64>) {
+    door_lock().retain(|_, entry| {
+        entry.session_id.as_str() != session_id || epoch.is_some_and(|wanted| entry.epoch != wanted)
+    });
 }
 
 /// THE DOOR THE LAUNCH ROUND CALLS (`turn.rs::answer_tool_cancel`): release every live
@@ -2732,7 +3226,9 @@ fn remove_action_release(turn_id: &str) {
 /// `action.closed` frame per release with the contract's `cancelled` reason. An unknown
 /// or settled turn answers an empty list (the run already expired its questions).
 pub fn release_action_requests_for_call(turn_id: &str) -> Vec<String> {
-    let door = door_lock().get(turn_id).cloned();
+    let door = door_lock()
+        .get(turn_id)
+        .map(|entry| Arc::clone(&entry.door));
 
     match door {
         Some(door) => door(),
@@ -2764,47 +3260,188 @@ pub fn release_action_requests_for_call(turn_id: &str) -> Vec<String> {
 // so the fork's seed carries the branch internals and the host's thread-resolution leg is the one
 // part a branch skips — the seed, the ledger kind and the await are shared as-is.
 
-/// turn id → the settlement waiter of one delegated child (W7). Keyed by the CHILD's turn id,
-/// which is unique; installed by [`SessionDelegationHost::run_child`] before the pump starts and
-/// taken by [`SessionStore::settle_turn`] (Some) or by `end_pump`'s drain (None). A static table
-/// for the same reason [`TURN_ACTION_DOORS`] is: the turn state lives behind the store lock and
-/// the sender must outlive it.
-static DELEGATION_WAITERS: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<String, mpsc::UnboundedSender<Option<contract::TurnOutcome>>>,
-    >,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+/// The settlement waiter plus the identities needed to fence a late notification. The sender is
+/// kept outside `SessionState`, so it outlives the store guard and the receiver can await without a
+/// lock held across the await.
+struct DelegationWaiterEntry {
+    session_id: String,
+    epoch: u64,
+    registration: u64,
+    invocation_id: String,
+    sender: mpsc::UnboundedSender<Option<contract::TurnOutcome>>,
+}
 
-fn waiter_lock() -> std::sync::MutexGuard<
-    'static,
-    std::collections::HashMap<String, mpsc::UnboundedSender<Option<contract::TurnOutcome>>>,
-> {
+static DELEGATION_WAITERS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, DelegationWaiterEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static NEXT_DELEGATION_WAITER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn waiter_lock()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<String, DelegationWaiterEntry>> {
     DELEGATION_WAITERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Installs one delegated child's settlement waiter (the host calls it BEFORE `spawn_pump`, so a
-/// pump that claims immediately can never settle into a closed channel).
+/// Installs one delegated child's settlement waiter BEFORE `spawn_pump`, so an immediately
+/// claimed child can never settle into a closed channel.
 fn install_delegation_waiter(
+    session_id: &str,
+    epoch: u64,
     turn_id: &str,
+    invocation_id: &str,
     sender: mpsc::UnboundedSender<Option<contract::TurnOutcome>>,
-) {
-    waiter_lock().insert(turn_id.to_owned(), sender);
+) -> u64 {
+    let registration = NEXT_DELEGATION_WAITER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    waiter_lock().insert(
+        turn_id.to_owned(),
+        DelegationWaiterEntry {
+            session_id: session_id.to_owned(),
+            epoch,
+            registration,
+            invocation_id: invocation_id.to_owned(),
+            sender,
+        },
+    );
+    registration
 }
 
-/// Takes and reports one settled child's outcome (`settle_turn`, under the store lock). An
-/// unknown or already-taken turn is a no-op.
-fn notify_delegation_settled(turn_id: &str, outcome: Option<contract::TurnOutcome>) {
-    if let Some(sender) = waiter_lock().remove(turn_id) {
-        let _ = sender.send(outcome);
+fn delegation_waiter_registration(session_id: &str, epoch: u64, turn_id: &str) -> Option<u64> {
+    waiter_lock().get(turn_id).and_then(|entry| {
+        (entry.session_id.as_str() == session_id && entry.epoch == epoch)
+            .then_some(entry.registration)
+    })
+}
+
+fn take_delegation_waiter_generation(
+    session_id: &str,
+    epoch: u64,
+    turn_id: &str,
+    registration: Option<u64>,
+    invocation_id: &str,
+) -> Option<DelegationWaiterEntry> {
+    let mut waiters = waiter_lock();
+    let matches = waiters.get(turn_id).is_some_and(|entry| {
+        entry.session_id.as_str() == session_id
+            && entry.epoch == epoch
+            && (registration.is_some_and(|wanted| entry.registration == wanted)
+                || entry.invocation_id.as_str() == invocation_id)
+    });
+
+    if matches {
+        waiters.remove(turn_id)
+    } else {
+        None
     }
 }
 
-/// Drops every waiter whose turn belongs to one lane (`end_pump`, under the store lock): the
-/// pump drained without settling them — a stop request, a dispose or a claim failure — so the
-/// host reads `None` ("the child never started") instead of hanging on a sender nobody owns.
-fn drain_delegation_waiters_for_lane(state: &SessionState, lane_key: &str) {
+/// Takes and reports one settled child's outcome. An unknown or already-taken turn is a no-op.
+fn notify_delegation_settled(turn_id: &str, outcome: Option<contract::TurnOutcome>) {
+    if let Some(entry) = waiter_lock().remove(turn_id) {
+        let _ = entry.sender.send(outcome);
+    }
+}
+
+fn notify_delegation_settled_generation(
+    session_id: &str,
+    epoch: u64,
+    turn_id: &str,
+    registration: Option<u64>,
+    invocation_id: &str,
+    outcome: Option<contract::TurnOutcome>,
+) {
+    if let Some(entry) =
+        take_delegation_waiter_generation(session_id, epoch, turn_id, registration, invocation_id)
+    {
+        let _ = entry.sender.send(outcome);
+    }
+}
+
+fn cleanup_run_releases(
+    session_id: &str,
+    epoch: u64,
+    turn_id: &str,
+    action_release: u64,
+    delegation_waiter: Option<u64>,
+    invocation_id: &str,
+    outcome: Option<contract::TurnOutcome>,
+) {
+    notify_delegation_settled_generation(
+        session_id,
+        epoch,
+        turn_id,
+        delegation_waiter,
+        invocation_id,
+        outcome,
+    );
+    remove_action_release_generation(session_id, epoch, turn_id, action_release);
+}
+
+/// Drops every waiter/door from one session epoch. `None` means DELETE removed the session before
+/// an epoch was registered; the store guard still excludes a same-id replacement at this point.
+fn cleanup_session_releases(session_id: &str, epoch: Option<u64>) {
+    let senders = {
+        let mut waiters = waiter_lock();
+        let keys: Vec<String> = waiters
+            .iter()
+            .filter(|(_, entry)| {
+                entry.session_id.as_str() == session_id
+                    && epoch.is_none_or(|wanted| entry.epoch == wanted)
+            })
+            .map(|(turn_id, _)| turn_id.clone())
+            .collect();
+
+        keys.into_iter()
+            .filter_map(|turn_id| waiters.remove(&turn_id))
+            .map(|entry| entry.sender)
+            .collect::<Vec<_>>()
+    };
+
+    // The table lock is released before notification; no receiver task await runs under either
+    // static lock. The store guard may still be held, matching settle_turn's existing pattern.
+    for sender in senders {
+        let _ = sender.send(None);
+    }
+    remove_action_releases_for_session(session_id, epoch);
+}
+
+/// DELETE's successful-removal cleanup: enumerate every removed turn, then sweep any registration
+/// that raced the enumeration. All operations are idempotent and fenced to the removed epoch.
+pub(crate) fn cleanup_removed_session(session_id: &str, epoch: Option<u64>, turn_ids: &[String]) {
+    for turn_id in turn_ids {
+        notify_delegation_settled(turn_id, None);
+        remove_action_release(turn_id);
+    }
+    cleanup_session_releases(session_id, epoch);
+}
+
+fn cleanup_turn_epoch(session_id: &str, epoch: u64, turn_id: &str) {
+    let entry = {
+        let mut waiters = waiter_lock();
+        let matches = waiters
+            .get(turn_id)
+            .is_some_and(|entry| entry.session_id.as_str() == session_id && entry.epoch == epoch);
+        if matches {
+            waiters.remove(turn_id)
+        } else {
+            None
+        }
+    };
+
+    if let Some(entry) = entry {
+        let _ = entry.sender.send(None);
+    }
+    remove_action_releases_for_turn(session_id, epoch, turn_id);
+}
+
+/// Drops every waiter and action door whose turn belongs to one lane (`end_pump`, under the store
+/// lock). The epoch predicate keeps a stale pump away from a recreated same-id session.
+fn drain_turn_releases_for_lane(
+    state: &SessionState,
+    session_id: &str,
+    epoch: u64,
+    lane_key: &str,
+) {
     if lane_key.is_empty() {
         return;
     }
@@ -2812,15 +3449,12 @@ fn drain_delegation_waiters_for_lane(state: &SessionState, lane_key: &str) {
     let queued: Vec<String> = state
         .turns
         .iter()
-        .filter(|(_, turn)| {
-            turn.record.thread_id.as_deref() == Some(lane_key)
-                && waiter_lock().contains_key(&turn.record.id)
-        })
+        .filter(|(_, turn)| turn.record.thread_id.as_deref() == Some(lane_key))
         .map(|(turn_id, _)| turn_id.clone())
         .collect();
 
     for turn_id in queued {
-        notify_delegation_settled(&turn_id, None);
+        cleanup_turn_epoch(session_id, epoch, &turn_id);
     }
 }
 
@@ -2830,6 +3464,7 @@ fn drain_delegation_waiters_for_lane(state: &SessionState, lane_key: &str) {
 pub struct SessionDelegationHost {
     store: SessionStore,
     session_id: String,
+    epoch: u64,
 }
 
 impl SessionDelegationHost {
@@ -2839,7 +3474,13 @@ impl SessionDelegationHost {
         Self {
             store: store.clone(),
             session_id: session_id.to_owned(),
+            epoch: session_epoch(session_id),
         }
+    }
+
+    fn is_current(&self, inner: &StoreInner) -> bool {
+        inner.sessions.contains_key(&self.session_id)
+            && current_session_epoch(&self.session_id) == Some(self.epoch)
     }
 
     /// The child's terminal facts, addressed by the SEEDED invocation id (TS's D1 rule: the
@@ -2851,6 +3492,9 @@ impl SessionDelegationHost {
         invocation_id: &str,
     ) -> Option<crate::store::session::AgentInvocationRecord> {
         let inner = self.store.lock();
+        if !self.is_current(&inner) {
+            return None;
+        }
         let state = inner.session(&self.session_id)?;
 
         state
@@ -2865,6 +3509,9 @@ impl SessionDelegationHost {
 impl crate::ports::DelegationHost for SessionDelegationHost {
     fn roster(&self) -> Vec<crate::ports::DelegationRosterEntry> {
         let inner = self.store.lock();
+        if !self.is_current(&inner) {
+            return Vec::new();
+        }
         let Some(state) = inner.session(&self.session_id) else {
             return Vec::new();
         };
@@ -2901,6 +3548,9 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
             // link the child's run token to it (the claim path mints a CHILD of `child_token`).
             let child_token = CancellationToken::new();
             let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // The waiter is installed in the resolution guard, BEFORE another lane pump can claim
+            // the queued child. The receiver stays outside the guard and is awaited lock-free.
+            let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
 
             // ---------------------------------------------------------------
             // THE RESOLUTION LEG — one guard region: the guards TS's `runAgent`
@@ -2909,6 +3559,12 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
             // ---------------------------------------------------------------
             let resolution = {
                 let mut inner = self.store.lock();
+                if !self.is_current(&inner) {
+                    return Err(format!(
+                        "Session \"{}\" is no longer available, so the delegation cannot run.",
+                        self.session_id
+                    ));
+                }
                 let Some(state) = inner.session_mut(&self.session_id) else {
                     return Err(format!(
                         "Session \"{}\" is no longer available, so the delegation cannot run.",
@@ -3061,17 +3717,29 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
                     return Err(error.message);
                 }
 
+                // Install while the resolution guard is still held. A sibling pump cannot claim
+                // this turn until the guard drops, so its RunKey captures this exact waiter.
+                install_delegation_waiter(
+                    &self.session_id,
+                    self.epoch,
+                    &turn_id,
+                    &run_seed.invocation_id,
+                    wait_tx,
+                );
+
                 (turn_id, child_thread, run_seed)
             };
 
             let (turn_id, child_thread, run_seed) = resolution;
 
             // The frames a queued turn publishes (the submit path's pair, `sessions.ts:5989-6000`),
-            // read under one short guard so the row and the patch agree.
+            // read under one short guard so the row and the patch agree. A same-id recreate has a
+            // new epoch, so the old host publishes nothing into it.
             {
                 let inner = self.store.lock();
 
-                if let Some(state) = inner.session(&self.session_id) {
+                let current = self.is_current(&inner);
+                if current && let Some(state) = inner.session(&self.session_id) {
                     let row = state
                         .turns
                         .get(&turn_id)
@@ -3113,17 +3781,23 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
             // call cascades into the child run, and the timeout — when armed —
             // cancels it on its own clock.
             // ---------------------------------------------------------------
-            let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
-            install_delegation_waiter(&turn_id, wait_tx);
-
-            // START (OR JOIN) THE CHILD'S LANE PUMP: the single-flight invariant is per
-            // conversation and the child IS its own conversation, so the pump runs the child
-            // turn exactly like a submitted task — and the waiter above is installed FIRST, so
-            // a pump that claims immediately can never settle into a closed channel.
             {
                 let mut inner = self.store.lock();
-                self.store
-                    .spawn_pump(&mut inner, &self.session_id, &child_thread);
+
+                // The waiter was installed atomically with the queued turn. DELETE may have landed
+                // after resolution; in that case its epoch sweep already released the waiter. Do
+                // not spawn into a missing/fresh session, but keep the wait path so the child gets
+                // the same deterministic never-started refusal rather than racing two errors.
+                if self.is_current(&inner) {
+                    // START (OR JOIN) THE CHILD'S LANE PUMP: the single-flight invariant is per
+                    // conversation and the child IS its own conversation, so the pump runs the child
+                    // turn exactly like a submitted task — and the waiter above is installed FIRST,
+                    // so a pump that claims immediately can never settle into a closed channel.
+                    self.store
+                        .spawn_pump(&mut inner, &self.session_id, &child_thread);
+                } else {
+                    cleanup_turn_epoch(&self.session_id, self.epoch, &turn_id);
+                }
             }
 
             let watcher_token = CancellationToken::new();
@@ -3164,8 +3838,8 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
 
             // The child run itself: the lane pump claims it, the turn loop registers the seeded
             // ledger row and settles; the pump's `settle_turn` sends the outcome (or `end_pump`
-            // drops `None` when the turn never ran). The host awaits WITHOUT holding any lock —
-            // the pump's own executor call runs the same way.
+            // drops `None` when the turn never ran). DELETE's removed-turn drain releases this
+            // wait without holding the store guard across the await.
             let settled = wait_rx.recv().await;
 
             watcher_token.cancel();
@@ -3214,6 +3888,12 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
             use crate::tools::thread_fork as fork;
 
             let mut inner = self.store.lock();
+            if !self.is_current(&inner) {
+                return Err(format!(
+                    "Session \"{}\" is no longer available, so the fork cannot run.",
+                    self.session_id
+                ));
+            }
             let Some(state) = inner.session_mut(&self.session_id) else {
                 return Err(format!(
                     "Session \"{}\" is no longer available, so the fork cannot run.",
@@ -3382,7 +4062,7 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
             // THE WAITER FIRST (so a pump that claims immediately can never settle into a
             // closed channel), THEN the pump.
             let (wait_tx, wait_rx) = mpsc::unbounded_channel();
-            install_delegation_waiter(&turn_id, wait_tx);
+            install_delegation_waiter(&self.session_id, self.epoch, &turn_id, &branch_id, wait_tx);
 
             self.store
                 .spawn_pump(&mut inner, &self.session_id, &branch_id);
@@ -3448,7 +4128,8 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
             }
 
             // The branch's own lane settles it; the waiter carries `Some(outcome)` when the
-            // turn settled and `None` when the lane drained without settling it.
+            // turn settled and `None` when the lane drained without settling it. DELETE's
+            // session-epoch drain releases this wait as well.
             let settled = handle.settled.recv().await.flatten();
 
             watcher_token.cancel();
@@ -3528,14 +4209,22 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
 
             // THE TERMINAL TRANSITION (`finishBranch`, idempotent): the record freezes with
             // the branch's committed transcript, the answer and the error.
-            let messages = self
-                .store
-                .thread_messages(&self.session_id, &handle.branch_id);
+            let messages = {
+                let inner = self.store.lock();
+                if self.is_current(&inner) {
+                    drop(inner);
+                    self.store
+                        .thread_messages(&self.session_id, &handle.branch_id)
+                } else {
+                    None
+                }
+            };
 
             {
                 let mut inner = self.store.lock();
 
-                if let Some(state) = inner.sessions.get_mut(&self.session_id) {
+                let current = self.is_current(&inner);
+                if current && let Some(state) = inner.sessions.get_mut(&self.session_id) {
                     state.finish_branch_record(
                         &handle.branch_id,
                         match status {
@@ -3728,8 +4417,79 @@ impl SessionStore {
 // Free helpers
 // ---------------------------------------------------------------------------
 
+/// Settles the LIVE recorded fold and returns its terminal ops with wire identity and the final
+/// record-enriched row. The concrete projector's inherent `settle_with_ops` is reached through the
+/// `Any` supertrait; custom projectors retain their legacy `settle()` behavior and still publish the
+/// authoritative `turn` row. No event is replayed here, so a terminal frame cannot duplicate the
+/// ops the recorder already published for those events.
+fn settle_recorded_turn(turn: &mut TurnState, status: &str, at: u64) -> Vec<Value> {
+    let concrete = {
+        let projector: &mut dyn std::any::Any = &mut *turn.projector;
+
+        projector
+            .downcast_mut::<crate::projector::TurnProjector>()
+            .map(|projector| projector.settle_with_ops(status, at))
+    };
+
+    let mut ops = match concrete {
+        Some(ops) => ops,
+        None => {
+            turn.projector.settle(status, at);
+
+            vec![crate::projector::turn_summary_op(turn.row())]
+        }
+    };
+
+    // `ProjectorFactory::create()` sees no turn record. Replace the fold's placeholder `turn` row
+    // with the store's enriched row, then stamp every section/node reference with the wire turn id.
+    let row = turn.row();
+
+    for op in &mut ops {
+        if op.get("op").and_then(Value::as_str) == Some("turn") {
+            op["summary"] = row.clone();
+        }
+    }
+
+    crate::projector::stamp_display_ops(&turn.record.id, ops)
+}
+
+/// Publishes one display frame after moving the three turn-fold counters exactly once. The
+/// terminal publisher calls this immediately after `turn.upsert`; the event recorder calls it after
+/// `run.event`. As in `api-events.ts`, the frame reports the display counter while the owning turn
+/// and event counters move beside it.
+fn publish_display_ops(
+    store: &SessionStore,
+    session_id: &str,
+    turn_id: &str,
+    thread_id: Option<&str>,
+    ops: Vec<Value>,
+) {
+    // `publishViewOps` is silent for an empty op list; an empty frame would otherwise bump all
+    // three fold counters without carrying any display mutation.
+    if ops.is_empty() {
+        return;
+    }
+
+    let key = turn_key(session_id, turn_id);
+
+    let _ = store.hub.bump("turn", Some(&key));
+    let _ = store.hub.bump("turn_display", Some(&key));
+    let _ = store.hub.bump("turn_events", Some(&key));
+
+    let _ = store.hub.publish_with_ops(
+        "display.ops",
+        &[crate::events::ResourceRef::new("turn_display", Some(key))],
+        Some(session_id),
+        thread_id,
+        Some(turn_id),
+        json!({ "turn_id": turn_id }),
+        ops,
+    );
+}
+
 /// Publishes the two frames one recorded event produces (`run.event` for the raw stream,
-/// `display.ops` for the compact board), after moving the three turn counters exactly once.
+/// `display.ops` for the compact board). Raw traffic is revision-neutral; `display.ops` moves the
+/// three turn-fold counters exactly once.
 #[allow(clippy::too_many_arguments)]
 fn publish_event_frames(
     store: &SessionStore,
@@ -3742,31 +4502,20 @@ fn publish_event_frames(
 ) {
     let _ = inner;
 
-    store::publish(
-        &store.hub,
+    // `run.event` is opt-in raw traffic and moves NO counter (`stream/protocol.ts`
+    // `HARNESS_WS_KIND_RESOURCES`). The following display publication owns the fold revision.
+    let _ = store.hub.publish(
         "run.event",
-        &[("turn".to_string(), Some(turn_key(session_id, turn_id)))],
+        &[],
         Some(session_id),
         thread_id,
         Some(turn_id),
         row,
-        Vec::new(),
     );
 
-    // The counters moved with the frame above; `display.ops` REPORTS the same numbers
-    // (`api.ts:1046-1067`, which bumps the trio and publishes both kinds from one signal).
-    let _ = store.hub.publish_with_ops(
-        "display.ops",
-        &[crate::events::ResourceRef::new(
-            "turn_display",
-            Some(turn_key(session_id, turn_id)),
-        )],
-        Some(session_id),
-        thread_id,
-        Some(turn_id),
-        json!({ "turn_id": turn_id }),
-        ops,
-    );
+    // `display.ops` moves the turn/display/event fold counters once after the raw event frame and
+    // reports the resulting display revision (`api.ts:1445-1464`).
+    publish_display_ops(store, session_id, turn_id, thread_id, ops);
 }
 
 /// `sessions.ts:7104-7144` `addUsage`: the running tally of two provider reports. `cached` stays
@@ -4124,3 +4873,110 @@ impl SessionStore {
 
 // The `start` frame's invocation identity is `contract::HarnessThread`; the recorder destructures it
 // directly (`record_event`), and the session-level join lives in `note_invocation_thread`.
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn removed_session_cleanup_is_idempotent_and_empties_both_tables() {
+        let session_id = "lifecycle-delete-cleanup-session";
+        let turn_id = "lifecycle-delete-cleanup-turn";
+        let epoch = session_epoch(session_id);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+
+        install_delegation_waiter(
+            session_id,
+            epoch,
+            turn_id,
+            "lifecycle-delete-invocation",
+            sender,
+        );
+        install_action_release(
+            session_id,
+            epoch,
+            turn_id,
+            Arc::new(|| vec!["request-id".to_owned()]),
+        );
+
+        cleanup_removed_session(session_id, Some(epoch), &[turn_id.to_owned()]);
+
+        assert_eq!(receiver.recv().await, Some(None));
+        assert!(!waiter_lock().contains_key(turn_id));
+        assert!(!door_lock().contains_key(turn_id));
+
+        // A second delete/settle cleanup has nothing left to notify or remove.
+        cleanup_removed_session(session_id, Some(epoch), &[turn_id.to_owned()]);
+        assert!(!waiter_lock().contains_key(turn_id));
+        assert!(!door_lock().contains_key(turn_id));
+        retire_session_epoch(session_id);
+    }
+
+    #[tokio::test]
+    async fn stale_cleanup_cannot_evict_a_recreated_turn_registration() {
+        let session_id = "lifecycle-stale-cleanup-session";
+        let turn_id = "lifecycle-stale-cleanup-turn";
+        let old_epoch = session_epoch(session_id);
+        let (old_sender, _old_receiver) = mpsc::unbounded_channel();
+        let old_waiter = install_delegation_waiter(
+            session_id,
+            old_epoch,
+            turn_id,
+            "lifecycle-old-invocation",
+            old_sender,
+        );
+        let old_door = install_action_release(
+            session_id,
+            old_epoch,
+            turn_id,
+            Arc::new(|| Vec::<String>::new()),
+        );
+
+        // Recreate the same session id: the next admission receives a different epoch even though
+        // the string key and turn id are identical.
+        retire_session_epoch(session_id);
+        let new_epoch = session_epoch(session_id);
+        assert_ne!(old_epoch, new_epoch);
+
+        let (new_sender, mut new_receiver) = mpsc::unbounded_channel();
+        install_delegation_waiter(
+            session_id,
+            new_epoch,
+            turn_id,
+            "lifecycle-new-invocation",
+            new_sender,
+        );
+        install_action_release(
+            session_id,
+            new_epoch,
+            turn_id,
+            Arc::new(|| Vec::<String>::new()),
+        );
+
+        cleanup_run_releases(
+            session_id,
+            old_epoch,
+            turn_id,
+            old_door,
+            Some(old_waiter),
+            "lifecycle-old-invocation",
+            None,
+        );
+
+        assert!(waiter_lock().get(turn_id).is_some_and(|entry| {
+            entry.epoch == new_epoch && entry.invocation_id.as_str() == "lifecycle-new-invocation"
+        }));
+        assert!(
+            door_lock()
+                .get(turn_id)
+                .is_some_and(|entry| entry.epoch == new_epoch)
+        );
+        assert!(new_receiver.try_recv().is_err());
+
+        cleanup_session_releases(session_id, Some(new_epoch));
+        assert_eq!(new_receiver.recv().await, Some(None));
+        assert!(!waiter_lock().contains_key(turn_id));
+        assert!(!door_lock().contains_key(turn_id));
+        retire_session_epoch(session_id);
+    }
+}

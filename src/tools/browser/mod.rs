@@ -80,14 +80,23 @@ pub mod actionability;
 pub mod capture;
 pub mod chromium;
 pub mod gate;
+pub mod history;
 pub mod hosts;
 pub mod instances;
+pub mod keyboard;
+pub mod logs;
+pub mod pages;
+pub mod pointer;
 pub mod pool;
+pub mod scroll;
+pub mod snapshot;
+pub mod state;
 pub mod stub;
+pub mod upload;
 
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, FutureExt};
 
 pub use actionability::{ActionabilityFailure, InteractionFailure};
 pub use capture::{
@@ -95,9 +104,40 @@ pub use capture::{
     WaitUntil,
 };
 pub use gate::{GateDecision, GatePosture, RequestGate};
+pub use history::{HistoryAction, HistoryReceipt, HistoryReport};
 pub use hosts::{BrowserHostMap, HostLauncher, SessionBrowserHost};
-pub use instances::{BrowserRegistry, InstanceSummary};
+pub use instances::{BrowserRegistry, InstanceSummary, InteractionReport, ScrollInteractionReport};
+pub use keyboard::{
+    KeyEvent, KeyEventKind, KeyEventPlan, KeyModifiers, KeySpec, TypeTextSpec, text_event_plan,
+};
+pub use logs::{
+    BrowserLogEntry, BrowserLogReceipt, BrowserObservability, DEFAULT_LOG_MAX_BYTES,
+    LOG_ENTRY_MAX_BYTES, LOG_KIND_MAX_BYTES, LOG_KIND_MAX_ENTRIES, LogKind, LogLimits,
+    MAX_LOG_MAX_BYTES, REQUEST_LOG_INDEX_CAPACITY, redact_request_url, truncate_utf8,
+};
+pub use pages::{
+    MAX_PAGES_PER_INSTANCE, PageCloseOutcome, PageInfo, PageKillReport, PageLookupError,
+    PageOperationReceipt, PageReceipt, PageSummary, PopupMode, PopupOpened, PopupPosture,
+    ResizeReceipt, ResizeReport,
+};
+pub use pointer::{
+    DEFAULT_DRAG_STEPS, DragEvent, DragEventKind, DragSpec, HoverSpec, MAX_DRAG_STEPS,
+    drag_event_plan, hover_event,
+};
 pub use pool::{CapturePool, PoolConfig};
+pub use scroll::{ScrollReport, ScrollSpec, ScrollState, ScrollTarget};
+pub use snapshot::{
+    DEFAULT_SNAPSHOT_MAX_BYTES, SnapshotMode, SnapshotPage, SnapshotSpec, page_utf8,
+};
+pub use state::{
+    BrowserStateLoadReceipt, BrowserStateSaveReceipt, BrowserStorageState, STATE_FIELD_MAX_BYTES,
+    STATE_JSON_MAX_BYTES, STATE_MAX_COOKIES, STATE_MAX_ENTRIES_PER_ORIGIN, STATE_MAX_ORIGINS,
+    STATE_PATH_MAX_BYTES, StateCookie, StateEntry, StateOrigin, StateSameSite, read_storage_state,
+    storage_initialization_script, storage_origin_for_url, write_storage_state,
+};
+pub use upload::{
+    FILE_INPUT_MAX_BYTES, FILE_INPUT_MAX_FILES, FILE_INPUT_MAX_PATH_BYTES, FileInputSpec,
+};
 
 /// The engine's one error type: a model-facing sentence (the TS `HarnessError` role). The
 /// tool doors turn it into their `ToolFailure::Failed` text verbatim; the engine itself
@@ -111,6 +151,155 @@ impl EngineError {
     pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
+}
+
+/// Validate the pair returned by the main-frame scroll-origin read. The tuple order is
+/// `(window.scrollX, window.scrollY)`; both components are CSS-pixel document offsets.
+pub(crate) fn scroll_offset_result(
+    x: f64,
+    y: f64,
+    context: &str,
+) -> Result<(f64, f64), EngineError> {
+    if x.is_finite() && y.is_finite() {
+        Ok((x, y))
+    } else {
+        Err(EngineError::new(format!(
+            "{context} (expected finite numeric scrollX/scrollY in CSS pixels)."
+        )))
+    }
+}
+
+/// Maximum characters retained from one JavaScript dialog message.
+pub const DIALOG_MESSAGE_CHARS: usize = 200;
+/// Bound the per-operation dialog receipt so a noisy page cannot grow it without limit.
+pub const MAX_DIALOG_REPORTS: usize = 16;
+/// Bound the per-operation popup receipt independently of the dialog bound.
+pub const MAX_POPUP_REPORTS: usize = 16;
+/// Bounded post-interaction wait for a real navigation to finish loading.
+pub const NAVIGATION_SETTLE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// One JavaScript dialog and the policy used to answer it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogRecord {
+    /// CDP dialog type: `alert`, `confirm`, `prompt`, or `beforeunload`.
+    pub r#type: String,
+    /// Dialog message, capped at [`DIALOG_MESSAGE_CHARS`] characters.
+    pub message: String,
+    /// The one-call policy used for the answer (`dismiss`, `accept`, or `prompt:text`).
+    pub responded_with: Option<String>,
+}
+
+impl DialogRecord {
+    /// Build a bounded dialog receipt without retaining an unbounded page message.
+    #[must_use]
+    pub fn new(
+        dialog_type: impl Into<String>,
+        message: impl Into<String>,
+        responded_with: Option<String>,
+    ) -> Self {
+        let message = message.into();
+        Self {
+            r#type: dialog_type.into(),
+            message: message.chars().take(DIALOG_MESSAGE_CHARS).collect(),
+            responded_with,
+        }
+    }
+}
+
+/// The per-operation dialog answer policy. `Dismiss` is the safe default; `Prompt` accepts
+/// the dialog and supplies its text to CDP before the JavaScript handler resumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogPolicy {
+    /// Dismiss the dialog (the default no-hang posture).
+    Dismiss,
+    /// Accept the dialog without prompt text.
+    Accept,
+    /// Accept the dialog and supply this prompt response.
+    Prompt(String),
+}
+
+impl Default for DialogPolicy {
+    fn default() -> Self {
+        Self::Dismiss
+    }
+}
+
+impl DialogPolicy {
+    /// Parse the public-door spelling `dismiss|accept|prompt:text`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a model-facing sentence for any other spelling. An empty prompt after
+    /// `prompt:` is valid and means an explicitly empty response.
+    pub fn parse(value: &str) -> Result<Self, EngineError> {
+        match value {
+            "dismiss" => Ok(Self::Dismiss),
+            "accept" => Ok(Self::Accept),
+            _ => value
+                .strip_prefix("prompt:")
+                .map(|text| Self::Prompt(text.to_string()))
+                .ok_or_else(|| {
+                    EngineError::new(format!(
+                        "browser dialog policy must be \"dismiss\", \"accept\", or \"prompt:text\"; received {value:?}."
+                    ))
+                }),
+        }
+    }
+
+    /// Whether CDP should accept rather than dismiss the dialog.
+    #[must_use]
+    pub fn accepts(&self) -> bool {
+        !matches!(self, Self::Dismiss)
+    }
+
+    /// Prompt text when this is a `prompt:` policy.
+    #[must_use]
+    pub fn prompt_text(&self) -> Option<&str> {
+        match self {
+            Self::Prompt(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The stable policy spelling used in `DialogRecord.responded_with`.
+    #[must_use]
+    pub fn as_spec_str(&self) -> String {
+        match self {
+            Self::Dismiss => "dismiss".to_string(),
+            Self::Accept => "accept".to_string(),
+            Self::Prompt(text) => format!("prompt:{text}"),
+        }
+    }
+}
+
+impl std::str::FromStr for DialogPolicy {
+    type Err = EngineError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+/// Dialog and popup news collected during one operation window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OperationEvents {
+    /// Dialogs answered with dismissal, in observation order.
+    pub dialog_dismissed: Vec<DialogRecord>,
+    /// Dialogs accepted (including prompt answers), in observation order.
+    pub dialog_accepted: Vec<DialogRecord>,
+    /// URLs of popup targets closed by the default close posture.
+    pub popup_closed: Vec<String>,
+}
+
+/// A snapshot of actual main-frame navigation progress.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NavigationState {
+    /// True while the main document is still loading or mid-unload.
+    pub pending: bool,
+    /// True once the new document has committed (or loading has stopped).
+    pub committed: bool,
+    /// Last URL supplied by a navigation event, when one is available.
+    pub url: Option<String>,
 }
 
 /// One open page: the unit the fit ladder re-captures and the instance verbs drive.
@@ -137,8 +326,38 @@ pub trait BrowserSession: Send + Sync {
     /// the engine only exposes the primitive.
     fn set_viewport(&self, width: u32, height: u32) -> BoxFuture<'_, Result<(), EngineError>>;
 
+    /// Actual current emulated geometry for screenshot planning. Legacy third-party sessions
+    /// retain the deployment default; Chromium and the stub override it with live state.
+    fn current_viewport(&self) -> BoxFuture<'_, Result<ViewportSpec, EngineError>> {
+        futures_util::future::ready(Ok(ViewportSpec::default())).boxed()
+    }
+
     /// Scroll the document (the band fallback's `scrollTo` rung).
     fn scroll_to(&self, x: f64, y: f64) -> BoxFuture<'_, Result<(), EngineError>>;
+
+    /// Read the main frame's document-origin offset as `(scrollX, scrollY)` in CSS pixels.
+    /// The read never scrolls or mutates the page. Legacy third-party sessions retain the
+    /// fresh-page zero origin; Chromium and the stub override it with the actual read.
+    fn scroll_offset(&self) -> BoxFuture<'_, Result<(f64, f64), EngineError>> {
+        futures_util::future::ready(Ok((0.0, 0.0))).boxed()
+    }
+
+    /// S1 text/ARIA observation with UTF-8 byte paging. Third-party sessions retain an explicit
+    /// unsupported-operation error until they opt in; Chromium and the stub implement the contract.
+    fn snapshot(&self, _spec: &SnapshotSpec) -> BoxFuture<'_, Result<SnapshotPage, EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser snapshot is not supported by this session.",
+        )))
+        .boxed()
+    }
+
+    /// S2 explicit scroll with a truthful post-action geometry receipt.
+    fn scroll(&self, _spec: &ScrollSpec) -> BoxFuture<'_, Result<ScrollReport, EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser scroll is not supported by this session.",
+        )))
+        .boxed()
+    }
 
     /// The page's current URL (`about:blank` for an injected HTML document — the honest
     /// answer for a document parsed from memory).
@@ -224,6 +443,46 @@ pub trait InstanceLauncher: Send + Sync {
         &self,
         spec: &LaunchSpec,
     ) -> BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>>;
+
+    /// Launch with an explicit popup posture. Keep mode deliberately launches about:blank,
+    /// installs the posture, and only then performs the requested first navigation. This gives
+    /// direct launcher users the same load-time popup behavior as registry start.
+    fn launch_with_popup_posture(
+        &self,
+        spec: &LaunchSpec,
+        posture: PopupPosture,
+    ) -> BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>> {
+        let spec = spec.clone();
+        async move {
+            if posture == PopupPosture::Close {
+                return self.launch(&spec).await;
+            }
+            let mut blank = spec.clone();
+            blank.url = None;
+            let handle = self.launch(&blank).await?;
+            if let Err(error) = handle.set_popup_posture(PopupPosture::Keep).await {
+                handle.close_instance().await;
+                return Err(error);
+            }
+            if let Some(url) = spec.url.as_deref()
+                && let Err(error) = handle.navigate_url(url, spec.timeout_ms).await
+            {
+                handle.close_instance().await;
+                return Err(error);
+            }
+            Ok(handle)
+        }
+        .boxed()
+    }
+
+    /// Alias for [`InstanceLauncher::launch_with_popup_posture`].
+    fn launch_with_popup_mode(
+        &self,
+        spec: &LaunchSpec,
+        posture: PopupPosture,
+    ) -> BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>> {
+        self.launch_with_popup_posture(spec, posture)
+    }
 }
 
 /// What [`InstanceLauncher::launch`] is asked for.
@@ -284,6 +543,59 @@ pub trait InstanceHandle: Send + Sync {
     /// refused. Every verb clears the window when it starts (TS `beginOp`).
     fn blocked_navigation(&self) -> Option<String>;
 
+    /// Dialog and popup news from the current operation window. Third-party handles keep
+    /// the previous empty-receipt behavior unless they override this accessor.
+    fn operation_events(&self) -> OperationEvents {
+        OperationEvents::default()
+    }
+
+    /// Actual navigation progress, when the handle can observe CDP lifecycle events.
+    fn navigation_state(&self) -> NavigationState {
+        NavigationState::default()
+    }
+
+    /// Drain one per-instance S8 ring. Selection adapters share the instance ring and never change
+    /// the registry's primary page. Third-party handles retain an explicit unsupported result.
+    fn drain_logs(
+        &self,
+        _kind: logs::LogKind,
+        _max_bytes: Option<usize>,
+    ) -> BoxFuture<'_, Result<logs::BrowserLogReceipt, EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser instance logs are not supported by this handle.",
+        )))
+        .boxed()
+    }
+
+    /// Save this instance's context cookies and legally readable live-origin localStorage to an
+    /// explicit user path. The receipt contains path/counts only.
+    fn save_state(
+        &self,
+        _path: &std::path::Path,
+    ) -> BoxFuture<'_, Result<state::BrowserStateSaveReceipt, EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser state save is not supported by this handle.",
+        )))
+        .boxed()
+    }
+
+    /// Import a Playwright storageState document into the existing context without a restart.
+    fn load_state(
+        &self,
+        _path: &std::path::Path,
+    ) -> BoxFuture<'_, Result<state::BrowserStateLoadReceipt, EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser state load is not supported by this handle.",
+        )))
+        .boxed()
+    }
+
+    /// Give event pumps a chance to catch up and wait for the current navigation to finish.
+    /// The default is immediately ready for handles without lifecycle tracking.
+    fn wait_for_navigation(&self, _timeout: Duration) -> BoxFuture<'_, ()> {
+        futures_util::future::ready(()).boxed()
+    }
+
     /// Register the Chromium-disconnect listener (the registry evicts on it, TS
     /// `instances.ts:551-554`).
     fn on_disconnect(&self, listener: DisconnectListener);
@@ -313,8 +625,107 @@ pub trait InstanceHandle: Send + Sync {
     /// Move the instance viewport (the band fallback's `setViewportSize` rung).
     fn set_viewport(&self, width: u32, height: u32) -> BoxFuture<'_, Result<(), EngineError>>;
 
+    /// Actual current emulated geometry for screenshot planning. The default keeps legacy
+    /// third-party handles source-compatible; production handles override the stored value.
+    fn current_viewport(&self) -> BoxFuture<'_, Result<ViewportSpec, EngineError>> {
+        futures_util::future::ready(Ok(ViewportSpec::default())).boxed()
+    }
+
     /// Scroll the document (the band fallback's `scrollTo` rung).
     fn scroll_to(&self, x: f64, y: f64) -> BoxFuture<'_, Result<(), EngineError>>;
+
+    /// Read the live main frame's document-origin offset as `(scrollX, scrollY)` in CSS
+    /// pixels without moving the page. The default preserves the legacy zero-origin seam.
+    fn scroll_offset(&self) -> BoxFuture<'_, Result<(f64, f64), EngineError>> {
+        futures_util::future::ready(Ok((0.0, 0.0))).boxed()
+    }
+
+    // -----------------------------------------------------------------------
+    // S1/S2/S3/S9 CORE — public-ready specs and results, with no door/schema changes.
+    // Default failures keep legacy third-party InstanceHandle implementations source-compatible.
+    // -----------------------------------------------------------------------
+
+    /// Observe text or a compact ARIA tree and page it by UTF-8 bytes.
+    fn snapshot(
+        &self,
+        _spec: &SnapshotSpec,
+    ) -> BoxFuture<'_, Result<SnapshotPage, InteractionFailure>> {
+        futures_util::future::ready(Err(InteractionFailure::Other(EngineError::new(
+            "browser snapshot is not supported by this instance handle.",
+        ))))
+        .boxed()
+    }
+
+    /// Scroll absolutely/relatively and return actual post-action geometry.
+    fn scroll(
+        &self,
+        _spec: &ScrollSpec,
+    ) -> BoxFuture<'_, Result<ScrollReport, InteractionFailure>> {
+        futures_util::future::ready(Err(InteractionFailure::Other(EngineError::new(
+            "browser scroll is not supported by this instance handle.",
+        ))))
+        .boxed()
+    }
+
+    /// Press one Playwright key with per-event modifiers; no modifier state outlives the call.
+    fn press_key(
+        &self,
+        _spec: &KeySpec,
+        _timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        futures_util::future::ready(Err(InteractionFailure::Other(EngineError::new(
+            "browser keyboard input is not supported by this instance handle.",
+        ))))
+        .boxed()
+    }
+
+    /// Type sequentially into an optional selector, or into the current focus when `None`.
+    fn type_text(
+        &self,
+        _spec: &TypeTextSpec,
+        _timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        futures_util::future::ready(Err(InteractionFailure::Other(EngineError::new(
+            "browser focused typing is not supported by this instance handle.",
+        ))))
+        .boxed()
+    }
+
+    /// Move the mouse to one actionable element centre without pressing a button.
+    fn hover(
+        &self,
+        _spec: &HoverSpec,
+        _timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        futures_util::future::ready(Err(InteractionFailure::Other(EngineError::new(
+            "browser hover is not supported by this instance handle.",
+        ))))
+        .boxed()
+    }
+
+    /// Drag source centre to target centre with bounded steps and balanced button masks.
+    fn drag(
+        &self,
+        _spec: &DragSpec,
+        _timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        futures_util::future::ready(Err(InteractionFailure::Other(EngineError::new(
+            "browser drag is not supported by this instance handle.",
+        ))))
+        .boxed()
+    }
+
+    /// Attach one validated local regular file to a file input through `DOM.setFileInputFiles`.
+    fn attach_file(
+        &self,
+        _spec: &FileInputSpec,
+        _timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        futures_util::future::ready(Err(InteractionFailure::Other(EngineError::new(
+            "browser file input attachment is not supported by this instance handle.",
+        ))))
+        .boxed()
+    }
 
     /// THE CLICK (TS `handle.click`, `playwright.ts:2885-2904`): wait the selector to an
     /// actionable state, then dispatch the mouse event at its centre. `click_count` is 2
@@ -328,6 +739,19 @@ pub trait InstanceHandle: Send + Sync {
         timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>>;
 
+    /// Click with a one-operation dialog policy. Handles without dialog support retain
+    /// their previous dismiss-by-default behavior.
+    fn click_with_dialog(
+        &self,
+        selector: &str,
+        button: MouseButton,
+        click_count: u32,
+        timeout_ms: u64,
+        _dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.click(selector, button, click_count, timeout_ms)
+    }
+
     /// THE KEYSTROKES (TS `handle.type`'s first leg, `playwright.ts:2906-2920`): wait the
     /// selector, focus it, then type `text` as real keystrokes (`pressSequentially`
     /// semantics — never a fill). An EMPTY text is the documented focus-only call. Opens
@@ -339,14 +763,172 @@ pub trait InstanceHandle: Send + Sync {
         timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>>;
 
+    /// Type with a one-operation dialog policy. The optional Enter leg shares this policy
+    /// because it does not open a new operation window.
+    fn type_into_with_dialog(
+        &self,
+        selector: &str,
+        text: &str,
+        timeout_ms: u64,
+        _dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.type_into(selector, text, timeout_ms)
+    }
+
     /// THE ENTER LEG (TS `handle.type`'s second leg): Enter on the SAME selector. It does
     /// NOT open a fresh window — the keystrokes and the Enter share one refusal window
-    /// because the model sees one call.
+    /// because the model sees one call. An empty selector is the focused-Enter sentinel used
+    /// by `BrowserRegistry::type_text_with_enter`: it dispatches at the current focus without
+    /// resolving or changing a selector, and therefore performs no focus scroll either.
     fn press_enter(
         &self,
         selector: &str,
         timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>>;
+
+    // -----------------------------------------------------------------------
+    // S5/S6 ADDITIVE PAGE, POPUP, HISTORY AND RESIZE SEAMS
+    //
+    // Every method has a default so existing third-party InstanceHandle implementations remain
+    // source-compatible. The registry's old verbs continue to use its primary handle; page
+    // callers use `page`/`select_page` to obtain an additive selection adapter.
+    // -----------------------------------------------------------------------
+
+    /// Close the whole browser instance, not merely this handle's page. Legacy handles inherit
+    /// their old `close` behavior; multi-page engines override it with context-wide teardown.
+    fn close_instance(&self) -> BoxFuture<'_, ()> {
+        self.close()
+    }
+
+    /// Select the popup posture for subsequently observed targets. `Close` preserves D5.
+    fn set_popup_posture(&self, _posture: PopupPosture) -> BoxFuture<'_, Result<(), EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser instance does not support kept popups.",
+        )))
+        .boxed()
+    }
+
+    /// Current popup posture; legacy handles retain the close-and-report default.
+    #[must_use]
+    fn popup_posture(&self) -> PopupPosture {
+        PopupPosture::Close
+    }
+
+    /// Bounded popup-opened page/url receipts for the current operation window.
+    #[must_use]
+    fn popup_opened(&self) -> Vec<PopupOpened> {
+        Vec::new()
+    }
+
+    /// List stable page ids and current document metadata in creation order.
+    fn pages(&self) -> BoxFuture<'_, Result<Vec<PageInfo>, EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser page listing is not supported by this instance handle.",
+        )))
+        .boxed()
+    }
+
+    /// Alias for [`InstanceHandle::pages`] used by selection-oriented callers.
+    fn list_pages(&self) -> BoxFuture<'_, Result<Vec<PageInfo>, EngineError>> {
+        self.pages()
+    }
+
+    /// Return an additive handle bound to one stable page id. Unknown and closed ids retain
+    /// distinct [`PageLookupError`] sentences through the engine error.
+    fn page(&self, _page_id: &str) -> BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser page selection is not supported by this instance handle.",
+        )))
+        .boxed()
+    }
+
+    /// Selection-adapter alias; it does not change the registry's primary handle.
+    fn select_page(
+        &self,
+        page_id: &str,
+    ) -> BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>> {
+        self.page(page_id)
+    }
+
+    /// Open a page in the SAME browser context, inheriting the request gate and viewport.
+    fn open_page(
+        &self,
+        _source: &PageSource,
+        _timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<PageInfo, EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser page creation is not supported by this instance handle.",
+        )))
+        .boxed()
+    }
+
+    /// Alias for [`InstanceHandle::open_page`].
+    fn new_page(
+        &self,
+        source: &PageSource,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<PageInfo, EngineError>> {
+        self.open_page(source, timeout_ms)
+    }
+
+    /// Close one page, promoting the oldest remaining page when the primary is removed.
+    fn close_page(&self, _page_id: &str) -> BoxFuture<'_, Result<PageCloseOutcome, EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser page kill is not supported by this instance handle.",
+        )))
+        .boxed()
+    }
+
+    /// Dispatch a history action through the additive seam. Implementors only need to override
+    /// the three concrete verbs; this default preserves their behavior.
+    fn history(
+        &self,
+        action: HistoryAction,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), EngineError>> {
+        match action {
+            HistoryAction::Back => self.back(timeout_ms),
+            HistoryAction::Forward => self.forward(timeout_ms),
+            HistoryAction::Reload => self.reload(timeout_ms),
+        }
+    }
+
+    /// Navigate one entry backward in this page's own joint session history.
+    fn back(&self, _timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser back history is not supported by this instance handle.",
+        )))
+        .boxed()
+    }
+
+    /// Navigate one entry forward in this page's own joint session history.
+    fn forward(&self, _timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser forward history is not supported by this instance handle.",
+        )))
+        .boxed()
+    }
+
+    /// Reload this page without recreating its context or losing its other pages.
+    fn reload(&self, _timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser reload is not supported by this instance handle.",
+        )))
+        .boxed()
+    }
+
+    /// Resize this page through CDP emulation and update its cached capture geometry.
+    fn resize(&self, _viewport: ViewportSpec) -> BoxFuture<'_, Result<(), EngineError>> {
+        futures_util::future::ready(Err(EngineError::new(
+            "browser live resize is not supported by this instance handle.",
+        )))
+        .boxed()
+    }
+
+    /// Borrowed-spec alias for public-door adapters.
+    fn resize_viewport(&self, viewport: &ViewportSpec) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.resize(*viewport)
+    }
 }
 
 /// The disconnect callback the registry installs on a handle.

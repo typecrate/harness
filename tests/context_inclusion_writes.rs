@@ -161,7 +161,7 @@ impl TurnExecutor for EchoExecutor {
                     stop_reason: typecrate_harness::contract::HarnessStopReason::Stop,
                     usage: None,
                 },
-                pending: Vec::new(),
+                pending: None,
                 thread: None,
             });
 

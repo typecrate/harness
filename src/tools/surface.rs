@@ -32,11 +32,16 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::tools::browser::ViewportSpec;
 use crate::tools::browser::capture::{
     DEFAULT_DEVICE_SCALE_FACTOR, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH,
     DEVICE_SCALE_FACTOR_MAX, DEVICE_SCALE_FACTOR_MIN, VIEWPORT_HEIGHT_MAX, VIEWPORT_HEIGHT_MIN,
     VIEWPORT_WIDTH_MAX, VIEWPORT_WIDTH_MIN,
+};
+use crate::tools::browser::instances::BrowserRegistry;
+use crate::tools::browser::{
+    DIALOG_MESSAGE_CHARS, DialogPolicy, DialogRecord, DragSpec, FileInputSpec, HoverSpec,
+    InstanceLauncher, InstanceSummary, InteractionReport, KeySpec, MAX_POPUP_REPORTS, PageInfo,
+    PageReceipt, PopupOpened, TypeTextSpec, ViewportSpec,
 };
 use crate::tools::canvas::CanvasRegistry;
 
@@ -129,6 +134,45 @@ pub fn read_enum(
             cases.join(", ")
         )),
     }
+}
+
+/// The largest prompt response accepted by the public dialog door. The core record already
+/// bounds dialog *messages* to 200 characters; applying the same bound to the response keeps
+/// `respondedWith` bounded as well. The `prompt:` prefix is seven characters, so the complete
+/// public spelling is at most 207 characters.
+pub const MAX_DIALOG_PROMPT_CHARS: usize = DIALOG_MESSAGE_CHARS;
+
+/// Read the one-operation JavaScript dialog policy. Omission is the safe `dismiss` default;
+/// `accept` and `prompt:text` are delegated to the core parser rather than re-implemented here.
+/// The prompt bound is enforced in the body too, because direct tool calls bypass the schema.
+///
+/// # Errors
+///
+/// The labelled public spelling sentence, or the exact prompt-text ceiling sentence.
+pub fn read_dialog_policy(label: &str, value: Option<&Value>) -> Result<DialogPolicy, String> {
+    let Some(value) = value else {
+        return Ok(DialogPolicy::Dismiss);
+    };
+
+    let Some(text) = value.as_str() else {
+        return Err(format!(
+            "{label} \"dialog\" must be \"dismiss\", \"accept\", or \"prompt:text\"."
+        ));
+    };
+
+    let policy = DialogPolicy::parse(text).map_err(|_| {
+        format!("{label} \"dialog\" must be \"dismiss\", \"accept\", or \"prompt:text\".")
+    })?;
+
+    if let Some(prompt) = policy.prompt_text()
+        && prompt.chars().count() > MAX_DIALOG_PROMPT_CHARS
+    {
+        return Err(format!(
+            "{label} \"dialog\" prompt text must be at most {MAX_DIALOG_PROMPT_CHARS} characters."
+        ));
+    }
+
+    Ok(policy)
 }
 
 /// TS `readInstanceBoolean` (`index.ts:1080-1086`).
@@ -275,6 +319,32 @@ pub fn is_browser_id(value: &str) -> bool {
     };
 
     !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The stable page-id grammar shared by every page-scoped public door. The core ledger allocates
+/// `page-N` ids and never reuses a closed id; the shape check happens before registry selection so
+/// a malformed value cannot be mistaken for an unknown live page.
+pub fn is_page_id(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("page-") else {
+        return false;
+    };
+
+    !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Read the optional stable page selector. `None` means the legacy primary-page path; a present
+/// value must name one of the ids reported by `browser` action `pages`.
+pub fn read_page_id(label: &str, value: Option<&Value>) -> Result<Option<String>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(page_id) = value.as_str().filter(|id| is_page_id(id)) else {
+        return Err(format!(
+            "{label} \"page\" must be a page id like \"page-1\"; action \"pages\" reports the live page ids."
+        ));
+    };
+
+    Ok(Some(page_id.to_string()))
 }
 
 /// The surface id grammar (TS `SURFACE_ID_EXPRESSION`, `router.ts:62`): the kind prefix
@@ -585,17 +655,283 @@ pub fn resolve_surface_target(
 }
 
 // ---------------------------------------------------------------------------
-// The blocked-navigation note (TS `blockedNavigationNote`, instances.ts:218-221)
+// Public operation receipts and the URL-aware blocked-navigation note
 // ---------------------------------------------------------------------------
 
+/// Project dismissed dialogs without leaking the core-only `responded_with` implementation
+/// detail. `DialogRecord::new` has already applied the 200-character message bound, so the
+/// public projection preserves that exact value rather than truncating it a second time.
+fn dismissed_dialog_json(records: &[DialogRecord]) -> Vec<Value> {
+    records
+        .iter()
+        .map(|record| {
+            json!({
+                "type": record.r#type.clone(),
+                "message": record.message.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Project accepted dialogs, including the actual policy used for the answer. A missing
+/// response is omitted instead of inventing a policy the core did not provide.
+fn accepted_dialog_json(records: &[DialogRecord]) -> Vec<Value> {
+    records
+        .iter()
+        .map(|record| {
+            let mut object = serde_json::Map::new();
+            object.insert("type".to_owned(), json!(record.r#type.clone()));
+            object.insert("message".to_owned(), json!(record.message.clone()));
+            if let Some(responded_with) = &record.responded_with {
+                object.insert("respondedWith".to_owned(), json!(responded_with));
+            }
+            Value::Object(object)
+        })
+        .collect()
+}
+
+/// Add the per-operation fields shared by click/type and start/navigate receipts. Empty
+/// event collections stay ABSENT, preserving the old receipt shape when nothing happened;
+/// `navigating` is likewise a true-only marker, never a claim that an empty title is stable.
+fn insert_operation_extras(
+    object: &mut serde_json::Map<String, Value>,
+    dialog_dismissed: &[DialogRecord],
+    dialog_accepted: &[DialogRecord],
+    popup_closed: &[String],
+    navigating: bool,
+) {
+    if !dialog_dismissed.is_empty() {
+        object.insert(
+            "dialogDismissed".to_owned(),
+            json!(dismissed_dialog_json(dialog_dismissed)),
+        );
+    }
+    if !dialog_accepted.is_empty() {
+        object.insert(
+            "dialogAccepted".to_owned(),
+            json!(accepted_dialog_json(dialog_accepted)),
+        );
+    }
+    if !popup_closed.is_empty() {
+        // The core supplies the actual URLs in observation order. In particular, a single
+        // popup is named directly; no tabs/keep-page capability is implied by this field.
+        object.insert("popupClosed".to_owned(), json!(popup_closed));
+    }
+    if navigating {
+        object.insert("navigating".to_owned(), json!(true));
+    }
+}
+
+/// Project the start/navigate summary's blocked-request and operation-event fields.
+pub fn insert_summary_extras(
+    object: &mut serde_json::Map<String, Value>,
+    summary: &InstanceSummary,
+) {
+    if let Some(reason) = summary.blocked_navigation.as_deref() {
+        object.insert(
+            "blockedNavigation".to_owned(),
+            json!(blocked_navigation_note(
+                reason,
+                &summary.previous_url,
+                &summary.url,
+                summary.url_changed,
+                summary.navigating,
+            )),
+        );
+    }
+    insert_operation_extras(
+        object,
+        &summary.dialog_dismissed,
+        &summary.dialog_accepted,
+        &summary.popup_closed,
+        summary.navigating,
+    );
+}
+
+/// Project a click/type report using the core's settled document and per-op event windows.
+pub fn insert_interaction_extras(
+    object: &mut serde_json::Map<String, Value>,
+    report: &InteractionReport,
+) {
+    if let Some(reason) = report.blocked_navigation.as_deref() {
+        object.insert(
+            "blockedNavigation".to_owned(),
+            json!(blocked_navigation_note(
+                reason,
+                &report.previous_url,
+                &report.url,
+                report.url_changed,
+                report.navigating,
+            )),
+        );
+    }
+    insert_operation_extras(
+        object,
+        &report.dialog_dismissed,
+        &report.dialog_accepted,
+        &report.popup_closed,
+        report.navigating,
+    );
+}
+
+/// Project the bounded popup-opened page/url receipts without exposing the core ledger's mutable
+/// storage. The core caps this vector at `MAX_POPUP_REPORTS`; the public door preserves that bound
+/// and observation order rather than inventing a second receipt buffer.
+pub fn insert_popup_opened(object: &mut serde_json::Map<String, Value>, opened: &[PopupOpened]) {
+    if !opened.is_empty() {
+        object.insert(
+            "popupOpened".to_owned(),
+            json!(
+                opened
+                    .iter()
+                    .take(MAX_POPUP_REPORTS)
+                    .map(
+                        |popup| json!({ "pageId": popup.page_id.clone(), "url": popup.url.clone() })
+                    )
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+}
+
+/// Add the stable page identity to an additive page-scoped receipt. Legacy receipts omit these
+/// fields when no explicit page was requested, preserving their exact R9 shape.
+pub fn insert_page_identity(object: &mut serde_json::Map<String, Value>, page: &PageInfo) {
+    object.insert("pageId".to_owned(), json!(page.id.clone()));
+    object.insert("primary".to_owned(), json!(page.primary));
+}
+
+/// Project a core `PageReceipt` for history and resize. Core-only previous-url/bookkeeping fields
+/// stay private; the public receipt carries the actual document, primary state and event news.
+pub fn insert_page_receipt_extras(
+    object: &mut serde_json::Map<String, Value>,
+    receipt: &PageReceipt,
+) {
+    if let Some(reason) = receipt.blocked_navigation.as_deref() {
+        object.insert(
+            "blockedNavigation".to_owned(),
+            json!(blocked_navigation_note(
+                reason,
+                &receipt.previous_url,
+                &receipt.url,
+                receipt.url_changed,
+                receipt.navigating,
+            )),
+        );
+    }
+    insert_operation_extras(
+        object,
+        &receipt.dialog_dismissed,
+        &receipt.dialog_accepted,
+        &receipt.popup_closed,
+        receipt.navigating,
+    );
+    insert_popup_opened(object, &receipt.popup_opened);
+    // New S6 receipts always state the navigation flag, including false. Older R9 receipts keep
+    // their true-only marker through `insert_operation_extras`.
+    object.insert("navigating".to_owned(), json!(receipt.navigating));
+}
+
 /// THE NEWS FOR A CALL THAT SUCCEEDED: the gate can abort a request WITHOUT failing the
-/// verb that caused it (a click on a refused link, a `pressEnter` submitting a form
-/// there), so every op that can move the page reports the refusal here. Two honesty
-/// rules in the wording: it names the RULE, never the refused URL, and it does NOT
-/// claim the page is dead — a refused stylesheet leaves a working page.
+/// verb that caused it. The refusal RULE text is unchanged; only the document-state clause is
+/// derived from the core's actual before/after URL transition. An unchanged URL is NOT
+/// evidence that the refused request was a subresource — a refused main navigation can leave
+/// the same document too — so the unchanged branch explicitly says that the page and its state
+/// were retained rather than inferring a subresource. A settled changed URL names the error
+/// page and the lost state. Pending or unknown transitions make no state-loss claim.
 #[must_use]
-pub fn blocked_navigation_note(reason: &str) -> String {
-    format!(
-        "the browser refused a request this call triggered: {reason}; if that request was the navigation itself, the instance is now on the browser's error page, and its cookies, scroll position, and form state are gone."
-    )
+pub fn blocked_navigation_note(
+    reason: &str,
+    previous_url: &str,
+    url: &str,
+    url_changed: Option<bool>,
+    navigating: bool,
+) -> String {
+    let prefix = format!("the browser refused a request this call triggered: {reason}; ");
+
+    if navigating {
+        return format!(
+            "{prefix}the main document is still navigating; its final url, title, and page state are not settled."
+        );
+    }
+
+    let unchanged = url_changed == Some(false) && !previous_url.is_empty() && previous_url == url;
+    let changed = url_changed == Some(true)
+        && !previous_url.is_empty()
+        && !url.is_empty()
+        && previous_url != url;
+
+    if unchanged {
+        return format!(
+            "{prefix}the page remained unchanged; its cookies, scroll position, and form state were retained."
+        );
+    }
+
+    if changed {
+        return format!(
+            "{prefix}the instance is now on the browser's error page at {url}, and its cookies, scroll position, and form state are gone."
+        );
+    }
+
+    format!("{prefix}the before/after document state is unavailable; no state-loss claim is made.")
+}
+
+// ---------------------------------------------------------------------------
+// Selected-page handle operations
+// ---------------------------------------------------------------------------
+
+/// The public doors' selected-page operation variants. Each variant dispatches to a locked
+/// BrowserRegistry selected-page method so page selection, the entry operation window, and the
+/// final receipt cannot be split by another operation on the same browser entry.
+pub(crate) enum SelectedPageOperation<'a> {
+    PressKey(&'a KeySpec),
+    TypeText(&'a TypeTextSpec, bool),
+    Hover(&'a HoverSpec),
+    Drag(&'a DragSpec),
+    Attach(&'a FileInputSpec),
+}
+
+/// Run one operation on an explicitly selected page through the locked registry methods. The
+/// primary-page doors remain unchanged; this adapter preserves the selected-page receipt and
+/// userType's unknown-instance wording while removing the former raw-handle bypass.
+pub(crate) async fn selected_page_interaction<L: InstanceLauncher>(
+    registry: &BrowserRegistry<L>,
+    id: &str,
+    page_id: &str,
+    tool: &str,
+    _selector: &str,
+    timeout_ms: u64,
+    operation: SelectedPageOperation<'_>,
+) -> Result<InteractionReport, String> {
+    let result = match operation {
+        SelectedPageOperation::TypeText(spec, press_enter) => {
+            registry
+                .type_text_with_enter_page(id, page_id, spec, press_enter, timeout_ms)
+                .await
+        }
+        SelectedPageOperation::PressKey(spec) => {
+            registry.press_key_page(id, page_id, spec, timeout_ms).await
+        }
+        SelectedPageOperation::Hover(spec) => {
+            registry.hover_page(id, page_id, spec, timeout_ms).await
+        }
+        SelectedPageOperation::Drag(spec) => {
+            registry.drag_page(id, page_id, spec, timeout_ms).await
+        }
+        SelectedPageOperation::Attach(spec) => {
+            registry
+                .attach_file_page(id, page_id, spec, timeout_ms)
+                .await
+        }
+    };
+
+    result.map_err(|error| {
+        if tool == "userType" && error.0.starts_with("browser has no live instance") {
+            format!(
+                "userType needs a live browser instance: \"{id}\" is not one, and the browser tool's action \"list\" reports the live ids."
+            )
+        } else {
+            error.0
+        }
+    })
 }

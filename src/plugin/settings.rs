@@ -55,6 +55,13 @@ pub trait SettingsProvider: Send + Sync {
     /// key that selects both the stored values and the declared rules.
     fn owner(&self) -> &str;
 
+    /// Optional host scope identity (the session id for a store-backed provider). Runtime bindings
+    /// use it to reject a provider borrowed from a different session; process-global and in-memory
+    /// providers retain the default `None`.
+    fn scope_id(&self) -> Option<&str> {
+        None
+    }
+
     /// The descriptors THIS plugin declared, which for a host-supplied plugin are NOT in the
     /// build-time catalogue ([`crate::plugins::settings_of`] answers only what this binary ships).
     ///
@@ -177,9 +184,11 @@ impl SettingsProvider for MapSettingsProvider {
         let mut patch = Map::new();
         patch.insert(key.to_owned(), value.cloned().unwrap_or(Value::Null));
 
+        let reset = value.map_or(true, Value::is_null);
         let applied = {
             let mut store = self.lock();
             match store.update(self.owner_ref(), &patch) {
+                Ok(()) if reset => None,
                 Ok(()) => store
                     .get(self.owner_ref(), key)
                     .map(|value| value.to_json()),
@@ -374,12 +383,33 @@ impl<'a> SettingsView<'a> {
         }
     }
 
-    /// A boolean knob, including the JS text spelling: any non-blank string that is not exactly
-    /// `false` (case-insensitive) is TRUE.
+    /// A boolean knob using the framework's `asBoolean` coercion. Only booleans and the exact
+    /// `true`/`false` strings are usable; every other stored shape falls through to the declared
+    /// default and then the caller's fallback (including an empty or arbitrary string).
     #[must_use]
     pub fn boolean(&self, key: &str, fallback: bool) -> bool {
-        let fallback = Value::Bool(fallback);
-        matches!(self.value(key, Some(&fallback)), Value::Bool(true))
+        // Preserve the per-turn snapshot precedence: an unusable snapshot winner falls through to
+        // the declared default, not to a different stored value.
+        let raw = self
+            .data
+            .and_then(|data| data.get(key))
+            .filter(|value| !value.is_null())
+            .cloned()
+            .or_else(|| self.stored_raw(key));
+
+        if let Some(raw) = raw
+            && let Some(value) = boolean_coercion(&raw)
+        {
+            return value;
+        }
+
+        if let Some(default) = self.declared_default(key)
+            && let Some(value) = boolean_coercion(&default)
+        {
+            return value;
+        }
+
+        fallback
     }
 
     /// The plugin's own write: stamp the owner, hand it to the provider, and surface the store's own
@@ -523,6 +553,17 @@ fn clamp(value: f64, min: Option<f64>, max: Option<f64>) -> f64 {
     }
 
     value
+}
+
+/// The framework's `asBoolean`: only real booleans and exact `true`/`false` text are usable.
+/// `None` tells the caller to continue through declared-default/fallback resolution.
+fn boolean_coercion(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::String(text) if text.trim().eq_ignore_ascii_case("true") => Some(true),
+        Value::String(text) if text.trim().eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
 }
 
 /// JS `String(source)` for the non-string winner of a text rule.

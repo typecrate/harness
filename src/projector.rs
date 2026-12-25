@@ -42,9 +42,12 @@
 //!      LOWER (`1-tool-c…` where TypeScript says `2-tool-c…`), stable across live and replay like
 //!      every other id here.
 //!
-//! The pending-tool line (`pending:set` / `PENDING_NODE_ID`) is absent too: this crate's turn
-//! engine runs a tool round to completion before the next request, so from the projector's
-//! point of view nothing is ever "still running".
+//! The pending-tool line (`pending:set` / `PENDING_NODE_ID`) is projected from the pending arrays
+//! carried by `done`, `wakeup`, and `tool_result`. `Option` preserves the wire distinction:
+//! absent `done`/`tool_result` arrays leave or prune state as the reference does, while an
+//! explicit `[]` is an authoritative drain; `wakeup` remains required and always drains. Terminal
+//! settlement also returns the lifecycle ops through `settle_with_ops` for the store's compatibility
+//! publisher.
 //!
 //! TWO PLACES THE STAGE BRIEF AND TYPESCRIPT DISAGREE, AND TYPESCRIPT WINS
 //! ----------------------------------------------------------------------
@@ -65,8 +68,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 
 use crate::contract::{
-    BranchTerminalStatus, HarnessActionChoice, HarnessEvent, HarnessToolOutcome, HarnessUsage,
-    ToolMediaDescriptor, ToolUiBlock, ToolUiPanel,
+    BranchTerminalStatus, HarnessActionChoice, HarnessEvent, HarnessPendingTool,
+    HarnessToolOutcome, HarnessUsage, ToolMediaDescriptor, ToolUiBlock, ToolUiPanel,
 };
 use crate::ports::{Projector, ProjectorFactory, ProjectorSeed};
 
@@ -200,6 +203,23 @@ pub fn outcome_name(outcome: HarnessToolOutcome) -> &'static str {
     }
 }
 
+/// `formatDuration` (`turn-projector.ts:142-151`): the exact pending-line duration spelling.
+/// Rust's `u64` already excludes the TypeScript negative/non-finite refusal arms.
+#[must_use]
+pub fn format_duration(milliseconds: u64) -> String {
+    if milliseconds < 1_000 {
+        return format!("{milliseconds}ms");
+    }
+
+    if milliseconds < 60_000 {
+        return format!("{:.1}s", milliseconds as f64 / 1_000.0);
+    }
+
+    let seconds = milliseconds / 1_000;
+
+    format!("{}m{:02}s", seconds / 60, seconds % 60)
+}
+
 /// `outcomeState` + `outcomeOfResult` (`turn-projector.ts:197-210`): `isError` is the boolean
 /// projection of `outcome`, so a frame that predates `outcome` still reads correctly.
 #[must_use]
@@ -273,6 +293,7 @@ pub fn event_agent(event: &HarnessEvent) -> &str {
         | HarnessEvent::Retry { agent, .. }
         | HarnessEvent::AttemptCommit { agent, .. }
         | HarnessEvent::Wakeup { agent, .. }
+        | HarnessEvent::Progress { agent, .. }
         | HarnessEvent::ActionRequest { agent, .. }
         | HarnessEvent::ActionAnswer { agent, .. }
         | HarnessEvent::BranchStart { agent, .. }
@@ -294,6 +315,7 @@ fn event_thread(event: &HarnessEvent) -> Option<&crate::contract::HarnessThread>
         | HarnessEvent::Retry { thread, .. }
         | HarnessEvent::AttemptCommit { thread, .. }
         | HarnessEvent::Wakeup { thread, .. }
+        | HarnessEvent::Progress { thread, .. }
         | HarnessEvent::ActionRequest { thread, .. }
         | HarnessEvent::ActionAnswer { thread, .. }
         | HarnessEvent::BranchStart { thread, .. }
@@ -346,6 +368,9 @@ struct Attempt {
     node_ids: Vec<String>,
     block_ids: Vec<String>,
     text_keys: Vec<String>,
+    /// Delegate placeholder keys (`call:<callId>`) minted by this attempt. A retry removes only
+    /// placeholders that never adopted an invocation; an adopted child belongs to a later run.
+    section_keys: Vec<String>,
 }
 
 /// One agent flow: the turn's root invocation, or one nested invocation/branch
@@ -392,6 +417,14 @@ pub struct Section {
     attempt: Option<Attempt>,
     started: bool,
     terminal: bool,
+    /// A delegate call opened a row before its child's first frame. Such a row has no invocation
+    /// identity and no nodes, so retry/result/settle can remove it without losing recorded content.
+    placeholder: bool,
+    /// The spawning `tool_call.id`, retained after adoption so the parent's result can settle this row.
+    spawn_call_id: Option<String>,
+    /// The section's authoritative pending-tool snapshot, in call insertion order (`pendingCalls`).
+    /// A present array replaces it; the notice node is only its human-readable projection.
+    pending_calls: Vec<HarnessPendingTool>,
 }
 
 /// The context-bar segment one open prose window is painting, plus the clock its duration is measured
@@ -721,6 +754,12 @@ impl TurnProjector {
                 return index;
             }
 
+            // A queued delegate placeholder takes the child's invocation identity instead of
+            // opening a second row. The spawn call id is the join; the new invocation id is not.
+            if let Some(index) = self.adopt_placeholder(&meta, ops) {
+                return index;
+            }
+
             // A thread record with no parent, no spawning call, no kind and no branch is the
             // TURN's own conversation (`:787-788`), never an agent-spawned child.
             let is_conversation_root = meta.parent_id.is_none()
@@ -947,11 +986,48 @@ impl TurnProjector {
             return;
         };
 
+        // Keep the owning row's stable id across placeholder splices. A placeholder can have a
+        // lower vector index than its parent, so the original numeric index is not a valid cursor
+        // after the first removal (`discardAttempt`:1981-1986).
+        let section_id = self.sections[section].id.clone();
+
+        // Placeholder rows go FIRST, in mint order. Only rows that never adopted an invocation are
+        // discarded; an adopted child belongs to the next run.
+        let mut placeholders: Vec<usize> = attempt
+            .section_keys
+            .iter()
+            .filter_map(|key| {
+                self.sections
+                    .iter()
+                    .position(|section| section.key == *key && section.placeholder)
+            })
+            .collect();
+
+        placeholders.sort_unstable_by(|left, right| right.cmp(left));
+
+        for index in placeholders {
+            self.remove_section(index, ops);
+        }
+
+        // Re-resolve by the stable section id after every splice; vector positions are not stable
+        // identities (`removeSection`, `turn-projector.ts`:1401-1413).
+        let Some(section) = self
+            .sections
+            .iter()
+            .position(|candidate| candidate.id == section_id)
+        else {
+            return;
+        };
+
         if attempt.node_ids.is_empty() {
             return;
         }
 
-        let section_id = self.sections[section].id.clone();
+        let removed_steps = self.sections[section]
+            .nodes
+            .iter()
+            .filter(|node| node.step.is_some() && attempt.node_ids.contains(&node.id))
+            .count();
 
         // A retried attempt's segments leave the bar with its rows: they were never committed, so
         // their bytes were never part of the conversation either (`:1216`). One `context:remove` per
@@ -973,6 +1049,7 @@ impl TurnProjector {
         self.sections[section]
             .nodes
             .retain(|node| !attempt.node_ids.contains(&node.id));
+        self.step_count = self.step_count.saturating_sub(removed_steps as u64);
     }
 
     /// Takes one context-bar segment out of its flow and publishes the removal
@@ -998,6 +1075,284 @@ impl TurnProjector {
             "sectionId": self.sections[section].id,
             "blockId": block_id,
         }));
+    }
+
+    /// Removes one section and every live reference to it (`removeSection`, `:1385-1415`).
+    /// Ordinals are never reused: a later placeholder gets the next id even after this removal.
+    fn remove_section(&mut self, index: usize, ops: &mut Vec<Value>) {
+        if index >= self.sections.len() {
+            return;
+        }
+
+        let section = self.sections.remove(index);
+        let removed_step_ids: Vec<String> = section
+            .nodes
+            .iter()
+            .filter(|node| node.step.is_some())
+            .map(|node| node.id.clone())
+            .collect();
+
+        self.step_count = self
+            .step_count
+            .saturating_sub(removed_step_ids.len() as u64);
+        self.action_steps.retain(|_, step_id| {
+            !removed_step_ids
+                .iter()
+                .any(|removed| removed.as_str() == step_id.as_str())
+        });
+
+        ops.push(json!({
+            "op": "section:remove",
+            "turnId": "",
+            "sectionId": section.id,
+        }));
+
+        // The pending result/block pair is positional. Remove a pair owned by the deleted row and
+        // re-index later rows so the next result cannot settle a segment on the wrong section.
+        self.pending_block = self
+            .pending_block
+            .take()
+            .and_then(|(pending_section, block_id)| {
+                if pending_section == index {
+                    return None;
+                }
+
+                let pending_section = if pending_section > index {
+                    pending_section - 1
+                } else {
+                    pending_section
+                };
+
+                Some((pending_section, block_id))
+            });
+    }
+
+    /// Adopts a delegate placeholder when the child's first frame supplies its invocation identity
+    /// (`adoptPlaceholder`, `:1431-1483`). The original `section:open` remains the row's identity;
+    /// this patch only supplies the run identity and streaming state.
+    fn adopt_placeholder(
+        &mut self,
+        meta: &crate::contract::HarnessThread,
+        ops: &mut Vec<Value>,
+    ) -> Option<usize> {
+        let call_id = meta.call_id.as_deref()?;
+        let index = self.sections.iter().position(|section| {
+            section.placeholder && section.spawn_call_id.as_deref() == Some(call_id)
+        })?;
+
+        {
+            let section = &mut self.sections[index];
+
+            section.key = meta.id.clone();
+            section.placeholder = false;
+            section.started = true;
+            section.invocation_id = Some(meta.id.clone());
+
+            if meta.branch_id.is_some() {
+                section.branch_id = meta.branch_id.clone();
+            }
+
+            if !section.terminal {
+                section.state = "streaming".to_owned();
+            }
+        }
+
+        let mut patch = Map::new();
+
+        patch.insert("invocationId".to_owned(), json!(meta.id));
+
+        if let Some(branch_id) = &meta.branch_id {
+            patch.insert("branchId".to_owned(), json!(branch_id));
+        }
+
+        if !self.sections[index].terminal {
+            patch.insert("state".to_owned(), json!("streaming"));
+        }
+
+        ops.push(section_set(&self.sections[index], &Value::Object(patch)));
+
+        Some(index)
+    }
+
+    /// Mints the row a `delegate` call needs before its child speaks (`delegateOf` + `newSection`).
+    /// Malformed arguments and an empty agent name produce no phantom row.
+    fn mint_delegate_placeholder(
+        &mut self,
+        section: usize,
+        call_id: &str,
+        arguments: &str,
+        ops: &mut Vec<Value>,
+    ) {
+        let Ok(parsed) = serde_json::from_str::<Value>(arguments) else {
+            return;
+        };
+        let Some(agent) = parsed
+            .get("agent")
+            .and_then(Value::as_str)
+            .filter(|agent| !agent.is_empty())
+        else {
+            return;
+        };
+
+        let key = format!("call:{call_id}");
+
+        if self.sections.iter().any(|section| section.key == key) {
+            return;
+        }
+
+        let parent = self.sections[section].id.clone();
+        let mut placeholder = self.mint_section(&key, agent, Some(parent));
+
+        placeholder.placeholder = true;
+        placeholder.spawn_call_id = Some(call_id.to_owned());
+        placeholder.started = false;
+        placeholder.state = "open".to_owned();
+
+        self.sections.push(placeholder);
+        let created = self.sections.len() - 1;
+
+        open_section(&self.sections[created], ops);
+
+        if let Some(attempt) = self.sections[section].attempt.as_mut() {
+            attempt.section_keys.push(key);
+        }
+    }
+
+    /// The exact server-composed pending line (`pendingLineText`, `:2002-2009`). The data snapshot
+    /// lives in `pending:set`; this notice is only the verbatim-renderer half of the same state.
+    fn pending_line_text(&self, section: usize) -> Option<String> {
+        let calls = &self.sections[section].pending_calls;
+
+        if calls.is_empty() {
+            return None;
+        }
+
+        let parts: Vec<String> = calls
+            .iter()
+            .map(|tool| format!("{} {}", tool.name, format_duration(tool.elapsed_ms)))
+            .collect();
+
+        Some(format!("pending · {}", parts.join(" · ")))
+    }
+
+    /// Inserts, rewrites, or removes the one `pending` notice (`syncPendingLine`, `:2011-2039`).
+    /// Unlike ordinary notices this line is NOT preview-capped; its text is composed verbatim.
+    fn sync_pending_line(&mut self, section: usize, ops: &mut Vec<Value>) {
+        let text = self.pending_line_text(section);
+        let existing = self.sections[section]
+            .nodes
+            .iter()
+            .position(|node| node.id == "pending");
+
+        match (text, existing) {
+            (None, Some(position)) => {
+                self.sections[section].nodes.remove(position);
+                ops.push(json!({
+                    "op": "node:remove",
+                    "turnId": "",
+                    "sectionId": self.sections[section].id,
+                    "nodeId": "pending",
+                }));
+            }
+            (Some(text), None) => {
+                let position = self.sections[section].nodes.len();
+
+                self.sections[section].nodes.push(Node {
+                    kind: "notice".to_owned(),
+                    id: "pending".to_owned(),
+                    text,
+                    tone: Some("info".to_owned()),
+                    ..Node::default()
+                });
+
+                ops.push(json!({
+                    "op": "node:insert",
+                    "turnId": "",
+                    "sectionId": self.sections[section].id,
+                    "node": wire_node(&self.sections[section], position),
+                }));
+            }
+            (Some(text), Some(position)) => {
+                let node = &mut self.sections[section].nodes[position];
+
+                if node.kind == "notice" && node.text != text {
+                    node.text = text.clone();
+                    ops.push(json!({
+                        "op": "node:set",
+                        "turnId": "",
+                        "sectionId": self.sections[section].id,
+                        "nodeId": "pending",
+                        "patch": { "text": text },
+                    }));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Replaces one section's pending snapshot (`paintPending`, `:2045-2062`). Duplicate call ids
+    /// keep their first insertion position and their last value, exactly like a JavaScript `Map`.
+    fn paint_pending(
+        &mut self,
+        section: usize,
+        pending: &[HarnessPendingTool],
+        ops: &mut Vec<Value>,
+    ) {
+        let mut snapshot: Vec<HarnessPendingTool> = Vec::new();
+
+        for tool in pending {
+            if let Some(existing) = snapshot
+                .iter_mut()
+                .find(|entry| entry.call_id == tool.call_id)
+            {
+                *existing = tool.clone();
+            } else {
+                snapshot.push(tool.clone());
+            }
+        }
+
+        self.sections[section].pending_calls = snapshot;
+
+        // The wire op carries the authoritative input array, including duplicate call ids. The
+        // internal map keeps the first insertion position and last value, but must not rewrite the
+        // producer's snapshot (`paintPending`, `turn-projector.ts`:2045-2061).
+        let wire = serde_json::to_value(pending).unwrap_or(Value::Null);
+
+        ops.push(json!({
+            "op": "pending:set",
+            "turnId": "",
+            "sectionId": self.sections[section].id,
+            "pending": wire,
+        }));
+        self.sync_pending_line(section, ops);
+    }
+
+    /// Removes one settled call from the snapshot (`prunePending`, `:2064-2075`). An unknown call
+    /// is silence: it must not mint an empty `pending:set` or remove an unrelated notice.
+    fn prune_pending(&mut self, section: usize, call_id: Option<&str>, ops: &mut Vec<Value>) {
+        let Some(call_id) = call_id else {
+            return;
+        };
+        let Some(position) = self.sections[section]
+            .pending_calls
+            .iter()
+            .position(|tool| tool.call_id == call_id)
+        else {
+            return;
+        };
+
+        self.sections[section].pending_calls.remove(position);
+
+        let wire =
+            serde_json::to_value(&self.sections[section].pending_calls).unwrap_or(Value::Null);
+
+        ops.push(json!({
+            "op": "pending:set",
+            "turnId": "",
+            "sectionId": self.sections[section].id,
+            "pending": wire,
+        }));
+        self.sync_pending_line(section, ops);
     }
 
     /// Inserts one notice node (`noticeNode`, `:1251-1273`). A notice is server status, so it
@@ -1346,6 +1701,176 @@ impl TurnProjector {
             }
         }
     }
+
+    /// The lifecycle half of the fold (`settle`, `turn-projector.ts`:4020-4188), returned as ops so
+    /// a store can publish the same terminal ordering it uses for the compiled document.
+    ///
+    /// The [`Projector`] trait's legacy `settle() -> ()` seam cannot carry this list. This inherent
+    /// method is the tested compatibility projection: section removal/patches and abandoned steps
+    /// come first, pending notices are removed next, tails settle last-but-one, and the authoritative
+    /// `turn` row is ALWAYS the final op. A repeated terminal settle and every queued/running
+    /// lifecycle edge emit only that row; the next event reopens a nonterminal fold.
+    #[must_use]
+    pub fn settle_with_ops(&mut self, status: &str, at: u64) -> Vec<Value> {
+        let mut ops = Vec::new();
+
+        // A terminal repeat is row-only. A queued/running settle is still allowed to transition into
+        // the first terminal settle (the store settles new turns as `queued` when they are created).
+        if self
+            .settled_status
+            .as_deref()
+            .is_some_and(is_terminal_status)
+        {
+            self.settled_status = Some(status.to_owned());
+            self.settled_at = Some(at);
+            self.last_applied_at = Some(at);
+            ops.push(turn_summary_op(self.summary()));
+
+            return ops;
+        }
+
+        self.settled_status = Some(status.to_owned());
+        self.settled_at = Some(at);
+        self.last_applied_at = Some(at);
+
+        // A nonterminal lifecycle edge publishes only the current row. It must not abandon open
+        // calls or close sections: the next event continues the same fold.
+        if !is_terminal_status(status) {
+            ops.push(turn_summary_op(self.summary()));
+            return ops;
+        }
+
+        let section_state = section_state_of(status);
+        let abandoned = abandoned_state_of(status);
+
+        // Walk a snapshot of stable section ids, not a live vector of indices. `remove_section`
+        // splices the vector, and the reference settles each row in mint order: a never-ran
+        // placeholder is removed at its own turn, while later rows are still closed afterwards
+        // (`settle`, `turn-projector.ts`:4039-4087).
+        let section_ids: Vec<String> = self
+            .sections
+            .iter()
+            .map(|section| section.id.clone())
+            .collect();
+
+        for section_id in section_ids {
+            let Some(index) = self
+                .sections
+                .iter()
+                .position(|section| section.id == section_id)
+            else {
+                continue;
+            };
+
+            if self.sections[index].terminal {
+                continue;
+            }
+
+            self.sections[index].terminal = true;
+
+            let unrun_placeholder = self.sections[index].placeholder
+                && self.sections[index].invocation_id.is_none()
+                && self.sections[index].nodes.is_empty();
+
+            if unrun_placeholder {
+                self.remove_section(index, &mut ops);
+                continue;
+            }
+
+            let mut patch = Map::new();
+
+            self.sections[index].state = section_state.to_owned();
+            patch.insert("state".to_owned(), json!(section_state));
+
+            if self.sections[index].started_at.is_none() {
+                self.sections[index].started_at = Some(at);
+                patch.insert("startedAt".to_owned(), json!(at));
+            }
+
+            self.sections[index].ended_at = Some(at);
+            patch.insert("endedAt".to_owned(), json!(at));
+
+            ops.push(section_set(&self.sections[index], &Value::Object(patch)));
+        }
+
+        // Abandon every still-running step and settle its context segment beside it. The whole step
+        // replaces the old object (`step:set`), while the segment receives only the terminal fields.
+        for section_index in 0..self.sections.len() {
+            for node_index in 0..self.sections[section_index].nodes.len() {
+                let Some(step) = self.sections[section_index].nodes[node_index].step.as_mut()
+                else {
+                    continue;
+                };
+
+                if step.get("state").and_then(Value::as_str) != Some("running") {
+                    continue;
+                }
+
+                step["state"] = json!(abandoned);
+                step["endedAt"] = json!(at);
+
+                let no_preview = step
+                    .get("preview")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty);
+
+                if no_preview {
+                    step["preview"] = json!(preview_text(
+                        if status == "cancelled" {
+                            "the turn was cancelled before this call returned"
+                        } else {
+                            "the turn ended before this call returned"
+                        },
+                        PREVIEW_CHARS
+                    ));
+                }
+
+                let step = self.sections[section_index].nodes[node_index]
+                    .step
+                    .clone()
+                    .unwrap_or(Value::Null);
+                let section_id = self.sections[section_index].id.clone();
+
+                ops.push(json!({
+                    "op": "step:set",
+                    "turnId": "",
+                    "sectionId": section_id,
+                    "step": step,
+                }));
+
+                let block_id = format!(
+                    "{}-tool-{}",
+                    self.block_ordinal(),
+                    step.get("id").and_then(Value::as_str).unwrap_or_default()
+                );
+
+                self.patch_block(
+                    section_index,
+                    &block_id,
+                    Map::from_iter([
+                        ("state".to_owned(), json!(abandoned)),
+                        ("endedAt".to_owned(), json!(at)),
+                    ]),
+                    &mut ops,
+                );
+            }
+        }
+
+        // Nothing is pending at a terminal edge. The reference removes the COMPOSED notice here; the
+        // data snapshot is already terminal with the turn and is not re-emitted as a fresh op.
+        for index in 0..self.sections.len() {
+            self.sections[index].pending_calls.clear();
+            self.sync_pending_line(index, &mut ops);
+        }
+
+        self.sync_tails(&mut ops);
+
+        // The row is the terminal barrier: no later op may refer to a section or node this frame did
+        // not already establish, and clients can reconcile every missed mutation from this summary.
+        ops.push(turn_summary_op(self.summary()));
+
+        ops
+    }
 }
 
 impl Projector for TurnProjector {
@@ -1358,6 +1883,17 @@ impl Projector for TurnProjector {
         index: u64,
     ) -> Vec<Value> {
         let mut ops: Vec<Value> = Vec::new();
+
+        // A queued/running settle only seeds the opening row. The first event makes the fold live
+        // again; a terminal settlement stays latched so no later event can reopen a finished turn.
+        if self
+            .settled_status
+            .as_deref()
+            .is_some_and(|status| !is_terminal_status(status))
+        {
+            self.settled_status = None;
+            self.settled_at = None;
+        }
 
         // Every segment this event mints takes THIS event's recorded lane, and nothing else can
         // (`turn-projector.ts:1435 laneOfEvent`). Normalized once, here, so a stamped 0 and an absent
@@ -1461,6 +1997,13 @@ impl Projector for TurnProjector {
                 );
 
                 self.pending_block = Some((section, block_id));
+
+                // A delegate call opens its child's placeholder in the SAME attempt window. Retry
+                // can therefore remove the row by its spawn key, and a clean result can retire it
+                // before any child frame arrives (`turn-projector.ts`:3194-3210).
+                if call.name == "delegate" {
+                    self.mint_delegate_placeholder(section, &call.id, &call.arguments, &mut ops);
+                }
             }
 
             HarnessEvent::ToolResult {
@@ -1472,6 +2015,7 @@ impl Projector for TurnProjector {
                 ui,
                 media,
                 duration_ms,
+                pending,
                 ..
             } => {
                 let outcome = outcome.map(outcome_name);
@@ -1515,6 +2059,28 @@ impl Projector for TurnProjector {
                     );
 
                     self.patch_step(&step_id, patch, &mut ops);
+
+                    // `pendingOf` distinguishes an absent array from a present one. Absence prunes
+                    // only the settled call; `Some([])` replaces the whole snapshot with an empty
+                    // list, exactly like the TypeScript projector (`turn-projector.ts`:3291-3294).
+                    let settled_call_id = self
+                        .sections
+                        .iter()
+                        .flat_map(|section| section.nodes.iter())
+                        .find(|node| node.id == step_id)
+                        .and_then(|node| {
+                            node.step
+                                .as_ref()
+                                .and_then(|step| step.get("callId"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .or_else(|| call_id.clone());
+
+                    match pending.as_deref() {
+                        Some(entries) => self.paint_pending(section, entries, &mut ops),
+                        None => self.prune_pending(section, settled_call_id.as_deref(), &mut ops),
+                    }
 
                     // The SAME segment, settled: the result's length joins `chars`, and `state`,
                     // `endedAt` and the measured span come straight from the record - never a
@@ -1594,6 +2160,49 @@ impl Projector for TurnProjector {
 
                     self.push_step(section, step, false, &mut ops);
                 }
+
+                // The spawning call's result is the child's authoritative completion
+                // (`turn-projector.ts`:3380-3443). A clean result retires a placeholder that never
+                // ran; every other child is settled in place, including an adopted child with nodes.
+                if let Some(call_id) = call_id.as_deref() {
+                    let child = self
+                        .sections
+                        .iter()
+                        .rposition(|candidate| candidate.spawn_call_id.as_deref() == Some(call_id));
+
+                    if let Some(child) = child.filter(|child| *child != section) {
+                        if !self.sections[child].terminal {
+                            let unrun = self.sections[child].placeholder
+                                && self.sections[child].invocation_id.is_none()
+                                && self.sections[child].nodes.is_empty();
+                            let clean = outcome.is_none() || outcome == Some("completed");
+
+                            if unrun && clean {
+                                self.remove_section(child, &mut ops);
+                            } else {
+                                self.sections[child].terminal = true;
+                                let state = if clean {
+                                    "done"
+                                } else if outcome == Some("cancelled") {
+                                    "cancelled"
+                                } else {
+                                    "error"
+                                };
+
+                                // `patchSection` mutates the compiled row as well as publishing the
+                                // patch. Keep those two planes equal for a child ended by its parent's
+                                // result (`turn-projector.ts`:3417-3426).
+                                self.sections[child].state = state.to_owned();
+                                self.sections[child].ended_at = Some(at);
+
+                                ops.push(section_set(
+                                    &self.sections[child],
+                                    &json!({ "state": state, "endedAt": at }),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
 
             HarnessEvent::Usage { usage, .. } => {
@@ -1657,11 +2266,19 @@ impl Projector for TurnProjector {
                 ops.push(turn_op);
             }
 
-            HarnessEvent::Done { message, .. } => {
+            HarnessEvent::Done {
+                message, pending, ..
+            } => {
                 // `done` closes one AGENT turn, not the user's: the root keeps streaming until
                 // the turn settles, and a response still waiting on background work has not
                 // finished at all (`:2307-2321`).
                 //
+                // Only a present array is authoritative. In particular `Some([])` clears a live
+                // snapshot, while an absent array is the ordinary terminal shape and emits nothing.
+                if let Some(entries) = pending.as_deref() {
+                    self.paint_pending(section, entries, &mut ops);
+                }
+
                 // Captured BEFORE the commit clears the window: a `done` frame repeats the response
                 // text, so it counts as an `assistant` segment ONLY when this attempt streamed no
                 // prose (`record.attempt?.textKeys.length > 0`, `:2581`). Otherwise the deltas already
@@ -1703,7 +2320,9 @@ impl Projector for TurnProjector {
 
                 let mut patch = Map::new();
 
-                if self.sections[section].key != ROOT_KEY {
+                if self.sections[section].key != ROOT_KEY
+                    && pending.as_ref().is_none_or(Vec::is_empty)
+                {
                     self.sections[section].terminal = true;
                     self.sections[section].state = "done".to_owned();
                     patch.insert("state".to_owned(), json!("done"));
@@ -1754,6 +2373,10 @@ impl Projector for TurnProjector {
                     None,
                     &mut ops,
                 );
+
+                // The wake line and the data snapshot are two projections of ONE pending array.
+                // Even an empty array is authoritative here and clears the old pending notice.
+                self.paint_pending(section, pending, &mut ops);
             }
 
             HarnessEvent::Error { error, .. } => {
@@ -1777,12 +2400,22 @@ impl Projector for TurnProjector {
                 // to the turn (`:2409-2414`).
                 if self.sections[section].key != ROOT_KEY {
                     self.sections[section].terminal = true;
+                    // Keep the compiled row equal to the section:set frame. Without these two
+                    // mutations a reload would still show the child as streaming with no end.
+                    self.sections[section].state = "error".to_owned();
+                    self.sections[section].ended_at = Some(at);
 
                     ops.push(section_set(
                         &self.sections[section],
                         &json!({ "state": "error", "endedAt": at }),
                     ));
                 }
+            }
+
+            HarnessEvent::Progress { .. } => {
+                // Composition counters are advisory metadata, not prose or a step. The route above
+                // has already opened the event's flow; this compatibility fold deliberately keeps
+                // the display tree unchanged rather than inventing a second progress model.
             }
 
             HarnessEvent::ActionRequest {
@@ -1990,6 +2623,9 @@ impl Projector for TurnProjector {
                     BranchTerminalStatus::Failed => "error",
                 }
                 .to_owned();
+                // `patchSection` in the reference mutates the compiled row as well as publishing
+                // the op; retain `endedAt` here so live and cold displays are identical.
+                self.sections[target].ended_at = Some(at);
 
                 ops.push(section_set(
                     &self.sections[target],
@@ -2028,7 +2664,7 @@ impl Projector for TurnProjector {
         let mut active: Vec<String> = Vec::new();
 
         for section in &self.sections {
-            if section.terminal || !section.started {
+            if section.terminal || section.placeholder || !section.started {
                 continue;
             }
 
@@ -2057,9 +2693,13 @@ impl Projector for TurnProjector {
             "status": status,
             "state": turn_state_of(&status),
             "updatedAt": self.updated_at(),
-            // TS counts NON-placeholder sections; this fold mints no delegation placeholder
-            // (no `delegate` runtime), so every section it made is visible.
-            "sectionCount": self.sections.len(),
+            // A delegate placeholder is a queued address, not a visible flow (`summaryOf`,
+            // `turn-projector.ts`:4331). Adopted children and ordinary flows remain countable.
+            "sectionCount": self
+                .sections
+                .iter()
+                .filter(|section| !section.placeholder)
+                .count(),
             "stepCount": self.step_count,
             "activeAgents": if terminal { Vec::<String>::new() } else { active },
             "blocks": Vec::<Value>::new(),
@@ -2101,69 +2741,11 @@ impl Projector for TurnProjector {
         display
     }
 
-    /// Closes the fold at a terminal status (`settle`, `:2640-2735`).
-    ///
-    /// The Rust [`Projector::settle`] seam returns nothing, so the ops TypeScript emits here
-    /// (`section:set`, the `step:set` for an abandoned call, and the final `turn` frame) are
-    /// not published; the store re-reads `summary()` and `display()` immediately after, which
-    /// is how the same state becomes observable. This method therefore only MUTATES: no flow
-    /// stays `streaming`, and no step stays `running`.
+    /// Closes the fold at a terminal status through the legacy unit-returning seam. New stream
+    /// publishers use [`TurnProjector::settle_with_ops`] directly so the terminal op list is not
+    /// dropped; the store's read models continue to observe the same mutated summary and tree.
     fn settle(&mut self, status: &str, at: u64) {
-        self.settled_status = Some(status.to_owned());
-        self.settled_at = Some(at);
-        self.last_applied_at = Some(at);
-
-        let section_state = section_state_of(status);
-        let abandoned = abandoned_state_of(status);
-
-        for section in &mut self.sections {
-            if section.terminal {
-                continue;
-            }
-
-            section.terminal = true;
-            section.state = section_state.to_owned();
-
-            if section.started_at.is_none() {
-                section.started_at = Some(at);
-            }
-
-            section.ended_at = Some(at);
-        }
-
-        for section in &mut self.sections {
-            for node in &mut section.nodes {
-                let Some(step) = node.step.as_mut() else {
-                    continue;
-                };
-
-                if step.get("state").and_then(Value::as_str) != Some("running") {
-                    continue;
-                }
-
-                step["state"] = json!(abandoned);
-                step["endedAt"] = json!(at);
-
-                // A call the turn outlived says WHY it has no result, instead of pretending an
-                // empty one (`:2686-2695`). No duration is invented for a call that never
-                // reported one.
-                let no_preview = step
-                    .get("preview")
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty);
-
-                if no_preview {
-                    step["preview"] = json!(preview_text(
-                        if status == "cancelled" {
-                            "the turn was cancelled before this call returned"
-                        } else {
-                            "the turn ended before this call returned"
-                        },
-                        PREVIEW_CHARS
-                    ));
-                }
-            }
-        }
+        let _ = self.settle_with_ops(status, at);
     }
 }
 
@@ -2557,6 +3139,13 @@ fn wire_section(section: &Section) -> Value {
     Value::Object(entry)
 }
 
+/// The authoritative turn-row op (`{ op: 'turn', summary }`). The store replaces the placeholder
+/// summary with its record-enriched `TurnState::row` before publishing, preserving id/index/prompt.
+#[must_use]
+pub fn turn_summary_op(summary: Value) -> Value {
+    json!({ "op": "turn", "turnId": "", "summary": summary })
+}
+
 /// One `section:set` op: patches the fields it names and leaves the rest (`:743-751`).
 fn section_set(section: &Section, patch: &Value) -> Value {
     json!({
@@ -2637,13 +3226,21 @@ fn summarize_media(media: &[ToolMediaDescriptor]) -> Option<Value> {
         .iter()
         .take(MEDIA_PER_STEP)
         .map(|entry| {
-            json!({
+            let mut descriptor = json!({
                 "id": entry.id,
                 "kind": entry.kind,
                 "name": entry.name,
                 "mime": entry.mime,
                 "size": entry.size,
-            })
+            });
+
+            // Ordinary descriptors keep their historical shape; only a reduced fallback carries
+            // the marker, matching the typed contract's skip-false serialization.
+            if entry.quality_reduced {
+                descriptor["qualityReduced"] = json!(true);
+            }
+
+            descriptor
         })
         .collect();
 
@@ -2705,33 +3302,49 @@ pub fn section_wire_id(turn_id: &str, id: &str) -> String {
     format!("{turn_id}:{ordinal}")
 }
 
-/// Rewrites one value in place: every `turnId` string field gets the turn id, and every string that IS
-/// a projector section key becomes its wire id — at any depth, because an op embeds the section payload
-/// (`section:open`), a section patch, a step copy and a tail descriptor, and each of those names the
-/// section under its own key (`sectionId`, `parentSectionId`, `id`, ...).
+/// Rewrites one value in place: every `turnId` string field gets the turn id, and section references
+/// become their wire ids — at any depth, because an op embeds the section payload (`section:open`),
+/// a section patch, a step copy and a tail descriptor. Only `sectionId`, `parentSectionId`, and the
+/// `id` of a full section payload are rewritten; prose, prompts, deltas, node text, and invocation
+/// ids are content and must remain byte-for-byte unchanged.
 ///
-/// The "value is a section key" test is the shape, not the key name: only `s{digits}` matches, so a
-/// prose string that happens to read "s1" is the only content that could ever be rewritten, and the
-/// fold never puts prose in an id position.
+/// A full section payload is recognised by its `role`/`agent`/`state` display fields. This keeps the
+/// rewrite idempotent for already-stamped ids while avoiding the old shape-only scan that changed an
+/// unrelated string merely because it happened to read `s1`.
 pub fn stamp_turn_identity(turn_id: &str, value: &mut Value) {
+    if turn_id.is_empty() {
+        return;
+    }
+
     match value {
         Value::Object(entries) => {
+            // A section payload is recognisable by its display fields. Restrict the `id` rewrite to
+            // that shape: an arbitrary prose string such as `"s1"` is content, not a section key.
+            let section_payload = entries.contains_key("role")
+                && entries.contains_key("agent")
+                && entries.contains_key("state");
+
             for (key, entry) in entries.iter_mut() {
-                if let Some(text) = entry.as_str() {
-                    if key == "turnId" {
-                        *entry = Value::String(turn_id.to_owned());
-                    } else {
-                        let stamped = section_wire_id(turn_id, text);
+                let Some(text) = entry.as_str() else {
+                    stamp_turn_identity(turn_id, entry);
+                    continue;
+                };
 
-                        if stamped != text {
-                            *entry = Value::String(stamped);
-                        }
-                    }
-
+                if key == "turnId" {
+                    *entry = Value::String(turn_id.to_owned());
                     continue;
                 }
 
-                stamp_turn_identity(turn_id, entry);
+                let section_reference = matches!(key.as_str(), "sectionId" | "parentSectionId")
+                    || (key == "id" && section_payload);
+
+                if section_reference {
+                    let stamped = section_wire_id(turn_id, text);
+
+                    if stamped != text {
+                        *entry = Value::String(stamped);
+                    }
+                }
             }
         }
         Value::Array(items) => {

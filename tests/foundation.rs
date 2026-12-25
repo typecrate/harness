@@ -295,7 +295,7 @@ fn wire_spellings_match_the_typescript_contract() {
         ui: vec![],
         media: vec![],
         duration_ms: Some(12),
-        pending: vec![],
+        pending: None,
         thread: None,
     };
     assert_eq!(

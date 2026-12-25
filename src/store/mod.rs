@@ -163,8 +163,8 @@ pub struct StoreConfig {
     /// document and `<root>/harness/sessions/<id>/events.jsonl` is one session's journal
     /// (`persistence.rs:129-149`).
     pub root: PathBuf,
-    /// `sessionPersist` (`:105`): `false` makes the store memory-only; the journal is still written, as
-    /// TS does for an in-memory deployment.
+    /// `sessionPersist` (`:105`): `false` makes the store memory-only. No durable document, knowledge
+    /// file, or per-session journal is read, created, written, or removed.
     pub persist: bool,
     /// `sessionIdleMs` (`:107`).
     pub idle_ms: u64,
@@ -180,6 +180,9 @@ pub struct StoreConfig {
     pub task_turns: usize,
     /// `threadTurns` (`:108`).
     pub thread_turns: usize,
+    /// The native deployment's explicit plugin catalogue. `None` preserves the historical built-in
+    /// set; `Some` (including an empty vector) is the manifest's complete plugin selection.
+    pub plugin_catalogue: Option<Arc<Vec<&'static crate::plugins::PluginMetadata>>>,
 }
 
 impl StoreConfig {
@@ -198,6 +201,7 @@ impl StoreConfig {
             task_count: DEFAULT_TASK_COUNT,
             task_turns: DEFAULT_TASK_TURNS,
             thread_turns: DEFAULT_THREAD_TURNS,
+            plugin_catalogue: None,
         }
     }
 
@@ -575,6 +579,7 @@ impl TurnState {
             | HarnessEvent::Retry { agent, .. }
             | HarnessEvent::AttemptCommit { agent, .. }
             | HarnessEvent::Wakeup { agent, .. }
+            | HarnessEvent::Progress { agent, .. }
             | HarnessEvent::ActionRequest { agent, .. }
             | HarnessEvent::ActionAnswer { agent, .. }
             | HarnessEvent::BranchStart { agent, .. }
@@ -1218,7 +1223,9 @@ pub struct Store {
 }
 
 impl Store {
-    /// Builds a store over `config` and loads the durable document ONCE (`sessions.ts:1196 initialize`).
+    /// Builds a store over `config`. Durable mode loads the document once
+    /// (`sessions.ts:1196 initialize`); `persist: false` starts an empty memory-only store and skips
+    /// every durable read.
     ///
     /// A document that fails validation is NOT fatal: TS logs and starts empty, because one hand-edited
     /// field must not stop a deployment from booting. This crate has no logging dependency, so the
@@ -1238,17 +1245,32 @@ impl Store {
     ) -> Self {
         let host_config = runtime_config_from(&settings);
 
-        // The knowledge directory rides the DATABASE root's `harness/` namespace
-        // (`knowledge-file-store.ts:18-32`: `<databaseRoot>/harness/knowledge/`), spelled through
-        // the same `state_dir` the session tree uses so no caller can spell the namespace two ways.
-        let knowledge_directory = crate::persistence::state_dir(&config.root).join("knowledge");
-        let (knowledge, knowledge_diagnostics) =
-            crate::store::knowledge::KnowledgeBase::open(knowledge_directory);
+        // Durable mode keeps the original knowledge-directory load. Memory mode constructs the
+        // same engine without a directory, so boot performs no database or knowledge disk read.
+        let (knowledge, knowledge_diagnostics) = if config.persist {
+            // The knowledge directory rides the DATABASE root's `harness/` namespace
+            // (`knowledge-file-store.ts:18-32`: `<databaseRoot>/harness/knowledge/`), spelled through
+            // the same `state_dir` the session tree uses so no caller can spell the namespace two ways.
+            let knowledge_directory = crate::persistence::state_dir(&config.root).join("knowledge");
+            crate::store::knowledge::KnowledgeBase::open(knowledge_directory)
+        } else {
+            (crate::store::knowledge::KnowledgeBase::memory(), Vec::new())
+        };
 
+        // Seed the global settings store with the deployment catalogue BEFORE restore_all. A manifest
+        // selection therefore filters both restored overrides and every later session copy-down;
+        // `None` retains the historical four-row catalogue.
+        let plugin_settings = match &config.plugin_catalogue {
+            Some(catalogue) => {
+                crate::plugins::PluginSettingsStore::with_catalogue(catalogue.as_ref().clone())
+            }
+            None => crate::plugins::PluginSettingsStore::default(),
+        };
         let inner = StoreInner {
             host_registry: registry,
             host_agents: agents,
             host_config,
+            plugins: Arc::new(Mutex::new(plugin_settings)),
             ..StoreInner::default_state()
         };
 
@@ -1270,7 +1292,9 @@ impl Store {
             // HERE (the boot load), and every call reaches it through `Store::knowledge_call`.
             knowledge: Arc::new(knowledge),
         };
-        store.restore_all();
+        if store.config.persist {
+            store.restore_all();
+        }
 
         // The base's boot diagnostics (a wrong-version index, an unreadable article file) ride the
         // SAME list every other degraded load reports — `Store::open` cannot fail.
@@ -1279,6 +1303,36 @@ impl Store {
         }
 
         store
+    }
+
+    /// Opens an independent memory-only store with the SAME collaborators as [`Self::open`].
+    /// Unlike a durable open, this constructor never restores the database, agent/session state,
+    /// or knowledge files, and never opens a journal. The supplied root is only a naming
+    /// hint; no filesystem artifact is created by the store.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_memory(
+        mut config: StoreConfig,
+        settings: HarnessRuntimeSettings,
+        agents: Arc<AgentCatalogue>,
+        runtime: Arc<dyn ToolRuntime>,
+        executor: Arc<dyn TurnExecutor>,
+        projector: Arc<dyn ProjectorFactory>,
+        registry: Arc<HarnessRegistry>,
+        hub: Arc<EventHub>,
+        task_host: Option<Arc<StoreTaskHost>>,
+    ) -> Self {
+        config.persist = false;
+        Self::open(
+            config, settings, agents, runtime, executor, projector, registry, hub, task_host,
+        )
+    }
+
+    /// Whether this store is memory-only. Runtime root caches and other disk owners use this
+    /// predicate to keep generic and chat roots independent without reading or writing disk.
+    #[must_use]
+    pub fn is_memory(&self) -> bool {
+        !self.config.persist
     }
 
     /// The knowledge base handle (W10): the deployment-scoped base every session of this store
@@ -1982,6 +2036,10 @@ impl Store {
     /// because the runtime built its `ToolSettings` handle from the normalized root (`runtime.rs`),
     /// so a store opened with a lexically-unclean path must key the SAME table entry.
     fn live_tool_settings_member(&self) -> Option<(String, Value)> {
+        if self.is_memory() {
+            return None;
+        }
+
         let root = crate::package_root::normalize_lexically(&self.config.root);
         let disabled = crate::tools::settings::disabled(&root);
 
@@ -2134,6 +2192,11 @@ impl Store {
 
     /// Loads the document and restores every session it holds (`sessions.ts:1196-1231`).
     fn restore_all(&self) {
+        if self.is_memory() {
+            // Memory constructors start empty and never read the durable database or journals.
+            return;
+        }
+
         let database = match crate::persistence::read_harness_database(&self.config.root) {
             Ok(Some(database)) => database,
             // An absent document is a first boot, not a failure. A v1 `state.json` beside the
@@ -3252,6 +3315,10 @@ impl<'a> SessionRef<'a> {
     /// The session's replay log, opening it on demand (`sessions.ts:1919-1924`: the journal is attached
     /// lazily, so an in-memory deployment never creates the directory).
     pub fn journal_mut(&mut self, store: &Store) -> Option<&mut HarnessJournal> {
+        if store.is_memory() {
+            return None;
+        }
+
         if self.guard.journals.contains_key(&self.session_id) {
             return self.guard.journals.get_mut(&self.session_id);
         }
@@ -3655,9 +3722,50 @@ pub fn restore_session_agents(
     record: &HarnessSessionRecord,
 ) -> BTreeMap<String, SessionAgentEntry> {
     let core = &record.core;
-    let overrides: Vec<SessionAgentEntry> = core_of(core, CORE_SESSION_AGENTS, Vec::new());
-    if !overrides.is_empty() {
-        return overrides
+
+    // The current writer stores a MAP keyed by agent id. Decode that shape first so the complete
+    // entry survives: instruction text (including its raw outer whitespace), model, provenance and
+    // flattened members such as rank/guidelines all live on the entry, not on the name list.
+    if let Some(Value::Object(entries)) = core.get(CORE_SESSION_AGENTS) {
+        if let Ok(overrides) = serde_json::from_value::<BTreeMap<String, SessionAgentEntry>>(
+            Value::Object(entries.clone()),
+        ) {
+            return overrides;
+        }
+
+        // A hand-edited map can contain one malformed entry beside valid ones. Recover every valid
+        // entry instead of replacing the whole map with the lossy name-list reconstruction. A present
+        // map remains authoritative even when no entry is decodable; the name list is only for a
+        // document that has neither a map nor a legacy vector.
+        let mut recovered = BTreeMap::new();
+        for (agent, raw_entry) in entries {
+            if let Ok(entry) = serde_json::from_value::<SessionAgentEntry>(raw_entry.clone()) {
+                recovered.insert(agent.clone(), entry);
+            }
+        }
+        return recovered;
+    }
+
+    // Older documents stored the same complete entries as a Vec. Keep that path, including its
+    // tolerant per-entry recovery. A present Vec is authoritative even when empty; the name-list
+    // fallback is used only when the core has neither a map nor a legacy Vec shape.
+    if let Some(Value::Array(entries)) = core.get(CORE_SESSION_AGENTS) {
+        if let Ok(overrides) =
+            serde_json::from_value::<Vec<SessionAgentEntry>>(Value::Array(entries.clone()))
+        {
+            return overrides
+                .into_iter()
+                .map(|entry| (entry.agent_id.clone(), entry))
+                .collect();
+        }
+
+        let recovered: Vec<SessionAgentEntry> = entries
+            .iter()
+            .filter_map(|raw_entry| {
+                serde_json::from_value::<SessionAgentEntry>(raw_entry.clone()).ok()
+            })
+            .collect();
+        return recovered
             .into_iter()
             .map(|entry| (entry.agent_id.clone(), entry))
             .collect();
@@ -3915,9 +4023,14 @@ impl Store {
         // A session whose record carries no block therefore starts at the DECLARED defaults, which is the
         // honest undo of a template edit made after this session was created: `[]` and absent both mean
         // "this session has changed nothing", and the counter starts at 0 because a boot is not a write.
-        let plugins = crate::plugins::PluginSettingsStore::seeded(
-            record.plugin_settings.as_ref().and_then(Value::as_object),
-        );
+        let plugin_values = record.plugin_settings.as_ref().and_then(Value::as_object);
+        let plugins = match &self.config.plugin_catalogue {
+            Some(catalogue) => crate::plugins::PluginSettingsStore::seeded_with_catalogue(
+                plugin_values,
+                catalogue.as_ref().as_slice(),
+            ),
+            None => crate::plugins::PluginSettingsStore::seeded(plugin_values),
+        };
         // `sessions.ts:1570 expiresAt`: the restored session is only ever idle from the moment its last
         // write happened, measured with THIS process' window.
         let expires = updated_at.saturating_add(self.config.idle_ms);

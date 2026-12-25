@@ -40,13 +40,18 @@ use tokio_util::sync::CancellationToken;
 use typecrate_harness::config::BrowserOptions;
 use typecrate_harness::ports::{BrowserHost, ToolCallOrigin, ToolExecCtx, ToolPolicy, ToolRuntime};
 use typecrate_harness::tools::browser::gate::GatePosture;
-use typecrate_harness::tools::browser::instances::{BrowserRegistry, InstanceRequest};
+use typecrate_harness::tools::browser::instances::{
+    BrowserRegistry, InstanceRequest, InstanceSummary,
+};
 use typecrate_harness::tools::browser::stub::{StubEngine, StubHandle, StubLauncher};
 use typecrate_harness::tools::browser::{
-    BrowserHostMap, BrowserSession, EngineError, HostLauncher, MouseButton, OpenRequest,
+    BrowserHostMap, BrowserSession, DialogPolicy, DialogRecord, EngineError, HostLauncher,
+    MouseButton, NavigationState, OpenRequest, OperationEvents,
 };
 use typecrate_harness::tools::surface::SurfaceRouter;
-use typecrate_harness::tools::{Options, ToolRegistry, browser_tool, user_click, user_type};
+use typecrate_harness::tools::{
+    Options, ToolRegistry, browser_tool, catalogue, user_click, user_type,
+};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -507,6 +512,103 @@ async fn the_navigate_table_moves_the_instance_and_refuses_the_rest() {
 }
 
 #[tokio::test]
+async fn file_urls_and_file_sources_navigate_through_the_local_source() {
+    let (launcher, registry) = stub_registry();
+    let fixture = Fixture::new("d11-local-navigation");
+    let first = fixture.write("page one.html", "<p>one</p>");
+    let second = fixture.write("page two.html", "<p>two</p>");
+
+    // A percent-encoded file URL is normalized to File, not sent through the HTTP URL gate.
+    let first_url = typecrate_harness::tools::browser::capture::file_url_of(&first);
+    let started = browser_tool::run(
+        &registry,
+        &json!({ "action": "start", "url": first_url }),
+        &fixture.directory,
+        &token().await,
+    )
+    .await
+    .expect("the first local file URL");
+
+    assert_eq!(started["id"], json!("browser-1"));
+    assert_eq!(started["url"], json!(format!("file://{}", first.display())));
+    assert_eq!(
+        launcher
+            .last_spec
+            .lock()
+            .expect("spec")
+            .clone()
+            .expect("launch")
+            .url,
+        None
+    );
+
+    // localhost is the local file-URL authority; the second page retains the same File path.
+    let second_url = typecrate_harness::tools::browser::capture::file_url_of(&second).replacen(
+        "file:///",
+        "file://localhost/",
+        1,
+    );
+    let navigated = browser_tool::run(
+        &registry,
+        &json!({ "action": "navigate", "id": "browser-1", "url": second_url }),
+        &fixture.directory,
+        &token().await,
+    )
+    .await
+    .expect("the second local file URL");
+
+    assert_eq!(
+        navigated["url"],
+        json!(format!("file://{}", second.display()))
+    );
+    assert_eq!(last_handle(&launcher).navigations.load(Ordering::SeqCst), 2);
+
+    // The existing file argument remains a regression path alongside the URL spelling.
+    let third = fixture.write("page3.html", "<p>three</p>");
+    let navigated = browser_tool::run(
+        &registry,
+        &json!({ "action": "navigate", "id": "browser-1", "file": "page3.html" }),
+        &fixture.directory,
+        &token().await,
+    )
+    .await
+    .expect("the explicit local file");
+
+    assert_eq!(
+        navigated["url"],
+        json!(format!("file://{}", third.display()))
+    );
+    assert_eq!(last_handle(&launcher).navigations.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn local_file_url_compatibility_preserves_http_credential_rejection() {
+    let (_launcher, registry) = stub_registry();
+    start_one(&registry).await;
+
+    for url in [
+        "https://user:pass@example.com/page".to_owned(),
+        "file://localhost/tmp/page.html?download=1".to_owned(),
+        "file://remote/tmp/page.html".to_owned(),
+        "file://localhost/tmp/page%ZZ.html".to_owned(),
+    ] {
+        let error = browser_tool::run(
+            &registry,
+            &json!({ "action": "navigate", "id": "browser-1", "url": url }),
+            Path::new("."),
+            &token().await,
+        )
+        .await
+        .expect_err("the URL must be refused");
+
+        assert_eq!(
+            error,
+            "browser \"url\" must be an absolute http(s) URL without credentials."
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_list_kill_and_killall_tables_answer_their_documents() {
     let (launcher, registry) = stub_registry();
 
@@ -640,7 +742,7 @@ async fn the_blocked_navigation_rides_the_results_as_the_note() {
     assert_eq!(
         value["blockedNavigation"],
         json!(
-            "the browser refused a request this call triggered: allowedHosts; if that request was the navigation itself, the instance is now on the browser's error page, and its cookies, scroll position, and form state are gone."
+            "the browser refused a request this call triggered: allowedHosts; the instance is now on the browser's error page at http://example.com/b, and its cookies, scroll position, and form state are gone."
         )
     );
 
@@ -726,7 +828,8 @@ async fn the_user_click_happy_path_reports_the_post_click_facts() {
     assert_eq!(value["browserId"], json!("browser-1"));
     assert_eq!(value["clicked"], json!(true));
 
-    // A double click is ONE call with click count 2.
+    // The public door still maps doubleClick=true to ONE core request with click count 2;
+    // Chromium owns the normal click-1/click-2/dblclick DOM sequence and zero-button releases.
     click_via(
         &registry,
         json!({ "browserId": "browser-1", "selector": "#p", "doubleClick": true }),
@@ -808,7 +911,11 @@ async fn the_user_click_reshapes_the_two_diagnostics_and_the_generic() {
     );
 
     // R7 — the deadline, naming the EFFECTIVE timeout (the default when omitted).
-    handle.script_interaction_error(InteractionFailure::TimedOut { timeout_ms: 30_000 });
+    handle.script_interaction_error(InteractionFailure::TimedOut {
+        timeout_ms: 10_000,
+        last: None,
+        absent: false,
+    });
 
     let error = click_via(
         &registry,
@@ -820,11 +927,15 @@ async fn the_user_click_reshapes_the_two_diagnostics_and_the_generic() {
 
     assert_eq!(
         error,
-        "userClick timed out after 30000 ms waiting for \"#p\" in browser-1; raise \"timeoutMs\" or check the selector and the element's state."
+        "userClick timed out after 10000 ms waiting for \"#p\" in browser-1; raise \"timeoutMs\" or check the selector and the element's state."
     );
 
     // A caller's own ceiling is the one the sentence names.
-    handle.script_interaction_error(InteractionFailure::TimedOut { timeout_ms: 5_000 });
+    handle.script_interaction_error(InteractionFailure::TimedOut {
+        timeout_ms: 5_000,
+        last: None,
+        absent: false,
+    });
 
     let error = click_via(
         &registry,
@@ -1028,7 +1139,7 @@ async fn the_user_click_surfaces_the_rule_and_answers_the_cancellation() {
     assert_eq!(
         value["blockedNavigation"],
         json!(
-            "the browser refused a request this call triggered: allowedHosts; if that request was the navigation itself, the instance is now on the browser's error page, and its cookies, scroll position, and form state are gone."
+            "the browser refused a request this call triggered: allowedHosts; the page remained unchanged; its cookies, scroll position, and form state were retained."
         )
     );
 
@@ -1180,7 +1291,11 @@ async fn the_user_type_reshapes_failures_under_its_own_label() {
         "userType \"#q\" matched 2 elements in browser-1; use a more specific selector."
     );
 
-    handle.script_interaction_error(InteractionFailure::TimedOut { timeout_ms: 5_000 });
+    handle.script_interaction_error(InteractionFailure::TimedOut {
+        timeout_ms: 5_000,
+        last: None,
+        absent: false,
+    });
 
     let error = type_via(
         &registry,
@@ -1340,7 +1455,7 @@ async fn the_user_type_surfaces_the_submit_rule_and_answers_the_cancellation() {
     assert_eq!(
         value["blockedNavigation"],
         json!(
-            "the browser refused a request this call triggered: allowedHosts; if that request was the navigation itself, the instance is now on the browser's error page, and its cookies, scroll position, and form state are gone."
+            "the browser refused a request this call triggered: allowedHosts; the page remained unchanged; its cookies, scroll position, and form state were retained."
         )
     );
 
@@ -1437,10 +1552,10 @@ async fn the_configured_host_answers_the_no_browser_calls_and_the_schema_gate() 
     assert!(!outcome.ok);
     assert_eq!(
         outcome.content,
-        "Tool \"browser\" received arguments that do not match its schema: property \"action\" must be one of \"start\", \"navigate\", \"list\", \"kill\", \"killAll\" (got \"spin\")."
+        "Tool \"browser\" received arguments that do not match its schema: property \"action\" must be one of \"start\", \"navigate\", \"list\", \"kill\", \"killAll\", \"snapshot\", \"scroll\", \"hover\", \"drag\", \"pages\", \"back\", \"forward\", \"reload\", \"resize\", \"logs\", \"state\" (got \"spin\")."
     );
 
-    // `selector` is the one universally required property of the two interaction rows.
+    // `selector` remains required on userClick; userType now omits it for focused typing.
     let outcome = dispatch_call(
         &runtime,
         "userClick",
@@ -1991,5 +2106,581 @@ async fn dispose_all_kills_every_sessions_instances() {
     assert_eq!(
         map.for_session("session-b").registry().list().await.len(),
         0
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R8 public door projections, S4 dialog policy, and interaction timeout defaults
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn public_click_dialog_policy_is_one_call_and_bounded() {
+    let (launcher, registry) = stub_registry();
+    start_one(&registry).await;
+    let handle = last_handle(&launcher);
+
+    for (dialog, expected) in [
+        ("dismiss", DialogPolicy::Dismiss),
+        ("accept", DialogPolicy::Accept),
+        ("prompt:Ada", DialogPolicy::Prompt("Ada".to_string())),
+    ] {
+        click_via(
+            &registry,
+            json!({ "browserId": "browser-1", "selector": "#p", "dialog": dialog }),
+            true,
+        )
+        .await
+        .expect("the dialog policy must reach the core");
+        assert_eq!(*handle.dialog_policy.lock().expect("policy"), expected);
+    }
+
+    // The opt-in does not leak: the next call is dismiss again.
+    click_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#p" }),
+        true,
+    )
+    .await
+    .expect("the default policy must click");
+    assert_eq!(
+        *handle.dialog_policy.lock().expect("policy"),
+        DialogPolicy::Dismiss
+    );
+
+    for dialog in [json!("maybe"), json!(5)] {
+        let error = click_via(
+            &registry,
+            json!({ "browserId": "browser-1", "selector": "#p", "dialog": dialog }),
+            true,
+        )
+        .await
+        .expect_err("the policy spelling must be refused");
+        assert_eq!(
+            error,
+            "userClick \"dialog\" must be \"dismiss\", \"accept\", or \"prompt:text\"."
+        );
+    }
+
+    let too_long = format!("prompt:{}", "x".repeat(201));
+    let error = click_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#p", "dialog": too_long }),
+        true,
+    )
+    .await
+    .expect_err("the prompt response must be bounded");
+    assert_eq!(
+        error,
+        "userClick \"dialog\" prompt text must be at most 200 characters."
+    );
+
+    // Exactly 200 characters (and the empty response) are valid, with no schema-only
+    // assumption about the direct door path.
+    let prompt = format!("prompt:{}", "x".repeat(200));
+    click_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#p", "dialog": prompt }),
+        true,
+    )
+    .await
+    .expect("the 200-character prompt must be accepted");
+    assert_eq!(
+        *handle.dialog_policy.lock().expect("policy"),
+        DialogPolicy::Prompt("x".repeat(200))
+    );
+
+    click_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#p", "dialog": "prompt:" }),
+        true,
+    )
+    .await
+    .expect("an explicitly empty prompt response is valid");
+    assert_eq!(
+        *handle.dialog_policy.lock().expect("policy"),
+        DialogPolicy::Prompt(String::new())
+    );
+}
+
+#[tokio::test]
+async fn public_receipts_project_operation_news_and_clear_it_between_calls() {
+    let (launcher, registry) = stub_registry();
+    start_one(&registry).await;
+    let handle = last_handle(&launcher);
+    let page1 = "http://example.com/one";
+    let page2 = "http://example.com/two";
+    *handle.url.lock().expect("url") = page1.to_string();
+    *handle.title.lock().expect("title") = "One".to_string();
+
+    handle.script_operation_events(OperationEvents {
+        dialog_dismissed: vec![DialogRecord::new(
+            "alert",
+            "x".repeat(250),
+            Some("dismiss".to_string()),
+        )],
+        dialog_accepted: vec![DialogRecord::new(
+            "prompt",
+            "Name?",
+            Some("prompt:Ada".to_string()),
+        )],
+        popup_closed: vec![page2.to_string()],
+    });
+    handle.script_document(page2, "Two");
+    handle.script_navigation(NavigationState {
+        pending: false,
+        committed: true,
+        url: Some(page2.to_string()),
+    });
+
+    let value = click_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#p", "dialog": "prompt:Ada" }),
+        true,
+    )
+    .await
+    .expect("the interaction must return its receipt");
+
+    assert_eq!(
+        value["dialogDismissed"],
+        json!([{ "type": "alert", "message": "x".repeat(200) }])
+    );
+    assert_eq!(
+        value["dialogAccepted"],
+        json!([{
+            "type": "prompt",
+            "message": "Name?",
+            "respondedWith": "prompt:Ada"
+        }])
+    );
+    assert_eq!(value["popupClosed"], json!([page2]));
+    assert!(value.get("navigating").is_none());
+    assert_eq!(
+        *handle.dialog_policy.lock().expect("policy"),
+        DialogPolicy::Prompt("Ada".to_string())
+    );
+
+    // Every per-op window was cleared by the next click: no stale dialog, popup, or
+    // navigation marker is projected into the following receipt.
+    let next = click_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#p" }),
+        true,
+    )
+    .await
+    .expect("the next interaction must succeed");
+    assert!(next.get("dialogDismissed").is_none());
+    assert!(next.get("dialogAccepted").is_none());
+    assert!(next.get("popupClosed").is_none());
+    assert!(next.get("navigating").is_none());
+
+    // The lifecycle projection uses the same core fields on navigate.
+    let page3 = "http://example.com/three";
+    handle.script_operation_events(OperationEvents {
+        dialog_dismissed: vec![DialogRecord::new(
+            "confirm",
+            "continue?",
+            Some("dismiss".to_string()),
+        )],
+        dialog_accepted: Vec::new(),
+        popup_closed: vec![page3.to_string()],
+    });
+    handle.script_document(page3, "Three");
+    handle.script_navigation(NavigationState {
+        pending: false,
+        committed: true,
+        url: Some(page3.to_string()),
+    });
+    let navigated = browser_tool::run(
+        &registry,
+        &json!({ "action": "navigate", "id": "browser-1", "url": page3 }),
+        Path::new("."),
+        &token().await,
+    )
+    .await
+    .expect("the navigation receipt must be projected");
+    assert_eq!(
+        navigated["dialogDismissed"],
+        json!([{ "type": "confirm", "message": "continue?" }])
+    );
+    assert!(navigated.get("dialogAccepted").is_none());
+    assert_eq!(navigated["popupClosed"], json!([page3]));
+    assert!(navigated.get("navigating").is_none());
+}
+
+#[tokio::test]
+async fn public_blocked_notes_follow_the_actual_document_transition() {
+    let (launcher, registry) = stub_registry();
+    start_one(&registry).await;
+    let handle = last_handle(&launcher);
+    let original = "http://example.com/original";
+    *handle.url.lock().expect("url") = original.to_string();
+    *handle.title.lock().expect("title") = "Original".to_string();
+
+    // An unchanged document explicitly retains state; it is not labelled a subresource
+    // refusal merely because the URL did not move.
+    handle.script_blocked_during("allowedHosts");
+    let unchanged = click_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#p" }),
+        true,
+    )
+    .await
+    .expect("the refused request still returns a receipt");
+    assert_eq!(
+        unchanged["blockedNavigation"],
+        json!(
+            "the browser refused a request this call triggered: allowedHosts; the page remained unchanged; its cookies, scroll position, and form state were retained."
+        )
+    );
+
+    // A settled changed URL names the error page and warns about the lost state.
+    let error_url = "chrome-error://chromewebdata/";
+    handle.script_blocked_during("allowedHosts");
+    handle.script_document(error_url, "");
+    handle.script_navigation(NavigationState {
+        pending: false,
+        committed: true,
+        url: Some(error_url.to_string()),
+    });
+    let changed = click_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#p" }),
+        true,
+    )
+    .await
+    .expect("the error-page receipt must be returned");
+    assert_eq!(
+        changed["blockedNavigation"],
+        json!(format!(
+            "the browser refused a request this call triggered: allowedHosts; the instance is now on the browser's error page at {error_url}, and its cookies, scroll position, and form state are gone."
+        ))
+    );
+}
+
+#[tokio::test]
+async fn public_pending_receipts_do_not_call_an_empty_title_stable() {
+    let (launcher, registry) = stub_registry();
+    start_one(&registry).await;
+    let handle = last_handle(&launcher);
+    let original = "http://example.com/original";
+    let pending = "http://example.com/pending";
+    *handle.url.lock().expect("url") = original.to_string();
+    *handle.title.lock().expect("title") = "Original".to_string();
+    handle.script_blocked_during("allowedHosts");
+    handle.script_document(pending, "");
+    handle.script_navigation(NavigationState {
+        pending: true,
+        committed: false,
+        url: Some(pending.to_string()),
+    });
+
+    let value = click_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#p" }),
+        true,
+    )
+    .await
+    .expect("a pending navigation still returns a truthful receipt");
+    assert_eq!(value["url"], json!(pending));
+    assert_eq!(value["title"], json!(""));
+    assert_eq!(value["navigating"], json!(true));
+    assert_eq!(
+        value["blockedNavigation"],
+        json!(
+            "the browser refused a request this call triggered: allowedHosts; the main document is still navigating; its final url, title, and page state are not settled."
+        )
+    );
+}
+
+#[tokio::test]
+async fn public_type_timeout_defaults_to_ten_seconds_and_honours_override() {
+    let (launcher, registry) = stub_registry();
+    start_one(&registry).await;
+    let handle = last_handle(&launcher);
+
+    handle.script_interaction_error(
+        typecrate_harness::tools::browser::InteractionFailure::TimedOut {
+            timeout_ms: 10_000,
+            last: None,
+            absent: false,
+        },
+    );
+    let error = type_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#q" }),
+        true,
+    )
+    .await
+    .expect_err("the default interaction deadline must be reported");
+    assert_eq!(
+        error,
+        "userType timed out after 10000 ms waiting for \"#q\" in browser-1; raise \"timeoutMs\" or check the selector and the element's state."
+    );
+
+    handle.script_interaction_error(
+        typecrate_harness::tools::browser::InteractionFailure::TimedOut {
+            timeout_ms: 5_000,
+            last: Some("not-hit-target".into()),
+            absent: false,
+        },
+    );
+    let error = type_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#q", "timeoutMs": 5000 }),
+        true,
+    )
+    .await
+    .expect_err("the override must reach the core diagnostic");
+    assert_eq!(
+        error,
+        "userType \"#q\" is covered by another element or outside the viewport in browser-1."
+    );
+}
+
+#[test]
+fn public_catalogue_schema_pins_r8_inputs_and_bounds() {
+    let click = catalogue::ENTRIES
+        .iter()
+        .find(|entry| entry.name == "userClick")
+        .expect("the userClick row");
+    let click_schema: Value =
+        serde_json::from_str(click.parameters_json).expect("the userClick schema parses");
+    assert_eq!(
+        click_schema["properties"]["dialog"],
+        json!({
+            "type": "string",
+            "pattern": "^(dismiss|accept|prompt:.*)$",
+            "maxLength": 207,
+            "description": "One-call dialog answer: dismiss (default), accept, or prompt:text. Prompt text is at most 200 characters; the policy resets to dismiss on the next call."
+        })
+    );
+    assert_eq!(
+        click_schema["properties"]["timeoutMs"],
+        json!({
+            "type": "integer",
+            "minimum": 1000,
+            "maximum": 120000,
+            "default": 10000,
+            "description": "Bounds this click interaction in integer milliseconds (1000-120000). Default 10000. Expiry names the effective ceiling and the known D2 actionability cause."
+        })
+    );
+    assert_eq!(
+        click_schema["properties"]["selector"]["minLength"],
+        json!(1)
+    );
+    assert_eq!(
+        click_schema["properties"]["selector"]["maxLength"],
+        json!(512)
+    );
+
+    let browser = catalogue::ENTRIES
+        .iter()
+        .find(|entry| entry.name == "browser")
+        .expect("the browser row");
+    let browser_schema: Value =
+        serde_json::from_str(browser.parameters_json).expect("the browser schema parses");
+    assert_eq!(
+        browser_schema["properties"]["timeoutMs"]["default"],
+        json!(30000)
+    );
+    assert_eq!(
+        browser_schema["properties"]["viewport"]["description"],
+        json!(
+            "With start only: the initial viewport. With action resize: the requested live viewport. Width 320-4096 (default 1280), height 240-4096 (default 720), deviceScaleFactor 1-3 (default 1). Use action resize to change a live page without losing its state."
+        )
+    );
+    assert!(browser.tags.contains(&"tabs"));
+
+    let type_schema: Value = serde_json::from_str(
+        catalogue::ENTRIES
+            .iter()
+            .find(|entry| entry.name == "userType")
+            .expect("the userType row")
+            .parameters_json,
+    )
+    .expect("the userType schema parses");
+    assert_eq!(
+        type_schema["properties"]["timeoutMs"]["default"],
+        json!(10000)
+    );
+    assert_eq!(type_schema["properties"]["selector"]["minLength"], json!(1));
+    assert_eq!(
+        type_schema["properties"]["selector"]["maxLength"],
+        json!(512)
+    );
+}
+
+#[test]
+fn public_start_summary_projection_includes_operation_news() {
+    // The start and navigate doors share this summary projector. Pin the complete public
+    // shape here, including the pending-navigation and bounded-dialog cases.
+    let summary = InstanceSummary {
+        id: "browser-1".to_string(),
+        url: "http://example.com/start".to_string(),
+        title: String::new(),
+        started_at: 42,
+        blocked_navigation: Some("allowedHosts".to_string()),
+        dialog_dismissed: vec![DialogRecord::new(
+            "alert",
+            "x".repeat(201),
+            Some("dismiss".to_string()),
+        )],
+        dialog_accepted: vec![DialogRecord::new(
+            "confirm",
+            "Continue?",
+            Some("accept".to_string()),
+        )],
+        popup_closed: vec!["http://example.com/popup".to_string()],
+        navigating: true,
+        previous_url: "about:blank".to_string(),
+        url_changed: Some(true),
+    };
+    let mut object = json!({
+        "id": summary.id.clone(),
+        "url": summary.url.clone(),
+        "title": summary.title.clone(),
+    })
+    .as_object()
+    .expect("the summary object")
+    .clone();
+
+    typecrate_harness::tools::surface::insert_summary_extras(&mut object, &summary);
+
+    assert_eq!(
+        Value::Object(object),
+        json!({
+            "id": "browser-1",
+            "url": "http://example.com/start",
+            "title": "",
+            "blockedNavigation": "the browser refused a request this call triggered: allowedHosts; the main document is still navigating; its final url, title, and page state are not settled.",
+            "dialogDismissed": [{ "type": "alert", "message": "x".repeat(200) }],
+            "dialogAccepted": [{
+                "type": "confirm",
+                "message": "Continue?",
+                "respondedWith": "accept"
+            }],
+            "popupClosed": ["http://example.com/popup"],
+            "navigating": true
+        })
+    );
+}
+
+#[tokio::test]
+async fn public_type_receipts_project_and_clear_operation_news() {
+    let (launcher, registry) = stub_registry();
+    start_one(&registry).await;
+    let handle = last_handle(&launcher);
+    let original = "http://example.com/original";
+    let next = "http://example.com/typed-next";
+    let popup = "http://example.com/popup";
+    *handle.url.lock().expect("url") = original.to_string();
+    *handle.title.lock().expect("title") = "Original".to_string();
+
+    handle.script_operation_events(OperationEvents {
+        dialog_dismissed: vec![DialogRecord::new(
+            "prompt",
+            "y".repeat(201),
+            Some("dismiss".to_string()),
+        )],
+        dialog_accepted: Vec::new(),
+        popup_closed: vec![popup.to_string()],
+    });
+    handle.script_document(next, "Next");
+    handle.script_navigation(NavigationState {
+        pending: false,
+        committed: true,
+        url: Some(next.to_string()),
+    });
+
+    let value = type_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#q", "text": "hello" }),
+        true,
+    )
+    .await
+    .expect("the typing receipt must be projected");
+
+    assert_eq!(value["url"], json!(next));
+    assert_eq!(value["title"], json!("Next"));
+    assert_eq!(
+        value["dialogDismissed"],
+        json!([{ "type": "prompt", "message": "y".repeat(200) }])
+    );
+    assert_eq!(value["popupClosed"], json!([popup]));
+    assert!(value.get("dialogAccepted").is_none());
+    assert!(value.get("navigating").is_none());
+
+    // The next type opens a fresh operation window: no event from the previous call leaks.
+    let next_value = type_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": "#q", "text": "again" }),
+        true,
+    )
+    .await
+    .expect("the following typing call must succeed");
+    assert!(next_value.get("dialogDismissed").is_none());
+    assert!(next_value.get("dialogAccepted").is_none());
+    assert!(next_value.get("popupClosed").is_none());
+    assert!(next_value.get("navigating").is_none());
+    assert_eq!(
+        *handle.dialog_policy.lock().expect("policy"),
+        DialogPolicy::Dismiss
+    );
+}
+
+#[tokio::test]
+async fn public_interaction_selector_limits_are_exact() {
+    let (launcher, registry) = stub_registry();
+    start_one(&registry).await;
+    let handle = last_handle(&launcher);
+    let selector = format!("#{}", "x".repeat(511));
+    let too_long = format!("#{}", "x".repeat(512));
+
+    click_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": selector.clone() }),
+        true,
+    )
+    .await
+    .expect("a 512-character selector must reach the click core");
+    assert_eq!(
+        handle.clicks.lock().expect("clicks").clone(),
+        vec![(selector.clone(), MouseButton::Left, 1)]
+    );
+
+    let error = click_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": too_long.clone() }),
+        true,
+    )
+    .await
+    .expect_err("a 513-character selector must be refused");
+    assert_eq!(
+        error,
+        "userClick \"selector\" must be at most 512 characters."
+    );
+
+    type_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": selector.clone(), "text": "hello" }),
+        true,
+    )
+    .await
+    .expect("a 512-character selector must reach the typing core");
+    assert_eq!(
+        handle.typed.lock().expect("typed").clone(),
+        vec![(selector, "hello".to_string())]
+    );
+
+    let error = type_via(
+        &registry,
+        json!({ "browserId": "browser-1", "selector": too_long, "text": "hello" }),
+        true,
+    )
+    .await
+    .expect_err("a 513-character selector must be refused");
+    assert_eq!(
+        error,
+        "userType \"selector\" must be at most 512 characters."
     );
 }

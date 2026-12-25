@@ -43,7 +43,7 @@ use typecrate_harness::plugin::event::{
     Contribution, LifecycleEvent, Payload, PendingTool, RunLifecycle, TurnAfterPayload,
     TurnBeforePayload,
 };
-use typecrate_harness::plugin::hooks::HookBus;
+use typecrate_harness::plugin::hooks::{HookBus, ModelRound, ModelRoundHook, ModelRoundOutcome};
 use typecrate_harness::plugin::host::{Plugin, PluginHost};
 use typecrate_harness::ports::{
     ToolExecCtx, ToolExecOutcome, ToolPolicy, ToolRuntime, TurnExecutor, TurnInput,
@@ -528,6 +528,7 @@ async fn round(
         iteration,
         actor_key: format!("thread:{thread}"),
         branch_id: branch.map(str::to_owned),
+        thread_status: None,
         estimated_tokens: estimate,
     });
 
@@ -620,6 +621,15 @@ async fn wire_run(
     transcript: Vec<HarnessMessage>,
     answers: Vec<String>,
 ) -> (TurnOutcome, Vec<Value>) {
+    wire_run_with_bus(transcript, answers, None).await
+}
+
+/// The same bare run with an optional production model-round bus.
+async fn wire_run_with_bus(
+    transcript: Vec<HarnessMessage>,
+    answers: Vec<String>,
+    bus: Option<Arc<HookBus>>,
+) -> (TurnOutcome, Vec<Value>) {
     let (base, state) = provider(answers).await;
 
     let input = TurnInput {
@@ -655,7 +665,7 @@ async fn wire_run(
         tool_discovery: None,
         max_iterations: 4,
         scheduler: typecrate_harness::scheduler::RunBoard::new(),
-        plugin_bus: None,
+        plugin_bus: bus,
         delegation: None,
         run_seed: None,
     };
@@ -664,6 +674,144 @@ async fn wire_run(
     let seen = state.seen.lock().expect("the lock").clone();
 
     (outcome, seen)
+}
+
+/// A model-round writer used to prove the executor, not the pump, owns every round. It adds one
+/// request-only marker and never changes canonical history.
+#[derive(Default)]
+struct RoundProbe {
+    iterations: Mutex<Vec<u64>>,
+}
+
+impl ModelRoundHook for RoundProbe {
+    fn dispatch(
+        &self,
+        _bus: Arc<HookBus>,
+        round: ModelRound,
+    ) -> BoxFuture<'static, ModelRoundOutcome> {
+        self.iterations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(round.iteration);
+
+        Box::pin(async move {
+            let marker = HarnessMessage::User {
+                content: "__request_only_probe__".to_owned(),
+                attachments: Vec::new(),
+                included: None,
+                message_id: None,
+            };
+            let index = round
+                .projection
+                .iter()
+                .take_while(|message| matches!(message, HarnessMessage::System { .. }))
+                .count();
+            let mut request = round.projection.clone();
+            request.insert(index, marker);
+
+            ModelRoundOutcome {
+                contribution: Contribution::nothing(),
+                request_transcript: request,
+                canonical_transcript: None,
+            }
+        })
+    }
+}
+
+fn tool_answer() -> String {
+    let mut body = format!(
+        "data: {}\n\n",
+        serde_json::to_string(&json!({"choices": [{
+            "delta": {"tool_calls": [{
+                "index": 0,
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "probe", "arguments": "{}"}
+            }]},
+            "finish_reason": "tool_calls"
+        }], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}))
+        .expect("the tool frame serializes")
+    );
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+#[tokio::test]
+async fn the_executor_dispatches_every_model_round_without_committing_request_shaping() {
+    let probe = Arc::new(RoundProbe::default());
+    let bus = Arc::new(HookBus::new());
+    let after = Arc::new(Mutex::new(Vec::<(String, usize)>::new()));
+    let after_probe = Arc::clone(&after);
+    bus.on_sync(
+        "turn.after",
+        move |call| {
+            if let Payload::TurnAfter(payload) = &call.payload {
+                let entry = match &payload.message {
+                    HarnessMessage::Assistant {
+                        content,
+                        tool_calls,
+                        ..
+                    } => (content.clone(), tool_calls.len()),
+                    _ => ("unexpected role".to_owned(), 0),
+                };
+                after_probe
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(entry);
+            }
+
+            Ok(Contribution::nothing())
+        },
+        Default::default(),
+    )
+    .expect("the assistant boundary probe registers");
+    bus.set_model_round_hook(probe.clone());
+
+    let (outcome, seen) = wire_run_with_bus(
+        vec![HarnessMessage::User {
+            content: "seed".to_owned(),
+            attachments: Vec::new(),
+            included: None,
+            message_id: None,
+        }],
+        vec![tool_answer(), answered("done")],
+        Some(bus),
+    )
+    .await;
+
+    assert_eq!(
+        probe
+            .iterations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        vec![1, 2]
+    );
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        after
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+        vec![(String::new(), 1), ("done".to_owned(), 0)],
+        "every committed assistant round emits turn.after before terminal settlement"
+    );
+    for request in seen {
+        assert!(
+            request["messages"]
+                .as_array()
+                .expect("provider messages")
+                .iter()
+                .any(|message| message["content"] == "__request_only_probe__")
+        );
+    }
+    assert!(
+        !outcome.messages.iter().any(|message| match message {
+            HarnessMessage::User { content, .. } => content == "__request_only_probe__",
+            _ => false,
+        }),
+        "the request-only marker never enters the committed transcript"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1938,6 +2086,7 @@ async fn round_with_instruction(
         iteration: 1,
         actor_key: format!("thread:{thread}"),
         branch_id: None,
+        thread_status: None,
         estimated_tokens: estimate,
     });
 
@@ -1981,6 +2130,7 @@ async fn round_with_anchor(
         iteration: 1,
         actor_key: format!("thread:{thread}"),
         branch_id: None,
+        thread_status: None,
         estimated_tokens: estimate,
     });
 

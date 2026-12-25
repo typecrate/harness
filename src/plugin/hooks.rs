@@ -90,6 +90,51 @@ use super::event::{
     is_wildcard_deliverable,
 };
 
+/// The pure projection callback an executor supplies for a model round. It re-projects the
+/// run's canonical history with the same tool-pairing and pending-call rules as the provider
+/// request, including after a budget writer commits a canonical change.
+pub type ModelRoundProjector = Arc<
+    dyn Fn(&[crate::contract::HarnessMessage]) -> Vec<crate::contract::HarnessMessage>
+        + Send
+        + Sync,
+>;
+
+/// One actual executor model round. Unlike the old pump-level boundary, `canonical` is the run's
+/// current history (including its in-flight prompt and earlier tool rounds), while `projection` is
+/// the exact provider request before any `turn.before` writer runs.
+#[derive(Clone)]
+pub struct ModelRound {
+    pub thread_id: String,
+    pub agent: String,
+    pub actor_key: String,
+    pub branch_id: Option<String>,
+    pub iteration: u64,
+    pub canonical: Vec<crate::contract::HarnessMessage>,
+    pub projection: Vec<crate::contract::HarnessMessage>,
+    pub projector: ModelRoundProjector,
+    pub anchor: Option<crate::core_pruning::ContextTokenAnchor>,
+}
+
+/// The request and canonical changes produced by one model round. `request_transcript` is always
+/// request-only; `canonical_transcript` is present only when a writer actually changed canonical
+/// history and tells the executor to carry that change into its next round.
+#[derive(Clone)]
+pub struct ModelRoundOutcome {
+    pub contribution: Contribution,
+    pub request_transcript: Vec<crate::contract::HarnessMessage>,
+    pub canonical_transcript: Option<Vec<crate::contract::HarnessMessage>>,
+}
+
+/// The store/executor bridge for actual model rounds. The bus owns the hook slot so `TurnInput`
+/// keeps its existing shape and bare-executor tests remain source-compatible.
+pub trait ModelRoundHook: Send + Sync {
+    fn dispatch(
+        &self,
+        bus: Arc<HookBus>,
+        round: ModelRound,
+    ) -> futures_util::future::BoxFuture<'static, ModelRoundOutcome>;
+}
+
 /// A boxed async handler body (the `Async` half of the TS handler union).
 pub type HandlerFuture = Pin<Box<dyn Future<Output = HandlerResult> + Send>>;
 
@@ -505,6 +550,14 @@ pub struct HookBus {
     sequence: AtomicU64,
     /// Rule 8's reporter. `None` = drops stay silent but are still drops.
     on_handler_error: Option<Arc<dyn HandlerFailureSink>>,
+    /// The executor's actual model-round dispatcher, installed by the production session
+    /// installer. It is separate from the registration map so a bus can be shared by tool hooks
+    /// without making those hooks responsible for provider-round construction.
+    model_round_hook: Mutex<Option<Arc<dyn ModelRoundHook>>>,
+    /// Request-base character weights produced by the store bridge, keyed by the same round
+    /// identity as preload accounting. Kept private to the bus/executor seam so custom bridges and
+    /// outcome literals retain their existing shape.
+    model_round_anchor_chars: Mutex<BTreeMap<(String, String, u64), f64>>,
 }
 
 impl std::fmt::Debug for HookBus {
@@ -540,6 +593,8 @@ impl HookBus {
             state: Mutex::new(Registrations::default()),
             sequence: AtomicU64::new(0),
             on_handler_error: None,
+            model_round_hook: Mutex::new(None),
+            model_round_anchor_chars: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -661,6 +716,10 @@ impl HookBus {
         state.by_event.clear();
         state.wildcard.clear();
         state.ordered = false;
+        self.model_round_anchor_chars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     // -- the guards (rule 5 + rule 9) ----------------------------------------
@@ -815,6 +874,70 @@ impl HookBus {
             MaybeSync::Decided(contribution) => contribution,
             MaybeSync::Deferred(future) => future.await,
         }
+    }
+
+    /// Installs the production model-round bridge. The installer calls this once per session bus;
+    /// a bare bus without a bridge keeps the historical pump-level dispatch behavior.
+    pub fn set_model_round_hook(&self, hook: Arc<dyn ModelRoundHook>) {
+        *self
+            .model_round_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Records the request-base weight for one store-backed model round. The executor takes it
+    /// after dispatch, so no public outcome shape or custom-bridge implementation changes.
+    pub(crate) fn set_model_round_anchor_chars(
+        &self,
+        thread_id: &str,
+        actor_key: &str,
+        iteration: u64,
+        chars: f64,
+    ) {
+        self.model_round_anchor_chars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                (thread_id.to_owned(), actor_key.to_owned(), iteration),
+                chars,
+            );
+    }
+
+    /// Takes one round's request-base weight, preventing a stale value from leaking into a later
+    /// dispatch with the same identity.
+    pub(crate) fn take_model_round_anchor_chars(
+        &self,
+        thread_id: &str,
+        actor_key: &str,
+        iteration: u64,
+    ) -> Option<f64> {
+        self.model_round_anchor_chars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(thread_id.to_owned(), actor_key.to_owned(), iteration))
+    }
+
+    /// Dispatches `turn.before` at an actual executor model round. With no bridge, returns the
+    /// untouched projection; the store bridge applies the listener gate before allocating controls.
+    pub async fn dispatch_model_round(self: &Arc<Self>, round: ModelRound) -> ModelRoundOutcome {
+        let hook = self
+            .model_round_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+
+        // The bridge is the executor seam, not a registration itself: a custom bridge must still
+        // run when the bus has no named listeners (the round probe relies on that lightweight
+        // path). The store-backed bridge applies the listener gate inside its own dispatch.
+        let Some(hook) = hook else {
+            return ModelRoundOutcome {
+                contribution: Contribution::nothing(),
+                request_transcript: round.projection,
+                canonical_transcript: None,
+            };
+        };
+
+        hook.dispatch(Arc::clone(self), round).await
     }
 
     /// The same round, staying on the caller's task while every handler is synchronous (rule 6).
@@ -1101,10 +1224,25 @@ fn build_call(
 ) -> Arc<HandlerCall> {
     let wildcard = registration.wildcard;
 
+    // `turn.before` payload factories run once per handler in TypeScript. Refresh the two live
+    // fields here so a high-priority reservation and a park are visible to the very next handler,
+    // rather than freezing both at the start of the bus round.
+    let mut handler_payload = payload.clone();
+
+    if let Payload::TurnBefore(payload) = &mut handler_payload
+        && let Some(turn) = turn
+    {
+        payload.estimated_tokens = turn.current_estimated_tokens();
+
+        if let Some(status) = turn.thread_status() {
+            payload.thread_status = Some(status);
+        }
+    }
+
     Arc::new(HandlerCall {
         event,
         wildcard,
-        payload: payload.clone(),
+        payload: handler_payload,
         controls: Arc::clone(&registration.controls),
         // The emitter decides whether a round surface exists: `emit_with` is the only entry that
         // carries one, and it is the run loop's job to pass it ONLY on `turn.before` (the payload
