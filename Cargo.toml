@@ -28,9 +28,13 @@
 resolver = "3"
 
 [patch.crates-io]
-# ComfyUI enables serde_json/arbitrary_precision in the services graph. The
-# local types crate decodes chromiumoxide's outer message through Value so its
-# generated f64 event fields remain compatible with that feature unification.
+# The local types crate carries two compatibility fixes for chromiumoxide 0.9.1:
+# (1) ComfyUI enables serde_json/arbitrary_precision in the services graph, so
+# outer messages decode through Value and generated f64 event fields stay
+# compatible with that feature unification; (2) Chrome 146+ renamed
+# Network.ClientSecurityState.privateNetworkRequestPolicy to
+# localNetworkAccessRequestPolicy, so the extra-info event decoder mirrors the
+# new key back onto the old one instead of dropping the event as invalid.
 chromiumoxide_types = { path = "vendor/chromiumoxide_types" }
 
 [package]

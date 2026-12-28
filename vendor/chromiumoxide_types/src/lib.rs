@@ -208,6 +208,41 @@ pub enum Message<T = CdpJsonEventMessage> {
     Event(T),
 }
 
+// Chrome 146 renamed `Network.ClientSecurityState.privateNetworkRequestPolicy`
+// to `localNetworkAccessRequestPolicy`, but chromiumoxide 0.9.1's generated CDP
+// types still require the old field. Chrome 159's
+// `Network.requestWillBeSentExtraInfo` event (the only event carrying
+// ClientSecurityState) therefore fails to deserialize with "missing field
+// `privateNetworkRequestPolicy`" and the handler drops it as an invalid
+// message. Mirror the renamed value back onto the old key before retrying the
+// typed decode; the two enums share the same values. The original decode is
+// tried first so non-CDP `T` implementations still see the unmodified wire JSON.
+fn cdp_event_compat(value: &serde_json::Value) -> Option<serde_json::Value> {
+    if value.get("method").and_then(serde_json::Value::as_str)
+        != Some("Network.requestWillBeSentExtraInfo")
+    {
+        return None;
+    }
+    let state = value
+        .get("params")?
+        .get("clientSecurityState")?
+        .as_object()?;
+    if state.contains_key("privateNetworkRequestPolicy") {
+        return None;
+    }
+    let policy = state
+        .get("localNetworkAccessRequestPolicy")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::String("Allow".to_owned()));
+    let mut compat = value.clone();
+    compat
+        .get_mut("params")?
+        .get_mut("clientSecurityState")?
+        .as_object_mut()?
+        .insert("privateNetworkRequestPolicy".to_owned(), policy);
+    Some(compat)
+}
+
 // Serde's derived untagged enums buffer numbers as maps when serde_json's
 // `arbitrary_precision` feature is enabled. That makes the generated CDP event
 // types (which contain f64 fields) fail to deserialize. Buffer the outer message
@@ -228,9 +263,11 @@ where
                 .map(Message::Response)
                 .map_err(serde::de::Error::custom)
         } else {
-            T::deserialize(value)
-                .map(Message::Event)
-                .map_err(serde::de::Error::custom)
+            let result = match cdp_event_compat(&value) {
+                Some(compat) => T::deserialize(value).or_else(|_| T::deserialize(compat)),
+                None => T::deserialize(value),
+            };
+            result.map(Message::Event).map_err(serde::de::Error::custom)
         }
     }
 }
