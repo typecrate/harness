@@ -171,6 +171,7 @@ impl ToolRuntime for QuietRuntime {
     fn execute(&self, _ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome> {
         Box::pin(async {
             ToolExecOutcome {
+                result_ok: None,
                 ok: true,
                 content: "answered".to_owned(),
                 panels: None,
@@ -195,6 +196,8 @@ async fn run(prompt: &str, transcript: Vec<HarnessMessage>, answers: Vec<String>
     let signal = CancellationToken::new();
 
     let input = TurnInput {
+        run_options: None,
+        remote_callback: None,
         session_id: "session-1".to_owned(),
         turn_id: "turn-1".to_owned(),
         index: 0,
@@ -498,7 +501,7 @@ async fn a_withheld_assistant_block_keeps_its_results_riding_as_ownerless_entrie
         messages_of(&finished, 0),
         vec![
             json!({"role": "system", "content": "Answer briefly."}),
-            json!({"role": "tool", "tool_call_id": "call-1", "content": "the answer"}),
+            json!({"role": "tool", "tool_call_id": "call-1", "content": "the answer", "name": "read"}),
             json!({"role": "user", "content": "go"}),
         ],
         "the ownerless result rides; the withheld request does not"

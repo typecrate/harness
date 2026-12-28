@@ -152,6 +152,7 @@ fn live_entries() -> Vec<&'static catalogue::Entry> {
 async fn call(runtime: &ToolRegistry, name: &str, arguments: Value, cwd: &Path) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            run_options: None,
             agent: Default::default(),
             thread_id: String::new(),
             run_depth: 0,
@@ -203,6 +204,7 @@ async fn call_with_ledger(
 ) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            run_options: None,
             agent: Default::default(),
             thread_id: String::new(),
             run_depth: 0,
@@ -287,6 +289,7 @@ async fn call_with_task(
 ) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            run_options: None,
             agent: Default::default(),
             thread_id: String::new(),
             run_depth: 0,
@@ -320,6 +323,7 @@ async fn call_with_action(
 ) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            run_options: None,
             agent: Default::default(),
             thread_id: String::new(),
             run_depth: 0,
@@ -2548,6 +2552,7 @@ async fn call_with_discovery(
 ) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            run_options: None,
             agent: Default::default(),
             thread_id: String::new(),
             run_depth: 0,
@@ -5782,6 +5787,7 @@ async fn the_unknown_tool_sentence_names_only_current_declarations() {
 
     let outcome = runtime
         .execute(ToolExecCtx {
+            run_options: None,
             agent: Default::default(),
             thread_id: String::new(),
             run_depth: 0,
@@ -5822,6 +5828,7 @@ async fn the_unknown_tool_sentence_names_only_current_declarations() {
     let bare = registry();
     let none = bare
         .execute(ToolExecCtx {
+            run_options: None,
             agent: Default::default(),
             thread_id: String::new(),
             run_depth: 0,
@@ -5859,6 +5866,7 @@ async fn the_unknown_tool_sentence_names_only_current_declarations() {
     let all_withheld = veccore_withheld();
     let no_tools = bare
         .execute(ToolExecCtx {
+            run_options: None,
             agent: Default::default(),
             thread_id: String::new(),
             run_depth: 0,

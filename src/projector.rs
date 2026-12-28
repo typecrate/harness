@@ -2138,7 +2138,7 @@ impl Projector for TurnProjector {
                     // A genuine result-only frame (a missed `tool_call`): show it rather than
                     // dropping information (`:2145-2202`). This frame is not attempt-owned:
                     // its own result is the opening evidence.
-                    let step = json!({
+                    let mut step = json!({
                         "kind": "tool",
                         "id": index.to_string(),
                         "turnId": "",
@@ -2157,6 +2157,13 @@ impl Projector for TurnProjector {
                             "truncated": display_chars(content) > PREVIEW_CHARS,
                         },
                     });
+
+                    // A result-only frame has no opening call to carry the media patch.
+                    // Keep the same bounded descriptor envelope as the settled-call path;
+                    // the frontend adapter unwraps it at the display boundary.
+                    if let Some(entries) = summarize_media(media) {
+                        step["media"] = entries;
+                    }
 
                     self.push_step(section, step, false, &mut ops);
                 }

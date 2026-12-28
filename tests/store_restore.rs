@@ -242,6 +242,7 @@ impl ToolRuntime for Runtime {
     fn execute(&self, ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome> {
         Box::pin(async move {
             ToolExecOutcome {
+                result_ok: None,
                 ok: true,
                 content: ctx.name,
                 panels: None,
@@ -432,6 +433,7 @@ async fn task(store: &Store, id: &str, input: &str, thread: Option<&str>) -> Tas
             .submit_task(
                 id,
                 SubmitTaskRequest {
+                    run_options: None,
                     input: input.to_owned(),
                     attachments: Vec::new(),
                     references: Vec::new(),
@@ -611,6 +613,142 @@ async fn a_restarted_store_restores_the_session_the_turn_and_the_transcript() {
 }
 
 #[tokio::test]
+async fn cap_pruned_soft_delete_keeps_the_roster_hidden_after_restart() {
+    let fixture = Fixture::new("cap-soft-delete-ledger");
+    let first = fixture.open(vec![Scripted::new("retained answer", 2, 1)], "");
+    let id = session(&first, Some("cap soft delete")).await;
+    let retired = host_thread(&first, &id).await;
+    let receipt = task(&first, &id, "retained prompt", Some(&retired)).await;
+    let durable = wait_done(&first, &id, &receipt.turn_id).await;
+    assert_eq!(durable.thread_id.as_deref(), Some(retired.as_str()));
+
+    // Use the real soft writer, not the REST hard-detach route: the row and its turn must survive.
+    let deleted = first
+        .thread_delete(&id, "", &retired, None)
+        .expect("the host can soft-delete the terminal conversation");
+    assert_eq!(deleted["removedThreadIds"], json!([retired.clone()]));
+    first.save(&first.lock()).expect("the soft delete is durable");
+
+    // Seed 256 live rows directly so the route's live-row ceiling cannot stop the fixture. The
+    // ordinary durable writer still runs cap_retired_thread_records over all 257 live-map rows.
+    let surviving = {
+        let mut inner = first.lock();
+        let state = inner.session_mut(&id).expect("the session exists");
+        let mut surviving = Vec::with_capacity(256);
+        for _ in 0..256 {
+            surviving.push(
+                state
+                    .create_thread(
+                        "instruct",
+                        typecrate_harness::contract::ThreadOrigin::Host,
+                        None,
+                        None,
+                    )
+                    .id,
+            );
+        }
+        assert_eq!(state.threads.len(), 257);
+
+        let document = state.durable_record();
+        let rows = document.core["threads"].as_array().expect("the capped roster");
+        assert_eq!(rows.len(), 256, "the excess inactive row is pruned");
+        assert!(
+            rows.iter()
+                .all(|row| row["id"].as_str() != Some(retired.as_str())),
+            "the deleted row is the one cap pruned"
+        );
+        surviving
+    };
+    first.save(&first.lock()).expect("the capped document is durable");
+
+    let persisted = persistence::read_harness_database(&fixture.directory)
+        .expect("the database reads")
+        .expect("the database exists");
+    let record = persisted
+        .sessions
+        .iter()
+        .find(|record| record.id == id)
+        .expect("the session shard is present");
+    assert_eq!(record.core["threads"].as_array().map(Vec::len), Some(256));
+    assert!(
+        record.core["threads"]
+            .as_array()
+            .expect("the persisted roster")
+            .iter()
+            .all(|row| row["id"].as_str() != Some(retired.as_str())),
+        "the actual save pruned the deleted row"
+    );
+    assert_eq!(
+        record.extra.get("inactiveThreads"),
+        Some(&json!([retired.clone()])),
+        "the durable document carries the deletion after its row was pruned"
+    );
+    assert!(
+        record
+            .turns
+            .iter()
+            .any(|turn| turn.id == receipt.turn_id
+                && turn.thread_id.as_deref() == Some(retired.as_str())),
+        "pruning the row does not hard-delete its identified turn"
+    );
+
+    // A second open over the same root is the restart. The canonical/session composition still
+    // has the deleted turn, so the durable inactive ledger is what hides its conversation card.
+    drop(first);
+    let second = fixture.open(Vec::new(), "");
+    let restored_session = second
+        .get_session(&id)
+        .await
+        .expect("the restarted session opens");
+
+    let mut query = typecrate_harness::ports::Query::new();
+    query.insert("limit".to_owned(), "256".to_owned());
+    let roster = second
+        .list_threads(&id, &query)
+        .await
+        .expect("the canonical roster opens");
+    let roster_ids = roster["items"]
+        .as_array()
+        .expect("the roster page")
+        .iter()
+        .map(|row| row["id"].as_str().expect("a thread id"))
+        .collect::<Vec<_>>();
+    let expected_ids = surviving.iter().map(String::as_str).collect::<Vec<_>>();
+    assert_eq!(roster_ids, expected_ids);
+
+    let model_roster = {
+        let inner = second.lock();
+        let state = inner.session(&id).expect("the restored session");
+        store::threads::model_thread_roster(state, "")
+    };
+    let model_ids = model_roster["threads"]
+        .as_array()
+        .expect("the model roster")
+        .iter()
+        .map(|row| row["id"].as_str().expect("a thread id"))
+        .collect::<Vec<_>>();
+    assert_eq!(model_ids, expected_ids);
+
+    let restored_turn = {
+        let inner = second.lock();
+        let state = inner.session(&id).expect("the restored session");
+        state
+            .turn(&receipt.turn_id)
+            .expect("the identified turn survives pruning")
+            .record
+            .clone()
+    };
+    assert_eq!(restored_turn.thread_id.as_deref(), Some(retired.as_str()));
+
+    // Without this ledger a cold frontend reopen has no positive deletion evidence and paints the
+    // retained turn as a live conversation even though both server rosters omit the pruned row.
+    assert_eq!(
+        restored_session["session"]["inactive_thread_ids"],
+        json!([retired.clone()])
+    );
+}
+
+#[tokio::test]
 async fn a_durable_backlog_survives_a_restart_and_runs_in_order() {
     let fixture = Fixture::new("backlog");
     let first = fixture.open(vec![Scripted::parked("holds the lane")], "");
@@ -638,6 +776,7 @@ async fn a_durable_backlog_survives_a_restart_and_runs_in_order() {
             .submit_task(
                 &id,
                 SubmitTaskRequest {
+                    run_options: None,
                     input: "queued work".to_owned(),
                     attachments: vec![clip],
                     references: Vec::new(),

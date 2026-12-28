@@ -1674,7 +1674,7 @@ enum Resume {
         position: Option<u64>,
     },
     /// The command-shaped input, replayed on the command path.
-    Command(contract::SubmitTaskRequest),
+    Command(Box<contract::SubmitTaskRequest>),
 }
 
 /// `POST {root}/sessions/{session_id}/threads/{thread_id}/resume` (`postThreadResume`,
@@ -1762,10 +1762,13 @@ pub async fn post_thread_resume(ctx: &mut Ctx) -> ApiResult {
                     turn.record.prompt.clone(),
                     turn.record.attachments.clone().unwrap_or_default(),
                     turn.record.references.clone().unwrap_or_default(),
+                    crate::run_options::from_turn(&turn.record),
                 )
             });
 
-        let Some((turn_id, index, turn_status, prompt, attachments, references)) = newest else {
+        let Some((turn_id, index, turn_status, prompt, attachments, references, run_options)) =
+            newest
+        else {
             // A runtime-driven child conversation records its runs inside its PARENT's turn, so a
             // cascaded child stop has no input the server durably holds to replay. Refusing is
             // honest; inventing a per-child prompt would be new persistence.
@@ -1793,12 +1796,13 @@ pub async fn post_thread_resume(ctx: &mut Ctx) -> ApiResult {
         // An interrupted input that WAS a command re-runs as the same command, on the command path,
         // which always mints a new record - the one case whose receipt names a NEW turn id.
         if store::commands::parse_command_line(&prompt) != store::commands::ParsedCommand::None {
-            break 'resume Resume::Command(contract::SubmitTaskRequest {
+            break 'resume Resume::Command(Box::new(contract::SubmitTaskRequest {
+                run_options,
                 input: prompt,
                 attachments,
                 references,
                 thread_id: Some(thread_id.clone()),
-            });
+            }));
         }
 
         // --- `requeueTurnInPlace` (`sessions.ts:8821-8990`) -------------------------------------
@@ -1978,7 +1982,7 @@ pub async fn post_thread_resume(ctx: &mut Ctx) -> ApiResult {
             // The command path mints its own row, its own bumps, and its own signals
             // (`sessions.ts:6047-6101`), so its receipt is the answer; the queue counter still moves
             // because the backlog the observer reads changed shape.
-            let receipt = store.submit_command(&session_id, &request).await?;
+            let receipt = store.submit_command(&session_id, request.as_ref()).await?;
             let revision = number_of(
                 &serde_json::to_value(&receipt).unwrap_or_default(),
                 "session_revision",

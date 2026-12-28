@@ -405,6 +405,56 @@ pub trait PluginRuntime: Send + Sync {
     /// Wakes an idle/parked conversation with a message and runs one turn (`api.threads.send`):
     /// async-ping's wake, and compaction's summarizer round trip.
     fn thread_send(&self, thread_id: &str, input: &str) -> SendFuture;
+
+    /// The sole active native turn and its optional host carrier, used by the remote lifecycle
+    /// bridge. This is an exact-active read, never a newest queued/terminal fallback. Test/legacy
+    /// runtimes retain the default empty correlation posture; an ID-less legacy implementation may
+    /// return an empty `turn_id` only for that exact active run.
+    fn current_remote_run(&self, _thread_id: &str) -> Option<crate::contract::RemoteRunContext> {
+        None
+    }
+
+    /// Resolves one exact lifecycle turn. A non-empty requested id must equal the returned id; an
+    /// empty returned id never wildcard-matches it. The empty-requested-id form is the explicit
+    /// LEGACY exact-active path: it is accepted only when the runtime also returned an empty id,
+    /// so an ID-bearing newest/queued/terminal row can never be guessed. Legacy runtimes with an
+    /// ID carrier use the non-empty exact form; custom runtimes may override this method when their
+    /// active-run semantics differ.
+    fn current_remote_run_for_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<crate::contract::RemoteRunContext> {
+        let context = self.current_remote_run(thread_id)?;
+        if turn_id.is_empty() {
+            return context.turn_id.is_empty().then_some(context);
+        }
+        (context.turn_id == turn_id).then_some(context)
+    }
+
+    /// The explicit continuation carrier used by compaction's post-settlement `thread.idle` send.
+    /// The store overrides this with its exact terminal-idle carrier and active-run fallback. A
+    /// legacy runtime without ids gets no guessed continuation here; it can opt into an exact active
+    /// path explicitly instead of inheriting a newest-turn lookup.
+    fn continuation_remote_run(
+        &self,
+        _thread_id: &str,
+    ) -> Option<crate::contract::RemoteRunContext> {
+        // There is no exact terminal carrier in the default trait posture. Returning the current
+        // row here would guess the newest active/terminal turn, so runtimes must opt into an exact
+        // active or terminal continuation explicitly (the store adapter does).
+        None
+    }
+
+    /// The active run token for lifecycle POST cancellation. Custom runtimes without an active-run
+    /// table retain no token; tool callbacks already carry their own task token.
+    fn current_run_cancellation(
+        &self,
+        _thread_id: &str,
+        _turn_id: &str,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------

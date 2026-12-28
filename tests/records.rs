@@ -1563,6 +1563,7 @@ async fn the_door_rides_the_agent_runs_seam_and_stamps_the_calling_agent() {
     // The `records` DOOR (the `tasks` name is the LEGACY action-based host's — a different
     // runtime, deliberately untouched by this wave), through the same seam the four doors ride.
     let ctx = ToolExecCtx {
+        run_options: None,
         name: "records".to_owned(),
         arguments: json!({ "collection": "tasks", "entries": [{ "text": "through the door" }] }),
         call_id: "call-records-door".to_owned(),
@@ -1617,6 +1618,7 @@ async fn tasks_door(
     arguments: Value,
 ) -> Value {
     let ctx = ToolExecCtx {
+        run_options: None,
         name: "tasks".to_owned(),
         arguments,
         call_id: "call-tasks-door".to_owned(),
@@ -1776,6 +1778,7 @@ async fn the_tasks_door_carries_the_batch_wrapper_shape_and_the_identity_stamps(
     let guarded = fixture
         .tools
         .execute(ToolExecCtx {
+            run_options: None,
             name: "tasks".to_owned(),
             arguments: json!({ "tasks": [{ "id": "1", "text": "renamed" }] }),
             call_id: "call-tasks-guarded".to_owned(),

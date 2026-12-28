@@ -255,6 +255,7 @@ impl ToolRuntime for DelayedRuntime {
 
 fn completed(content: &str, duration_ms: u64) -> ToolExecOutcome {
     ToolExecOutcome {
+        result_ok: None,
         ok: true,
         content: content.to_owned(),
         panels: None,
@@ -302,6 +303,8 @@ async fn run(case: Case, answers: Vec<Answer>, runtime: Arc<DelayedRuntime>) -> 
     let sink = Arc::clone(&events);
 
     let input = TurnInput {
+        run_options: None,
+        remote_callback: None,
         agent: Default::default(),
         agent_runs: None,
         agent_ledger: None,
@@ -427,8 +430,8 @@ async fn a_sync_batch_costs_exactly_one_follow_up_request_carrying_all_results()
                 {"id": "call-a", "type": "function", "function": {"name": "alpha", "arguments": "{}"}},
                 {"id": "call-b", "type": "function", "function": {"name": "beta", "arguments": "{}"}},
             ]},
-            {"role": "tool", "tool_call_id": "call-a", "content": "first"},
-            {"role": "tool", "tool_call_id": "call-b", "content": "second"},
+            {"role": "tool", "tool_call_id": "call-a", "content": "first", "name": "alpha"},
+            {"role": "tool", "tool_call_id": "call-b", "content": "second", "name": "beta"},
         ]),
         "the strict pairing, in call order"
     );
@@ -570,7 +573,7 @@ async fn an_async_call_parks_the_turn_and_its_completion_buys_the_next_turn() {
     );
     assert_eq!(
         finished.requests[finished.requests.len() - 1]["messages"][3],
-        json!({"role": "tool", "tool_call_id": "call-a", "content": "the late answer"}),
+        json!({"role": "tool", "tool_call_id": "call-a", "content": "the late answer", "name": "waitTool"}),
         "the real result replaced the placeholder in the call-order slot"
     );
     assert_eq!(finished.outcome.error, None);
@@ -655,8 +658,8 @@ async fn out_of_order_completions_land_in_call_order_slots() {
     assert_eq!(
         &pair[3..5],
         &[
-            json!({"role": "tool", "tool_call_id": "call-a", "content": "A late"}),
-            json!({"role": "tool", "tool_call_id": "call-b", "content": "B first"}),
+            json!({"role": "tool", "tool_call_id": "call-a", "content": "A late", "name": "slowTool"}),
+            json!({"role": "tool", "tool_call_id": "call-b", "content": "B first", "name": "fastTool"}),
         ],
         "results land in CALL order, not arrival order (`resultInsertIndex`)"
     );
@@ -839,6 +842,7 @@ impl StoreFixture {
             .submit_task(
                 session_id,
                 SubmitTaskRequest {
+                    run_options: None,
                     input: input.to_owned(),
                     attachments: Vec::new(),
                     references: Vec::new(),

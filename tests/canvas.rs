@@ -3156,6 +3156,7 @@ fn availability_composes_the_supplied_posture_with_the_engine_target() {
 async fn dispatch_call(runtime: &ToolRegistry, name: &str, arguments: Value) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            run_options: None,
             agent: Default::default(),
             thread_id: String::new(),
             run_depth: 0,

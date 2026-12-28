@@ -551,8 +551,8 @@ async fn the_minted_id_pairs_on_both_sides_of_the_replay() {
                     {"id": "harness-call-1", "type": "function", "function": {"name": "delegate", "arguments": "{\"t\":\"2\"}"}},
                 ]
             }),
-            json!({"role": "tool", "tool_call_id": "harness-call-0", "content": "ok harness-call-0"}),
-            json!({"role": "tool", "tool_call_id": "harness-call-1", "content": "ok harness-call-1"}),
+            json!({"role": "tool", "tool_call_id": "harness-call-0", "content": "ok harness-call-0", "name": "delegate"}),
+            json!({"role": "tool", "tool_call_id": "harness-call-1", "content": "ok harness-call-1", "name": "delegate"}),
         ],
         "both sides of every pair read the SAME minted string"
     );

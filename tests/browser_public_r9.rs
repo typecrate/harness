@@ -144,6 +144,7 @@ async fn dispatch_call(
 ) -> ToolExecOutcome {
     runtime
         .execute(ToolExecCtx {
+            run_options: None,
             agent: Default::default(),
             thread_id: String::new(),
             run_depth: 0,

@@ -15,8 +15,9 @@
 //!
 //! WHY THE ROSTER PAGE IS BUILT HERE AND NOT IN THE STORE
 //! -----------------------------------------------------
-//! `api.ts:3378-3381` filters by `agent` and `status` BEFORE slicing, so the page and `next_cursor`
-//! describe the FILTERED collection. The store's `list_threads` pages the whole roster, so this route
+//! `api.ts:3378-3381` filters soft-deleted rows, then `agent` and `status`, BEFORE slicing, so the
+//! page and `next_cursor` describe the FILTERED collection. The store's `list_threads` pages the
+//! whole roster, so this route
 //! projects the rows itself through the same `store::read::thread_row_of` the create reads back
 //! through - one projection, so a create and a later list can never state one conversation
 //! differently (`api.ts:3451-3455`).
@@ -62,12 +63,20 @@ pub async fn get_session_threads(ctx: &mut Ctx) -> ApiResult {
         .session(&session_id)
         .ok_or_else(|| store.unknown_session(&session_id))?;
 
-    // Creation order (`sequence`), which is the roster's stable order (`api.ts:3353`). The `agent`
-    // and `status` filters run BEFORE the slice, so `next_cursor` addresses the filtered collection.
+    // Creation order (`sequence`), which is the roster's stable order (`api.ts:3353`). Soft-deleted
+    // rows stay in the retained store for identified reads, but are NOT roster members. Filter the
+    // ids before projecting and BEFORE the slice: `total` and `next_cursor` therefore describe the
+    // visible collection, just like the agent/status filters below (`store/threads.rs::list_threads`
+    // is the matching precedent).
     let wanted = status.map(thread_lifecycle_of);
     let rows: Vec<contract::ThreadSummary> = state
         .thread_ids()
         .into_iter()
+        .filter(|thread_id| {
+            state
+                .thread(thread_id)
+                .is_some_and(|thread| thread.inactive != Some(true))
+        })
         .filter_map(|thread_id| thread_row_of(state, &thread_id))
         .filter(|row| {
             agent.is_none_or(|wanted| row.agent == wanted)

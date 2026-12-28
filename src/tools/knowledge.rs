@@ -117,7 +117,12 @@ pub fn run(ctx: &ToolExecCtx, arguments: &Value) -> Result<DoorAnswer, ToolFailu
     }
 
     let machine = runs
-        .knowledge(&Value::Object(normalized.clone()))
+        .knowledge_with_options(
+            &Value::Object(normalized.clone()),
+            ctx.run_options
+                .as_ref()
+                .and_then(|options| options.knowledge_owner.as_deref()),
+        )
         .map_err(ToolFailure::Failed)?;
     let verb = normalized
         .get("verb")

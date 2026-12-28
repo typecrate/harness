@@ -527,21 +527,24 @@ pub async fn run(ctx: &ToolExecCtx) -> Result<Value, ToolFailure> {
     install_trace(&ctx.run_scope, &ctx.call_id, rx);
 
     let outcome = host
-        .run_child(DelegationRequest {
-            target: target.clone(),
-            input: arguments.input.clone(),
-            limit: arguments.limit,
-            timeout_ms: arguments.timeout_ms,
-            max_turns: arguments.max_turns,
-            scope_tools: arguments.scope_tools.clone(),
-            caller_thread_id: ctx.thread_id.clone(),
-            parent_call_id: ctx.call_id.clone(),
-            parent_scope: ctx.run_scope.clone(),
-            lineage: ctx.agent.lineage.clone(),
-            caller_agent: caller_name.clone(),
-            depth: ctx.run_depth,
-            signal: ctx.signal.clone(),
-        })
+        .run_child_with_options(
+            DelegationRequest {
+                target: target.clone(),
+                input: arguments.input.clone(),
+                limit: arguments.limit,
+                timeout_ms: arguments.timeout_ms,
+                max_turns: arguments.max_turns,
+                scope_tools: arguments.scope_tools.clone(),
+                caller_thread_id: ctx.thread_id.clone(),
+                parent_call_id: ctx.call_id.clone(),
+                parent_scope: ctx.run_scope.clone(),
+                lineage: ctx.agent.lineage.clone(),
+                caller_agent: caller_name.clone(),
+                depth: ctx.run_depth,
+                signal: ctx.signal.clone(),
+            },
+            ctx.run_options.clone(),
+        )
         .await;
 
     let outcome = match outcome {

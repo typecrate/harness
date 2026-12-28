@@ -30,6 +30,7 @@ use typecrate_harness::contract::{
 };
 use typecrate_harness::events::EventHub;
 use typecrate_harness::persistence::{HarnessThreadRecord, SessionTurn};
+use typecrate_harness::plugin::context::PluginRuntime;
 use typecrate_harness::ports::{
     AgentIdentity, AgentRunKind, AgentRunOutcome, AgentRunStart, AgentRunStatus, AgentRuns,
     BranchClaim, ToolExecCtx, ToolExecOutcome, ToolRuntime, TurnExecutor, TurnInput,
@@ -37,6 +38,7 @@ use typecrate_harness::ports::{
 use typecrate_harness::projector::TurnProjectorFactory;
 use typecrate_harness::registry::HarnessRegistry;
 use typecrate_harness::store::actions::StoreTaskHost;
+use typecrate_harness::store::plugin_runtime::StorePluginRuntime;
 use typecrate_harness::store::session::{BranchRecord, SessionAgentRuns};
 use typecrate_harness::store::{Store, StoreConfig, TurnState, threads};
 use typecrate_harness::tools::settings::ToolSettings;
@@ -78,6 +80,7 @@ struct Fixture {
     tools: Arc<ToolRegistry>,
     gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     keep: Mutex<Vec<tokio::sync::oneshot::Sender<()>>>,
+    next_run_options: Mutex<Option<typecrate_harness::contract::RunOptions>>,
 }
 
 impl Fixture {
@@ -125,6 +128,7 @@ impl Fixture {
             tools,
             gate,
             keep: Mutex::new(Vec::new()),
+            next_run_options: Mutex::new(None),
         }
     }
 
@@ -212,6 +216,7 @@ impl Fixture {
             let state = inner.session(id).expect("the fixture session");
 
             ToolExecCtx {
+                run_options: self.next_run_options.lock().expect("run options").take(),
                 name: name.to_owned(),
                 arguments,
                 call_id: format!("call-{name}"),
@@ -293,6 +298,7 @@ impl Fixture {
             .submit_queued(
                 id,
                 SubmitTaskRequest {
+                    run_options: None,
                     input: "seed".to_owned(),
                     attachments: Vec::new(),
                     references: Vec::new(),
@@ -622,6 +628,197 @@ async fn an_idle_target_starts_fire_and_forget_and_the_call_returns_before_the_t
     assert_eq!(thread.as_deref(), Some(target.as_str()));
 
     // The pump claims it without the call ever awaiting it.
+    fixture.wait_claimed(&id, &target).await;
+    fixture.release_gate();
+}
+
+#[tokio::test]
+async fn thread_send_carries_the_callers_run_options_to_the_dormant_turn() {
+    let fixture = Fixture::new("thread-send-options");
+    let id = fixture.session().await;
+    let sender = fixture.thread(&id, "instruct", ThreadOrigin::Host, None, None);
+    let target = fixture.thread(&id, "instruct", ThreadOrigin::Host, Some(&sender), None);
+    let options = typecrate_harness::contract::RunOptions {
+        run: Some("run-1".to_owned()),
+        lease: Some("lease-1".to_owned()),
+        story: Some("story-1".to_owned()),
+        allow_native_controls: false,
+        remote_tools: vec![typecrate_harness::contract::ToolDecl {
+            name: "story_tool".to_owned(),
+            description: "host tool".to_owned(),
+            parameters: Some(json!({"type":"object"})),
+        }],
+        knowledge_owner: Some("storyline:story-1".to_owned()),
+        ..Default::default()
+    };
+    *fixture.next_run_options.lock().expect("options") = Some(options.clone());
+    fixture.arm_gate();
+
+    fixture
+        .document(
+            &id,
+            &sender,
+            "instruct",
+            None,
+            "threadSend",
+            json!({"thread":target,"message":"continue"}),
+        )
+        .await;
+
+    let queued = fixture.lane_queue(&id, &target);
+    assert_eq!(queued.len(), 1);
+    let record = {
+        let inner = fixture.store.lock();
+        inner
+            .session(&id)
+            .expect("session")
+            .turns
+            .get(&queued[0])
+            .expect("queued turn")
+            .record
+            .clone()
+    };
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&record),
+        Some(options)
+    );
+    fixture.wait_claimed(&id, &target).await;
+    fixture.release_gate();
+}
+
+#[tokio::test]
+async fn compaction_thread_send_preserves_the_current_run_options() {
+    let fixture = Fixture::new("compaction-options");
+    let id = fixture.session().await;
+    let target = fixture.thread(&id, "instruct", ThreadOrigin::Host, None, None);
+    let options = typecrate_harness::contract::RunOptions {
+        run: Some("run-compaction".to_owned()),
+        lease: Some("lease-compaction".to_owned()),
+        allow_native_controls: false,
+        remote_tools: vec![typecrate_harness::contract::ToolDecl {
+            name: "story_tool".to_owned(),
+            description: "host tool".to_owned(),
+            parameters: None,
+        }],
+        ..Default::default()
+    };
+    fixture.arm_gate();
+    fixture
+        .store
+        .submit_queued(
+            &id,
+            SubmitTaskRequest {
+                input: "seed".to_owned(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                thread_id: Some(target.clone()),
+                run_options: Some(options.clone()),
+            },
+        )
+        .await
+        .expect("seed accepted");
+    fixture.wait_claimed(&id, &target).await;
+    fixture.status(&id, &target, ThreadLifecycle::Idle);
+
+    let runtime = StorePluginRuntime::new(Arc::new(fixture.store.clone()), &id);
+    runtime
+        .thread_send(&target, "compaction continuation")
+        .await
+        .expect("continuation accepted");
+
+    let queued = fixture.lane_queue(&id, &target);
+    assert_eq!(queued.len(), 1);
+    let record = {
+        let inner = fixture.store.lock();
+        inner
+            .session(&id)
+            .expect("session")
+            .turns
+            .get(&queued[0])
+            .expect("continuation turn")
+            .record
+            .clone()
+    };
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&record),
+        Some(options)
+    );
+    fixture.release_gate();
+}
+
+#[tokio::test]
+async fn terminal_thread_idle_carries_the_settled_turn_options_to_a_later_send() {
+    let fixture = Fixture::new("terminal-idle-options");
+    let id = fixture.session().await;
+    let target = fixture.thread(&id, "instruct", ThreadOrigin::Host, None, None);
+    let options = typecrate_harness::contract::RunOptions {
+        run: Some("run-terminal-idle".to_owned()),
+        lease: Some("lease-terminal-idle".to_owned()),
+        remote_tools: vec![typecrate_harness::contract::ToolDecl {
+            name: "story_tool".to_owned(),
+            description: "remote continuation tool".to_owned(),
+            parameters: None,
+        }],
+        ..Default::default()
+    };
+    fixture.arm_gate();
+    let first = fixture
+        .store
+        .submit_queued(
+            &id,
+            SubmitTaskRequest {
+                run_options: Some(options.clone()),
+                input: "seed".to_owned(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                thread_id: Some(target.clone()),
+            },
+        )
+        .await
+        .expect("the seed submit");
+    fixture.wait_claimed(&id, &target).await;
+    fixture.release_gate();
+
+    // Wait for the real pump's terminal thread.idle boundary and for its active-run slot to close.
+    for _ in 0..400 {
+        let settled = {
+            let inner = fixture.store.lock();
+            inner.session(&id).is_some_and(|state| {
+                state
+                    .turn(&first.turn_id)
+                    .is_some_and(|turn| turn.record.status == "error" && state.active.is_empty())
+            })
+        };
+        if settled {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(fixture.turn(&id, &first.turn_id).unwrap().1, "error");
+
+    fixture.arm_gate();
+    let runtime = StorePluginRuntime::new(Arc::new(fixture.store.clone()), &id);
+    runtime
+        .thread_send(&target, "terminal continuation")
+        .await
+        .expect("the post-idle continuation");
+    let queued = fixture.lane_queue(&id, &target);
+    assert_eq!(queued.len(), 1);
+    let record = {
+        let inner = fixture.store.lock();
+        inner
+            .session(&id)
+            .expect("the session")
+            .turns
+            .get(&queued[0])
+            .expect("the continuation turn")
+            .record
+            .clone()
+    };
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&record),
+        Some(options)
+    );
     fixture.wait_claimed(&id, &target).await;
     fixture.release_gate();
 }

@@ -1495,6 +1495,7 @@ async fn tool_request_without_a_session_is_the_session_required_refusal() {
 
     // A GLOBAL manual call carries no discovery seam (the route refuses the session-bound row first).
     let ctx = ToolExecCtx {
+        run_options: None,
         agent: Default::default(),
         thread_id: String::new(),
         run_depth: 0,

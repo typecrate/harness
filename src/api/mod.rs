@@ -13,8 +13,9 @@
 //! -------------------------------------
 //! 1. **The route table.** `HARNESS_PATH_TEMPLATES` (`shared/harness-api.ts:54-108`) declares
 //!    **55** path templates and the `routes` object of `api.ts:6792-6868` declares **77** operations
-//!    over them (GET 42 / POST 17 / PATCH 11 / DELETE 6 / PUT 1). This crate mounts **all of them**:
-//!    `ROUTES` below is 55 templates and 77 operations, and the held-back set `tests/routes.rs` pins
+//!    over them (GET 42 / POST 17 / PATCH 11 / DELETE 6 / PUT 1). This crate mounts **all of them**,
+//!    plus four Typecrate knowledge extensions: `ROUTES` below is 59 templates and 81 operations
+//!    (GET 43 / POST 20 / PATCH 11 / DELETE 6 / PUT 1), and the held-back set `tests/routes.rs` pins
 //!    is EMPTY. The last three to arrive were T27's regenerate + the two sample routes - they needed
 //!    the crate's OWN turn engine (the preview-run seam: a history-free sibling brain over
 //!    `AgentExecutor`, `store/turns.rs` `preview_turn_input`) plus the SSE writer this module grew
@@ -78,6 +79,7 @@ pub mod actions;
 pub mod agents;
 pub mod config;
 pub mod harnesses;
+pub mod knowledge;
 pub mod models;
 pub mod plugins;
 pub mod queue;
@@ -592,11 +594,11 @@ pub struct Route {
     pub operations: &'static [(&'static str, Operation)],
 }
 
-/// The 77 operations this crate mounts, one variant each - every operation the contract's `routes`
-/// table declares (`api.ts:6792-6868`), with nothing held back. The last three to arrive were T27's
+/// The 81 operations this crate mounts, one variant each - every operation the contract's `routes`
+/// table declares (`api.ts:6792-6868`), plus the four native knowledge controls. The last three to arrive were T27's
 /// regenerate + the two sample routes, described in this module's header.
 ///
-/// An enum rather than 77 function pointers so the table stays `static` (an `async fn`'s future
+/// An enum rather than 81 function pointers so the table stays `static` (an `async fn`'s future
 /// type cannot be named) while the call site stays one exhaustive `match` that cannot silently miss
 /// an operation when a variant is added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -630,6 +632,11 @@ pub enum Operation {
     PatchPlugin,
     // ---- host: model discovery -----------------------------------------------
     PostModels,
+    // ---- native knowledge control (Typecrate extension for Storyline) ---------
+    PostKnowledgeCall,
+    GetKnowledgeSnapshot,
+    PostKnowledgeFlush,
+    PostKnowledgeDispose,
     // ---- sessions -------------------------------------------------------------
     GetSessions,
     PostSession,
@@ -749,6 +756,18 @@ impl Operation {
             Operation::GetPlugins => (None, Some("PluginSummaryPage")),
             Operation::PatchPlugin => (Some("PluginSettingsUpdate"), Some("PluginDetailResponse")),
             Operation::PostModels => (Some("ModelDiscoveryRequest"), Some("ModelIndex")),
+            Operation::PostKnowledgeCall => {
+                (Some("KnowledgeCallRequest"), Some("KnowledgeCallResponse"))
+            }
+            Operation::GetKnowledgeSnapshot => (None, Some("KnowledgeSnapshotResponse")),
+            Operation::PostKnowledgeFlush => (
+                Some("KnowledgeLifecycleRequest"),
+                Some("KnowledgeFlushResponse"),
+            ),
+            Operation::PostKnowledgeDispose => (
+                Some("KnowledgeLifecycleRequest"),
+                Some("KnowledgeDisposeResponse"),
+            ),
             Operation::GetSessions => (None, Some("SessionSummaryPage")),
             Operation::PostSession => (Some("CreateSessionRequest"), Some("SessionResponse")),
             Operation::GetSession => (None, Some("SessionResponse")),
@@ -853,12 +872,12 @@ const fn operations(
     items
 }
 
-/// The route table: all 55 generated templates and all 77 declared operations.
+/// The route table: all 55 generated templates, four native knowledge templates, and all 81 operations.
 ///
 /// ORDER IS LOAD-BEARING: `matchRoute` (`api.ts:657-687`) returns the FIRST pattern whose segment
 /// count and literal segments fit, in template-table order, so an ambiguous pair resolves the way
 /// the generated table lists it. The table below is in that exact order.
-pub static ROUTES: [Route; 55] = [
+pub static ROUTES: [Route; 59] = [
     Route {
         id: "root",
         template: contract::HARNESS_API_ROOT,
@@ -954,6 +973,27 @@ pub static ROUTES: [Route; 55] = [
         id: "models",
         template: "/v1/harness/models",
         operations: operations(&[("POST", Operation::PostModels)]),
+    },
+    // Typecrate native knowledge control: one deployment base, no second production engine.
+    Route {
+        id: "knowledgeCall",
+        template: "/v1/harness/knowledge/call",
+        operations: operations(&[("POST", Operation::PostKnowledgeCall)]),
+    },
+    Route {
+        id: "knowledgeSnapshot",
+        template: "/v1/harness/knowledge/snapshot",
+        operations: operations(&[("GET", Operation::GetKnowledgeSnapshot)]),
+    },
+    Route {
+        id: "knowledgeFlush",
+        template: "/v1/harness/knowledge/flush",
+        operations: operations(&[("POST", Operation::PostKnowledgeFlush)]),
+    },
+    Route {
+        id: "knowledgeDispose",
+        template: "/v1/harness/knowledge/dispose",
+        operations: operations(&[("POST", Operation::PostKnowledgeDispose)]),
     },
     Route {
         id: "sessions",
@@ -1684,6 +1724,15 @@ async fn dispatch_operation(operation: Operation, ctx: &mut Ctx) -> ApiOutcome {
         Operation::PatchPlugin => ApiOutcome::Json(self::plugins::patch_plugin(ctx).await),
 
         Operation::PostModels => ApiOutcome::Json(self::models::post_models(ctx).await),
+
+        Operation::PostKnowledgeCall => ApiOutcome::Json(self::knowledge::post_call(ctx).await),
+        Operation::GetKnowledgeSnapshot => {
+            ApiOutcome::Json(self::knowledge::get_snapshot(ctx).await)
+        }
+        Operation::PostKnowledgeFlush => ApiOutcome::Json(self::knowledge::post_flush(ctx).await),
+        Operation::PostKnowledgeDispose => {
+            ApiOutcome::Json(self::knowledge::post_dispose(ctx).await)
+        }
 
         Operation::GetSessions => ApiOutcome::Json(self::sessions::get_sessions(ctx).await),
         Operation::PostSession => ApiOutcome::Json(self::sessions::post_session(ctx).await),

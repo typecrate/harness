@@ -104,6 +104,8 @@ pub type ModelRoundProjector = Arc<
 /// the exact provider request before any `turn.before` writer runs.
 #[derive(Clone)]
 pub struct ModelRound {
+    /// Exact turn identity carried from `TurnInput` into every lifecycle projection.
+    pub turn_id: String,
     pub thread_id: String,
     pub agent: String,
     pub actor_key: String,
@@ -326,6 +328,8 @@ pub struct Registration {
     /// only one reachable. The OTHER half of that clause is ported exactly: a skipped delivery
     /// is never reported as a handler error (`hooks.test.ts:1016-1042`).
     pub enabled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Fail closed instead of dropping this handler's error. Existing registrations default false.
+    pub fail_closed: bool,
     pub body: HandlerBody,
 }
 
@@ -360,6 +364,7 @@ impl Clone for Registration {
             wildcard: self.wildcard,
             controls: Arc::clone(&self.controls),
             enabled: self.enabled.clone(),
+            fail_closed: self.fail_closed,
             body: self.body.clone(),
         }
     }
@@ -378,6 +383,8 @@ pub struct HookOptions {
     pub controls: Option<Arc<dyn PluginControls>>,
     /// The live enablement gate (rule 9).
     pub enabled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Propagate this registration's failure to the turn loop instead of dropping it.
+    pub fail_closed: bool,
 }
 
 impl std::fmt::Debug for HookOptions {
@@ -668,6 +675,7 @@ impl HookBus {
             wildcard,
             controls: Arc::clone(controls),
             enabled: options.enabled,
+            fail_closed: options.fail_closed,
             body,
         });
 
@@ -1296,6 +1304,9 @@ fn apply_result(
             // `handler-threw`: it threw or rejected, so its result is discarded. A skipped
             // delivery (rule 9) never reaches here - that is deliberate, because "the operator
             // turned this plugin off" is not a handler failure.
+            if registration.fail_closed {
+                round.error = Some(failure.message.clone());
+            }
             report_drop(
                 reporter,
                 DiagnosticEvent {
@@ -1318,6 +1329,9 @@ fn apply_result(
         // T2.2 rule 5: the decision is ignored and REPORTED, and the rest of the handler's
         // result still applies - so the transcript it returned merges below
         // (`hooks.test.ts:787-814`).
+        if registration.fail_closed {
+            round.error = Some(decision_error_of(event, &registration.owner, received));
+        }
         report_drop(
             reporter,
             DiagnosticEvent::failure(

@@ -2010,6 +2010,18 @@ fn live_sibling_note(
     ))
 }
 
+/// Immutable inputs for one cross-thread delivery. Grouping the sender, address, and optional run
+/// carrier keeps the store seam readable without changing the public thread-send DTOs.
+pub struct ThreadSendRequest<'a> {
+    pub session_id: &'a str,
+    pub caller: &'a str,
+    pub sender_agent: &'a str,
+    pub branch_claim: Option<&'a crate::ports::BranchClaim>,
+    pub target: &'a str,
+    pub message: &'a str,
+    pub run_options: Option<&'a crate::contract::RunOptions>,
+}
+
 impl SessionStore {
     /// W8b's `threadSend` delivery (`threadSendFor` + `postThreadMessage`). One lock step for the
     /// whole ordered chain: the branch-address refusal, the sender-branch write gate, the
@@ -2037,7 +2049,7 @@ impl SessionStore {
     /// # Errors
     ///
     /// Any refusal in the ordered chain (the reference's sentences, verbatim), the address
-    /// resolver's label-ambiguity refusal, or the start path's persistence refusal.
+    /// resolver's label-ambiguity refusal, or a start/mailbox persistence refusal.
     pub fn thread_send(
         &self,
         session_id: &str,
@@ -2047,6 +2059,33 @@ impl SessionStore {
         target: &str,
         message: &str,
     ) -> Result<Value, String> {
+        self.thread_send_with_options(ThreadSendRequest {
+            session_id,
+            caller,
+            sender_agent,
+            branch_claim,
+            target,
+            message,
+            run_options: None,
+        })
+    }
+
+    /// Option-carrying delivery used by `ToolExecCtx::run_options`; the original method remains a
+    /// compatibility wrapper for embedders that do not have a host carrier.
+    pub fn thread_send_with_options(
+        &self,
+        request: ThreadSendRequest<'_>,
+    ) -> Result<Value, String> {
+        let ThreadSendRequest {
+            session_id,
+            caller,
+            sender_agent,
+            branch_claim,
+            target,
+            message,
+            run_options,
+        } = request;
+
         // THE SENDER IDENTITY is runtime-derived: an unresolved name is the host actor, which
         // this crate spells as the session's entry agent (`hostActor()`'s registered-brain case).
         let sender = {
@@ -2225,6 +2264,7 @@ impl SessionStore {
                         content,
                         None,
                         crate::events::now_millis(),
+                        run_options,
                     )
                     .map_err(|error| error.to_string());
 
@@ -2235,6 +2275,16 @@ impl SessionStore {
                         let _ = self.save(&inner);
                     }
                     _ => {
+                        // The live channel disappeared before the steer could be consumed. Preserve
+                        // the exact per-submission marker on the durable mailbox path too, including
+                        // the optionless entry, so the next claim cannot borrow a later snapshot.
+                        crate::run_options::register_steer(
+                            session_id,
+                            &target_id,
+                            content,
+                            run_options,
+                        );
+
                         let attributed = Self::owning_turn_of(state, &target_id)
                             .and_then(|owning| state.turns.get(&owning))
                             .and_then(|turn| turn.record.thread_id.clone())
@@ -2254,6 +2304,11 @@ impl SessionStore {
                             .or_default()
                             .push(record);
                         state.steer_active = state.steer_active.saturating_add(1);
+
+                        // The failed live send has already restored the old owner's options. Commit
+                        // that restoration together with the mailbox handoff so a restart cannot
+                        // resurrect the rejected snapshot B or lose the accepted guidance.
+                        self.save(&inner).map_err(|error| error.to_string())?;
                     }
                 }
             }
@@ -2265,7 +2320,13 @@ impl SessionStore {
                 // queued turn inside the helper, so the sender reads the refusal and nothing was
                 // queued.
                 let mut inner = self.lock();
-                self.enqueue_thread_message_turn(&mut inner, session_id, &target_id, content)?;
+                self.enqueue_thread_message_turn(
+                    &mut inner,
+                    session_id,
+                    &target_id,
+                    content,
+                    run_options.cloned(),
+                )?;
             }
         }
 

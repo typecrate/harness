@@ -40,13 +40,21 @@ pub async fn get_root(ctx: &mut Ctx) -> ApiResult {
         "tools",
         "plugins",
         "models",
+        "knowledge_call",
+        "knowledge_snapshot",
+        "knowledge_flush",
+        "knowledge_dispose",
         "sessions",
         "stream",
     ] {
-        let path = if name == "self" {
-            mount.to_owned()
-        } else {
-            format!("{mount}/{name}")
+        let path = match name {
+            "self" => mount.to_owned(),
+            // Knowledge has operation-specific URLs rather than a collection resource.
+            "knowledge_call" => format!("{mount}/knowledge/call"),
+            "knowledge_snapshot" => format!("{mount}/knowledge/snapshot"),
+            "knowledge_flush" => format!("{mount}/knowledge/flush"),
+            "knowledge_dispose" => format!("{mount}/knowledge/dispose"),
+            _ => format!("{mount}/{name}"),
         };
 
         links.insert(name.to_owned(), path);

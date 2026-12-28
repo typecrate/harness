@@ -42,7 +42,13 @@ const CREATE_FIELDS: [&str; 4] = ["harness", "title", "settings", "messages"];
 const PATCH_FIELDS: [&str; 2] = ["agent_models", "title"];
 
 /// The fields `POST {root}/sessions/{session_id}/tasks` accepts (`api.ts:2203`).
-const SUBMIT_FIELDS: [&str; 4] = ["input", "attachments", "references", "thread_id"];
+const SUBMIT_FIELDS: [&str; 5] = [
+    "input",
+    "attachments",
+    "references",
+    "thread_id",
+    "run_options",
+];
 
 /// The fields `POST {root}/sessions/{session_id}/cancel` accepts (`api.ts:2322`).
 const CANCEL_FIELDS: [&str; 1] = ["all"];

@@ -367,6 +367,29 @@ pub trait AgentRuns: Send + Sync {
         Err("threadSend requires the live harness reference.".to_owned())
     }
 
+    /// Option-carrying twin of [`Self::thread_send`]. Existing scripted runtimes keep the old
+    /// method; the store override forwards the caller's immutable run carrier to a dormant child.
+    fn thread_send_with_options(
+        &self,
+        caller: &str,
+        sender_agent: &str,
+        branch: Option<&BranchClaim>,
+        target: &str,
+        message: &str,
+        run_options: Option<&contract::RunOptions>,
+    ) -> Result<Value, String> {
+        // A legacy custom runtime cannot persist an immutable host snapshot on a dormant child.
+        // Refuse that carrier explicitly instead of silently executing without its remote tools.
+        if run_options.is_some() {
+            return Err(
+                "threadSend run options require an option-aware AgentRuns implementation."
+                    .to_owned(),
+            );
+        }
+
+        self.thread_send(caller, sender_agent, branch, target, message)
+    }
+
     /// W8b: one `threadDelete` release (`threadDeleteFor` + `deleteThread`, `harness.ts:10212+`
     /// and `:9943+`). `caller` scopes the door (the "no conversation" spelling is the HOST view,
     /// which may release any terminal conversation), `target` the address (id or label), `branch`
@@ -409,6 +432,23 @@ pub trait AgentRuns: Send + Sync {
     /// throws with (the W9a `records` default's posture, verbatim shape).
     fn knowledge(&self, _parameters: &Value) -> Result<Value, String> {
         Err("knowledge requires a knowledge base, and this harness has none (no Harness.knowledge seam).".to_owned())
+    }
+
+    /// Option-carrying knowledge call. The owner is trusted host attribution, never an operation
+    /// field. Legacy runtimes fail explicitly when it is present rather than dropping story ownership.
+    fn knowledge_with_options(
+        &self,
+        parameters: &Value,
+        knowledge_owner: Option<&str>,
+    ) -> Result<Value, String> {
+        if knowledge_owner.is_some() {
+            return Err(
+                "knowledge run options require an option-aware AgentRuns implementation."
+                    .to_owned(),
+            );
+        }
+
+        self.knowledge(parameters)
     }
 
     /// Issue 0019's CHILD PROBE (`delegatedRecordOf`, `harness.ts:12938-12941`): the child row
@@ -592,6 +632,25 @@ pub trait DelegationHost: Send + Sync {
         request: DelegationRequest,
     ) -> BoxFuture<'_, Result<DelegationOutcome, String>>;
 
+    /// Option-aware child launch. Existing custom hosts keep the original method; a host snapshot
+    /// is refused explicitly when that host cannot persist it on the queued child turn.
+    fn run_child_with_options(
+        &self,
+        request: DelegationRequest,
+        run_options: Option<contract::RunOptions>,
+    ) -> BoxFuture<'_, Result<DelegationOutcome, String>> {
+        if run_options.is_some() {
+            return Box::pin(async {
+                Err(
+                    "Delegation run options require an option-aware DelegationHost implementation."
+                        .to_owned(),
+                )
+            });
+        }
+
+        self.run_child(request)
+    }
+
     /// BROACH one fork branch (W7b, `launchThreadFork`'s creation leg): the concurrency gate
     /// (`forks.maxConcurrent` live branches, `branch.ts:384-403`), the depth gate
     /// (`MAX_FORK_DEPTH`, `branch.ts:369-380`), the branch-id mint, the transcript
@@ -600,6 +659,25 @@ pub trait DelegationHost: Send + Sync {
     /// the pump. `Err` is a refusal that starts NOTHING (every sentence the fork call's
     /// rejected result reports verbatim, `harness.ts:14608-14612` + `:14634-14638`).
     fn begin_branch(&self, request: ForkRequest) -> BoxFuture<'_, Result<BranchHandle, String>>;
+
+    /// Option-aware fork creation. The store attaches the carrier to the branch's queued turn;
+    /// legacy hosts reject a supplied snapshot instead of silently dropping remote semantics.
+    fn begin_branch_with_options(
+        &self,
+        request: ForkRequest,
+        run_options: Option<contract::RunOptions>,
+    ) -> BoxFuture<'_, Result<BranchHandle, String>> {
+        if run_options.is_some() {
+            return Box::pin(async {
+                Err(
+                    "Fork run options require an option-aware DelegationHost implementation."
+                        .to_owned(),
+                )
+            });
+        }
+
+        self.begin_branch(request)
+    }
 
     /// RIDE one broached branch to its settlement (W7b's detached leg): the timeout watcher
     /// (armed only when `timeout_ms` is finite — `armWallClock`'s rule, `harness.ts:1044`),
@@ -810,6 +888,10 @@ pub struct TurnInput {
     /// run. The turn loop registers its ledger row through the seed and flows its ancestry and
     /// depth onto every tool context; `build_input` moves it off the turn state at claim.
     pub run_seed: Option<RunSeed>,
+    /// Optional per-run host carrier restored from `SessionTurn.extra` by the store.
+    pub run_options: Option<contract::RunOptions>,
+    /// Explicit loopback callback configuration for the native remote ToolRuntime decorator.
+    pub remote_callback: Option<crate::config::RemoteCallbackConfig>,
 }
 
 /// Runs one turn to a terminal outcome.
@@ -913,6 +995,9 @@ pub struct ToolExecCtx {
     /// the pair the child's ledger row stamps as. EMPTY for a manual/REST call, which owns no
     /// run scope (and registers no trace, exactly like a host `runtime.delegate` with neither).
     pub run_scope: String,
+    /// The immutable host carrier for this call, including correlation, remote declarations,
+    /// scope, toolRequest suppression and the knowledge owner. Manual/global calls use `None`.
+    pub run_options: Option<contract::RunOptions>,
 }
 
 /// The live session discovery state (`harness.ts` `activeTools` / `withheldTools`, and
@@ -1094,6 +1179,9 @@ pub struct ToolExecOutcome {
     pub attachments: Vec<contract::HarnessAttachment>,
     pub error: Option<String>,
     pub duration_ms: u64,
+    /// Raw host verdict carried by a resolved remote call. This is intentionally separate from
+    /// native execution failure.
+    pub result_ok: Option<bool>,
 }
 
 /// The tool catalogue plus its executable half.

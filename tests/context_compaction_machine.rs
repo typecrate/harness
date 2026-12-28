@@ -191,6 +191,7 @@ impl ToolRuntime for QuietRuntime {
     fn execute(&self, _ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome> {
         Box::pin(async {
             ToolExecOutcome {
+                result_ok: None,
                 ok: true,
                 content: String::new(),
                 panels: None,
@@ -523,6 +524,7 @@ async fn round(
     let estimate = estimate_context_tokens(&projected, &["Answer briefly.".to_owned()]);
 
     let payload = Payload::TurnBefore(TurnBeforePayload {
+        turn_id: "turn-1".to_owned(),
         thread_id: thread.to_owned(),
         agent: agent.to_owned(),
         iteration,
@@ -633,6 +635,8 @@ async fn wire_run_with_bus(
     let (base, state) = provider(answers).await;
 
     let input = TurnInput {
+        run_options: None,
+        remote_callback: None,
         session_id: "session-1".to_owned(),
         turn_id: "turn-1".to_owned(),
         index: 0,
@@ -939,6 +943,7 @@ async fn the_per_model_limit_replaces_the_global_ceiling_and_the_window_caps_it(
                 LifecycleEvent::RunFailed,
                 Payload::RunFailed {
                     run: RunLifecycle {
+                        turn_id: "turn-1".to_owned(),
                         thread_id: Some(thread),
                         agent: "instruct".to_owned(),
                         depth: 1,
@@ -1439,6 +1444,7 @@ async fn an_overflow_refusal_arms_the_rung_the_ladder_walks_and_the_give_up_ends
     patch(&fixture.store, &[("contextLimit", json!(100_000))]);
 
     let run = RunLifecycle {
+        turn_id: "turn-1".to_owned(),
         thread_id: Some(thread.clone()),
         agent: "instruct".to_owned(),
         depth: 1,
@@ -1683,6 +1689,7 @@ async fn the_tool_free_answer_resets_the_overflow_ladder() {
     patch(&fixture.store, &[("contextLimit", json!(100_000))]);
 
     let run = RunLifecycle {
+        turn_id: "turn-1".to_owned(),
         thread_id: Some(thread.clone()),
         agent: "instruct".to_owned(),
         depth: 1,
@@ -1795,6 +1802,7 @@ async fn the_finish_summarize_withholds_the_retained_head_and_sends_the_nudge_th
         .submit_queued(
             &session,
             SubmitTaskRequest {
+                run_options: None,
                 input: "continue the port".to_owned(),
                 attachments: Vec::new(),
                 references: Vec::new(),
@@ -1906,6 +1914,7 @@ async fn an_abandoned_pass_restores_the_lane_and_the_next_round_fires_again() {
     patch(&fixture.store, &[("contextLimit", json!(1_000))]);
 
     let run = RunLifecycle {
+        turn_id: "turn-1".to_owned(),
         thread_id: Some(thread.clone()),
         agent: "instruct".to_owned(),
         depth: 1,
@@ -2081,6 +2090,7 @@ async fn round_with_instruction(
     let estimate = estimate_context_tokens(&projected, &[instruction.to_owned()]);
 
     let payload = Payload::TurnBefore(TurnBeforePayload {
+        turn_id: "turn-1".to_owned(),
         thread_id: thread.to_owned(),
         agent: "instruct".to_owned(),
         iteration: 1,
@@ -2125,6 +2135,7 @@ async fn round_with_anchor(
     let estimate = estimate_context_tokens(&projected, &["Answer briefly.".to_owned()]);
 
     let payload = Payload::TurnBefore(TurnBeforePayload {
+        turn_id: "turn-1".to_owned(),
         thread_id: thread.to_owned(),
         agent: "instruct".to_owned(),
         iteration: 1,

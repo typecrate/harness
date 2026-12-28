@@ -2547,6 +2547,154 @@ async fn conversations_open_read_cancel_and_cascade_their_children() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn soft_deleted_threads_leave_the_canonical_roster_before_paging() {
+    let root = Root::new("threads-soft-delete-roster");
+    let server = TestServer::start(&root).await;
+    let (base, _script) = provider(vec![answered("unused", usage(1, 1))]).await;
+    let (id, _) = create_session(&server, &base, Some("soft delete roster")).await;
+
+    let first = open_thread(&server, &id, "instruct").await;
+    let retired = open_thread(&server, &id, "instruct").await;
+    let last = open_thread(&server, &id, "instruct").await;
+
+    // Seed a retained transcript through the ordinary identified write path. Soft delete must not
+    // turn this read into a 404 or destroy the record.
+    let written = put_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{retired}/transcript"),
+        json!({"messages": [{"role": "user", "content": "retained"}]}),
+    )
+    .await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+
+    // The model-facing threadDelete door is the SOFT writer, unlike the UI REST hard-detach route.
+    let released = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}/tools/threadDelete/executions"),
+        Some(json!({"parameters": {"thread": retired}})),
+    )
+    .await;
+    assert_eq!(released.status, StatusCode::OK, "{}", released.body);
+    assert_eq!(released.body["ok"], json!(true), "{}", released.body);
+
+    // Reopening the session carries the deletion ledger even though the roster no longer names the
+    // row. The identified read and its transcript remain available with the structural marker.
+    let reopened = get(&server, &format!("/v1/harness/sessions/{id}")).await;
+    assert_eq!(reopened.status, StatusCode::OK, "{}", reopened.body);
+    assert_eq!(
+        reopened.body["session"]["inactive_thread_ids"],
+        json!([retired.clone()])
+    );
+
+    let identified = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{retired}"),
+    )
+    .await;
+    assert_eq!(identified.status, StatusCode::OK, "{}", identified.body);
+    assert_eq!(identified.body["thread"]["inactive"], json!(true));
+    assert!(identified.body["thread"]["inactive_at"].is_u64());
+
+    let transcript = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{retired}/transcript/messages"),
+    )
+    .await;
+    assert_eq!(transcript.status, StatusCode::OK, "{}", transcript.body);
+    assert_eq!(transcript.number_at("/total"), 1);
+    assert_eq!(transcript.body["items"][0]["content"], json!("retained"));
+
+    // The visible roster is exactly the two live rows, in creation order.
+    let roster = get(&server, &format!("/v1/harness/sessions/{id}/threads")).await;
+    assert_eq!(roster.status, StatusCode::OK, "{}", roster.body);
+    assert_eq!(
+        roster.body["items"]
+            .as_array()
+            .expect("a roster page")
+            .iter()
+            .map(|row| row["id"].as_str().expect("a thread id"))
+            .collect::<Vec<_>>(),
+        vec![first.as_str(), last.as_str()]
+    );
+
+    // Filtering happens BEFORE the total/cursor calculation. A full visible page ends here; the
+    // retained inactive row cannot manufacture another page or consume a cursor ordinal.
+    let full = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads?limit=2"),
+    )
+    .await;
+    assert_eq!(full.body["items"].as_array().map(Vec::len), Some(2));
+    assert_eq!(full.body["next_cursor"], Value::Null);
+
+    let first_page = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads?limit=1"),
+    )
+    .await;
+    assert_eq!(first_page.body["items"][0]["id"], json!(first));
+    let cursor = first_page
+        .body["next_cursor"]
+        .as_str()
+        .expect("two visible rows need a second page")
+        .to_owned();
+
+    let second_page = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads?limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(second_page.body["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(second_page.body["items"][0]["id"], json!(last));
+    assert_eq!(second_page.body["next_cursor"], Value::Null);
+
+    // A normal session commit flushes the current retained state before the crash-equivalent
+    // restart; `TestServer::stop` intentionally does not flush on its own.
+    let resync = patch_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}"),
+        json!({"title": "soft delete roster"}),
+    )
+    .await;
+    assert_eq!(resync.status, StatusCode::OK, "{}", resync.body);
+
+    server.stop().await;
+    typecrate_harness::runtime::evict_runtime(&root.path);
+    let restarted = TestServer::start(&root).await;
+
+    // A process reopen restores the retained row and its marker, but the canonical roster still
+    // excludes it and the session header still carries the deletion evidence.
+    let restored_roster = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/threads"),
+    )
+    .await;
+    assert_eq!(
+        restored_roster.body["items"]
+            .as_array()
+            .expect("a restored roster page")
+            .iter()
+            .map(|row| row["id"].as_str().expect("a thread id"))
+            .collect::<Vec<_>>(),
+        vec![first.as_str(), last.as_str()]
+    );
+    let restored_session = get(&restarted, &format!("/v1/harness/sessions/{id}")).await;
+    assert_eq!(
+        restored_session.body["session"]["inactive_thread_ids"],
+        json!([retired.clone()])
+    );
+    let restored_transcript = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/threads/{retired}/transcript/messages"),
+    )
+    .await;
+    assert_eq!(restored_transcript.status, StatusCode::OK);
+    assert_eq!(restored_transcript.body["items"][0]["content"], json!("retained"));
+
+    restarted.stop().await;
+}
+
 // ---------------------------------------------------------------------------
 // 7 - the session agent roster
 // ---------------------------------------------------------------------------
@@ -6779,7 +6927,7 @@ async fn paging_is_strict_and_the_route_refusals_keep_their_own_sentences() {
     assert_eq!(missing_input.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         missing_input.message(),
-        "Unknown field \"text\". Allowed fields: input, attachments, references, thread_id."
+        "Unknown field \"text\". Allowed fields: input, attachments, references, thread_id, run_options."
     );
 
     let bad_task_field = submit_json(&server, &id, json!({"input": "x", "files": []})).await;
@@ -6787,7 +6935,7 @@ async fn paging_is_strict_and_the_route_refusals_keep_their_own_sentences() {
     assert_eq!(bad_task_field.status, StatusCode::BAD_REQUEST);
     assert_eq!(
         bad_task_field.message(),
-        "Unknown field \"files\". Allowed fields: input, attachments, references, thread_id."
+        "Unknown field \"files\". Allowed fields: input, attachments, references, thread_id, run_options."
     );
 
     // The nested attachment decoder is closed too: serde must not silently discard a key that the

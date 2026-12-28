@@ -221,6 +221,9 @@ struct ScriptedRuntime {
     default: ToolExecOutcome,
     answers: BTreeMap<String, ToolExecOutcome>,
     calls: Mutex<Vec<(String, Value)>>,
+    /// Optional run token cancelled immediately before the scripted outcome is returned. This
+    /// deterministically places a completed tool error in the run-cancellation race.
+    cancel_run: Option<CancellationToken>,
 }
 
 impl ScriptedRuntime {
@@ -230,6 +233,7 @@ impl ScriptedRuntime {
             default: completed(content, 5),
             answers: BTreeMap::new(),
             calls: Mutex::new(Vec::new()),
+            cancel_run: None,
         })
     }
 
@@ -239,6 +243,17 @@ impl ScriptedRuntime {
             default: completed("answered", 5),
             answers: BTreeMap::from([(name.to_owned(), outcome)]),
             calls: Mutex::new(Vec::new()),
+            cancel_run: None,
+        })
+    }
+
+    /// A runtime whose completed outcome is returned at the same instant as run cancellation.
+    fn cancelling(name: &str, outcome: ToolExecOutcome, signal: CancellationToken) -> Arc<Self> {
+        Arc::new(Self {
+            default: completed("answered", 5),
+            answers: BTreeMap::from([(name.to_owned(), outcome)]),
+            calls: Mutex::new(Vec::new()),
+            cancel_run: Some(signal),
         })
     }
 
@@ -280,6 +295,9 @@ impl ToolRuntime for ScriptedRuntime {
             .get(&ctx.name)
             .cloned()
             .unwrap_or_else(|| self.default.clone());
+        if let Some(signal) = self.cancel_run.clone() {
+            signal.cancel();
+        }
 
         Box::pin(async move { outcome })
     }
@@ -483,6 +501,7 @@ fn created_row() -> LedgerTool {
 /// A successful tool outcome, the shape a real tool commits.
 fn completed(content: &str, duration_ms: u64) -> ToolExecOutcome {
     ToolExecOutcome {
+        result_ok: None,
         ok: true,
         content: content.to_owned(),
         panels: None,
@@ -496,6 +515,7 @@ fn completed(content: &str, duration_ms: u64) -> ToolExecOutcome {
 /// A failed tool outcome, in the shape `result::failed_outcome` commits.
 fn failed(content: &str) -> ToolExecOutcome {
     ToolExecOutcome {
+        result_ok: None,
         ok: false,
         content: content.to_owned(),
         panels: None,
@@ -528,6 +548,10 @@ struct Case {
     /// The run's owner-interaction host (R1 hold tests): `None` keeps every pre-existing
     /// test's await-free head exactly as it was.
     action_host: Option<Arc<dyn ActionHost>>,
+    run_options: Option<typecrate_harness::contract::RunOptions>,
+    remote_callback: Option<typecrate_harness::config::RemoteCallbackConfig>,
+    /// Optional externally owned token for deterministic cancellation-race tests.
+    signal: Option<CancellationToken>,
 }
 
 impl Default for Case {
@@ -542,6 +566,9 @@ impl Default for Case {
             max_iterations: 4,
             tool_ledger: None,
             action_host: None,
+            run_options: None,
+            remote_callback: None,
+            signal: None,
         }
     }
 }
@@ -558,6 +585,8 @@ fn input(
     steering: Option<UnboundedReceiver<String>>,
 ) -> TurnInput {
     TurnInput {
+        run_options: case.run_options.clone(),
+        remote_callback: case.remote_callback.clone(),
         session_id: "session-1".to_owned(),
         turn_id: "turn-1".to_owned(),
         index: 0,
@@ -648,8 +677,20 @@ async fn run_with(
     runtime: Arc<dyn ToolRuntime>,
     calls: impl FnOnce() -> Vec<(String, Value)>,
 ) -> Finished {
+    run_with_executor(case, answers, runtime, calls, turn::AgentExecutor::new()).await
+}
+
+/// Retry-policy-aware variant used to pin the server-configured executor without changing the
+/// historical helper's defaults for every existing turn test.
+async fn run_with_executor(
+    case: Case,
+    answers: Vec<Answer>,
+    runtime: Arc<dyn ToolRuntime>,
+    calls: impl FnOnce() -> Vec<(String, Value)>,
+    executor: Arc<turn::AgentExecutor>,
+) -> Finished {
     let (base, provider_state) = provider(answers).await;
-    let signal = CancellationToken::new();
+    let signal = case.signal.clone().unwrap_or_default();
     let (sender, receiver): (_, UnboundedReceiver<String>) = tokio::sync::mpsc::unbounded_channel();
 
     if let Some(request_number) = case.steer_on_request {
@@ -673,7 +714,7 @@ async fn run_with(
     }
 
     let events: Arc<Mutex<Vec<HarnessEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let outcome = turn::AgentExecutor::new()
+    let outcome = executor
         .run(input(
             &case,
             &base,
@@ -928,7 +969,7 @@ async fn a_tool_round_anchors_its_commit_and_the_next_request_carries_the_answer
                 "type": "function",
                 "function": {"name": "timeNow", "arguments": "{\"timezone\":\"UTC\"}"},
             }]},
-            {"role": "tool", "tool_call_id": "call-1", "content": "13:00"},
+            {"role": "tool", "tool_call_id": "call-1", "content": "13:00", "name": "timeNow"},
         ]),
         "the strict pairing a provider requires"
     );
@@ -998,6 +1039,7 @@ async fn an_attachment_bearing_tool_result_reaches_the_transcript_and_the_next_r
         ScriptedRuntime::scripted(
             "shot",
             ToolExecOutcome {
+                result_ok: None,
                 ok: true,
                 // The image is the entire result: the committed content is EMPTY (§4).
                 content: String::new(),
@@ -1255,6 +1297,200 @@ async fn a_failed_attempt_reports_a_retry_with_the_documented_backoff() {
 }
 
 #[tokio::test]
+async fn remote_snapshot_is_offered_without_displacing_native_declarations() {
+    let options = typecrate_harness::contract::RunOptions {
+        run: Some("run-1".to_owned()),
+        remote_tools: (0..57)
+            .map(|index| ToolDecl {
+                name: format!("story_{index}"),
+                description: format!("story {index}"),
+                parameters: Some(json!({"type":"object"})),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let finished = run(
+        Case {
+            tools: vec![ToolDecl {
+                name: "native_control".to_owned(),
+                description: "native".to_owned(),
+                parameters: None,
+            }],
+            run_options: Some(options),
+            ..Case::default()
+        },
+        vec![answered("done", usage(1, 1))],
+        ScriptedRuntime::answering("unused"),
+    )
+    .await;
+
+    let offered = finished.requests[0]["tools"]
+        .as_array()
+        .expect("tool declarations");
+    let remote = offered
+        .iter()
+        .filter(|declaration| {
+            declaration["function"]["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("story_"))
+        })
+        .count();
+    assert_eq!(remote, 57);
+    assert!(
+        offered
+            .iter()
+            .any(|declaration| { declaration["function"]["name"] == json!("native_control") })
+    );
+}
+
+#[tokio::test]
+async fn native_control_opt_out_limits_provider_declarations_and_guessed_calls() {
+    let declaration = |name: &str| ToolDecl {
+        name: name.to_owned(),
+        description: format!("native {name}"),
+        parameters: None,
+    };
+    let native_tools = vec![
+        declaration("nativeProbe"),
+        declaration("toolCancel"),
+        declaration("threadFork"),
+        declaration("threadSend"),
+        declaration("delegate"),
+    ];
+    let options = typecrate_harness::contract::RunOptions {
+        allowed_tools: Some(vec!["nativeProbe".to_owned()]),
+        remote_tools: vec![declaration("nativeProbe")],
+        ..Default::default()
+    };
+    let names = |finished: &Finished| {
+        finished.requests[0]["tools"]
+            .as_array()
+            .expect("provider declarations")
+            .iter()
+            .map(|declaration| {
+                declaration["function"]["name"]
+                    .as_str()
+                    .expect("declaration name")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Omitted/true keeps the historical native-control exemption; false removes every native
+    // control even when the model guesses one outside the narrow remote scope.
+    let default_finished = run(
+        Case {
+            tools: native_tools.clone(),
+            run_options: Some(options.clone()),
+            ..Case::default()
+        },
+        vec![answered("done", usage(1, 1))],
+        ScriptedRuntime::answering("unused"),
+    )
+    .await;
+    assert_eq!(
+        names(&default_finished),
+        vec!["nativeProbe", "toolCancel", "threadFork", "threadSend"]
+    );
+
+    let mut restricted = options;
+    restricted.allow_native_controls = false;
+    let restricted_finished = run(
+        Case {
+            tools: native_tools.clone(),
+            run_options: Some(restricted.clone()),
+            ..Case::default()
+        },
+        vec![answered("done", usage(1, 1))],
+        ScriptedRuntime::answering("unused"),
+    )
+    .await;
+    assert_eq!(names(&restricted_finished), vec!["nativeProbe"]);
+
+    let guessed = run(
+        Case {
+            tools: native_tools,
+            run_options: Some(restricted),
+            ..Case::default()
+        },
+        vec![
+            tool_turn("call-send", "threadSend", "{}", usage(2, 1)),
+            answered("done", usage(3, 1)),
+        ],
+        ScriptedRuntime::answering("unused"),
+    )
+    .await;
+    assert!(
+        guessed.calls.is_empty(),
+        "the guessed control never executes"
+    );
+    let result = guessed
+        .raw
+        .iter()
+        .find(|event| event["type"] == json!("tool_result"))
+        .expect("the guessed call receives an inline refusal");
+    assert_eq!(result["name"], json!("threadSend"));
+    assert_eq!(result["callId"], json!("call-send"));
+    assert_eq!(result["isError"], json!(true));
+    assert_eq!(
+        result["content"],
+        json!("Tool \"threadSend\" is outside this run's scope. Allowed: nativeProbe.")
+    );
+}
+
+#[tokio::test]
+async fn zero_server_retries_means_exactly_one_provider_attempt() {
+    let recorded = ScriptedRuntime::answering("unused");
+    let finished = run_with_executor(
+        Case::default(),
+        vec![
+            Answer::Status(429, "rate limited".to_owned()),
+            Answer::Status(500, "no retry".to_owned()),
+        ],
+        recorded.clone(),
+        {
+            let recorded = Arc::clone(&recorded);
+            move || recorded.calls()
+        },
+        turn::AgentExecutor::with_retry_policy(0, 25),
+    )
+    .await;
+
+    assert_eq!(finished.requests.len(), 1);
+    assert_eq!(
+        finished.outcome.error.as_deref(),
+        Some("HTTP 429: rate limited")
+    );
+    assert!(!types(&finished.events).contains(&"retry"));
+}
+
+#[tokio::test]
+async fn configured_retry_delay_and_count_reach_the_executor() {
+    let recorded = ScriptedRuntime::answering("unused");
+    let finished = run_with_executor(
+        Case::default(),
+        vec![
+            Answer::Status(500, "try once".to_owned()),
+            answered("done", usage(1, 1)),
+        ],
+        recorded.clone(),
+        {
+            let recorded = Arc::clone(&recorded);
+            move || recorded.calls()
+        },
+        turn::AgentExecutor::with_retry_policy(1, 25),
+    )
+    .await;
+
+    assert_eq!(finished.requests.len(), 2);
+    assert_eq!(finished.events[1]["type"], json!("retry"));
+    assert_eq!(finished.events[1]["attempt"], json!(1));
+    assert_eq!(finished.events[1]["maxAttempts"], json!(2));
+    assert_eq!(finished.events[1]["delayMs"], json!(25));
+    assert_eq!(finished.outcome.error, None);
+}
+
+#[tokio::test]
 async fn an_exhausted_tool_loop_answers_with_the_documented_sentence() {
     let finished = run(
         Case {
@@ -1379,6 +1615,102 @@ async fn a_cancelled_run_reports_no_error_and_keeps_the_original_transcript() {
         "cancellation is a control outcome: the conversation stays exactly as it was"
     );
     assert!(runtime.calls().is_empty(), "no tool ran for an aborted run");
+}
+
+#[tokio::test]
+async fn completed_tool_errors_take_precedence_over_concurrent_cancellation() {
+    for error in [
+        "remote refused",
+        "Remote callback request failed: connection refused",
+        "Remote callback answered HTTP 502: policy unavailable",
+    ] {
+        let signal = CancellationToken::new();
+        let case = Case {
+            tools: vec![ToolDecl {
+                name: "remote".to_owned(),
+                description: "remote failure fixture".to_owned(),
+                parameters: Some(json!({"type":"object","properties":{}})),
+            }],
+            signal: Some(signal.clone()),
+            ..Case::default()
+        };
+        let outcome = if error == "remote refused" {
+            // The host's thrown `{error:"remote refused"}` is converted by the real remote result
+            // boundary before it enters the cancellation race.
+            typecrate_harness::remote_callback::tool_outcome_from_response(
+                json!({"error":"remote refused"}),
+                7,
+            )
+        } else {
+            failed(error)
+        };
+        let runtime = ScriptedRuntime::cancelling("remote", outcome, signal);
+        let finished = run(
+            case,
+            vec![tool_turn("call-1", "remote", "{}", usage(1, 1))],
+            runtime,
+        )
+        .await;
+
+        assert_eq!(finished.outcome.error.as_deref(), Some(error));
+        assert!(!finished.outcome.cancelled, "{error}");
+        assert_eq!(finished.outcome.stop_reason.as_deref(), Some("api-error"));
+        assert!(
+            finished
+                .outcome
+                .messages
+                .iter()
+                .any(|message| { matches!(message, HarnessMessage::Assistant { .. }) }),
+            "the committed assistant round survives {error}"
+        );
+        assert!(
+            finished.outcome.messages.iter().any(|message| {
+                matches!(message, HarnessMessage::Tool { content, .. } if content == error)
+            }),
+            "the completed tool error survives {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancellation_without_a_completed_error_remains_cancelled() {
+    let signal = CancellationToken::new();
+    let case = Case {
+        tools: vec![ToolDecl {
+            name: "remote".to_owned(),
+            description: "errorless cancellation fixture".to_owned(),
+            parameters: Some(json!({"type":"object","properties":{}})),
+        }],
+        signal: Some(signal.clone()),
+        ..Case::default()
+    };
+    let outcome = ToolExecOutcome {
+        ok: false,
+        content: "errorless failure".to_owned(),
+        panels: None,
+        media: None,
+        attachments: Vec::new(),
+        error: None,
+        duration_ms: 7,
+        result_ok: None,
+    };
+    let runtime = ScriptedRuntime::cancelling("remote", outcome, signal);
+    let finished = run(
+        case,
+        vec![tool_turn("call-1", "remote", "{}", usage(1, 1))],
+        runtime,
+    )
+    .await;
+
+    assert!(finished.outcome.cancelled);
+    assert_eq!(finished.outcome.error, None);
+    assert!(
+        !finished
+            .outcome
+            .messages
+            .iter()
+            .any(|message| matches!(message, HarnessMessage::Tool { .. }))
+    );
 }
 
 /// The R1 hold double: the loop head's predicate is the only thing under test — no store, no
@@ -1644,7 +1976,7 @@ async fn a_malformed_argument_string_is_answered_without_reaching_the_tool() {
 
     assert_eq!(
         finished.requests[1]["messages"][3],
-        json!({"role": "tool", "tool_call_id": "call-1", "content": content}),
+        json!({"role": "tool", "tool_call_id": "call-1", "content": content, "name": "timeNow"}),
         "the transcript still answers the call, so the next request is valid"
     );
 }

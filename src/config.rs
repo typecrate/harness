@@ -100,6 +100,68 @@ pub const RETRY_DELAY_MS_MAX: u64 = 600_000;
 /// The largest accepted request timeout.
 pub const REQUEST_TIMEOUT_MS_MAX: u64 = 3_600_000;
 
+/// Loopback host callback configuration. The URL enables the native remote bridge; an explicit
+/// non-empty bearer token is required and the timeout is always bounded.
+pub const REMOTE_CALLBACK_URL_ENV: &str = "HARNESS_REMOTE_CALLBACK_URL";
+pub const REMOTE_CALLBACK_TOKEN_ENV: &str = "HARNESS_REMOTE_CALLBACK_TOKEN";
+pub const REMOTE_CALLBACK_TIMEOUT_ENV: &str = "HARNESS_REMOTE_CALLBACK_TIMEOUT_MS";
+pub const DEFAULT_REMOTE_CALLBACK_TIMEOUT_MS: u64 = 30_000;
+pub const REMOTE_CALLBACK_TIMEOUT_MS_MAX: u64 = 300_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCallbackConfig {
+    pub url: String,
+    pub token: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl RemoteCallbackConfig {
+    /// Validates the security boundary shared by environment loading and every reusable callback
+    /// client. Only literal loopback IPs and the reserved `localhost` name are accepted; redirects
+    /// are disabled by the transport rather than re-resolved here.
+    pub fn validate(&self) -> Result<(), String> {
+        let parsed = reqwest::Url::parse(&self.url)
+            .map_err(|_| "Remote callback URL must be an absolute http or https URL.".to_owned())?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("Remote callback URL must be an absolute http or https URL.".to_owned());
+        }
+
+        let host = parsed.host_str().unwrap_or_default();
+        let loopback = host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+            if ip.is_loopback() {
+                return true;
+            }
+            match ip {
+                std::net::IpAddr::V6(ip) => ip.to_ipv4().is_some_and(|mapped| mapped.is_loopback()),
+                std::net::IpAddr::V4(_) => false,
+            }
+        }) || host.eq_ignore_ascii_case("localhost")
+            || host.to_ascii_lowercase().ends_with(".localhost");
+        if !loopback {
+            return Err(format!(
+                "Remote callback URL host \"{host}\" is not loopback; only loopback IP addresses and localhost are allowed."
+            ));
+        }
+
+        if self
+            .token
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return Err(format!(
+                "{REMOTE_CALLBACK_TOKEN_ENV} must be a non-empty bearer token when {REMOTE_CALLBACK_URL_ENV} is configured."
+            ));
+        }
+        if self.timeout_ms == 0 || self.timeout_ms > REMOTE_CALLBACK_TIMEOUT_MS_MAX {
+            return Err(format!(
+                "{REMOTE_CALLBACK_TIMEOUT_ENV} must be between 1 and {REMOTE_CALLBACK_TIMEOUT_MS_MAX} ms."
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The provider settings a session runs with (`harnesses/types` `RunnerSettings`): the trio the
 /// credential rule scopes together.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +186,8 @@ pub struct ServerConfig {
     pub retry_delay_ms: u64,
     /// Per-request timeout; `0` = none (`DEFAULT_REQUEST_TIMEOUT_MS`).
     pub request_timeout_ms: u64,
+    /// Explicit native remote tool/plugin callback bridge. `None` preserves the original server.
+    pub remote_callback: Option<RemoteCallbackConfig>,
     /// `inline` | `worker` (`config.ts:42`).
     pub thread_execution: String,
     /// `inline` | `worker` (`config.ts:60`).
@@ -168,6 +232,7 @@ impl Default for ServerConfig {
             max_retries: DEFAULT_MAX_RETRIES,
             retry_delay_ms: DEFAULT_RETRY_DELAY_MS,
             request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+            remote_callback: None,
             thread_execution: DEFAULT_THREAD_EXECUTION.to_owned(),
             io_execution: DEFAULT_IO_EXECUTION.to_owned(),
             worker_idle_ms: DEFAULT_WORKER_IDLE_MS,
@@ -276,6 +341,30 @@ pub fn load_server_config(env: &BTreeMap<String, String>) -> Result<ServerConfig
         &mut issues,
     );
 
+    // The remote bridge is opt-in. A blank URL is the same as an absent one; a configured URL must
+    // be absolute HTTP(S), and its callback budget is always finite so Critic cannot hang forever.
+    let remote_url = non_empty_trimmed(env.get(REMOTE_CALLBACK_URL_ENV));
+    let remote_callback = remote_url.map(|url| {
+        let token = non_empty_trimmed(env.get(REMOTE_CALLBACK_TOKEN_ENV));
+        let timeout_ms = integer_within(
+            env.get(REMOTE_CALLBACK_TIMEOUT_ENV),
+            REMOTE_CALLBACK_TIMEOUT_ENV,
+            1,
+            REMOTE_CALLBACK_TIMEOUT_MS_MAX,
+            DEFAULT_REMOTE_CALLBACK_TIMEOUT_MS,
+            &mut issues,
+        );
+        let callback = RemoteCallbackConfig {
+            url,
+            token,
+            timeout_ms,
+        };
+        if let Err(issue) = callback.validate() {
+            issues.push(issue);
+        }
+        callback
+    });
+
     // A blank override means "not set", exactly like an absent variable: the host then resolves
     // the shipped bundle, which is the value that survives a rebuild (`config.ts:276-283`).
     let worker_entry = non_empty_trimmed(env.get("HARNESS_WORKER_ENTRY"));
@@ -292,6 +381,7 @@ pub fn load_server_config(env: &BTreeMap<String, String>) -> Result<ServerConfig
         max_retries,
         retry_delay_ms,
         request_timeout_ms,
+        remote_callback,
         thread_execution,
         io_execution,
         worker_idle_ms,

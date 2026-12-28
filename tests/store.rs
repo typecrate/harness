@@ -94,14 +94,27 @@ enum Script {
     },
     /// Settles `error` with the provider's failure text and no transcript change.
     Fail { error: String },
+    /// Cancels the shared run token immediately before returning a completed host error and its
+    /// committed round. This drives the real store pump through the settlement race.
+    FailCancelled { error: String },
+    /// Drops the steer receiver while keeping the run active, then parks until released.
+    CloseSteer {
+        closed: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        answer: Answer,
+    },
     /// Drains ONE steer out of the conversation's channel, then answers with both texts.
     Steer { answer: Answer },
+    /// Drains one steer and captures the exact side-carried options consumed by the run.
+    SteerCapture { answer: Answer },
     /// Waits for a steer the way a live run does, drains whatever else is queued, and then FAILS.
     ///
     /// This is `harness.ts:6820-6837`'s catch arm: the guidance was drained into the transcript, the
     /// rollback unwound it, and the run reports it as `unused_steering` so the store can hand it back
     /// to the conversation instead of losing the user's input.
     SteerFail { error: String },
+    /// Drains TWO identical texts and reads their independent option markers in arrival order.
+    SteerPair,
 }
 
 /// Everything one run was handed, kept so a test can assert what the store prepared.
@@ -119,13 +132,21 @@ struct Observed {
     steering_channel: bool,
     action_host: bool,
     task_host: bool,
+    run_options: Option<contract::RunOptions>,
 }
+
+type SteerOptionPair = (Option<contract::RunOptions>, Option<contract::RunOptions>);
+type CapturedSteer = (String, Option<contract::RunOptions>);
+type SharedSteerOptionPairs = Arc<Mutex<Vec<SteerOptionPair>>>;
+type SharedCapturedSteers = Arc<Mutex<Vec<CapturedSteer>>>;
 
 /// The scripted executor. It emits events THROUGH THE STORE'S SINK (`input.emit`), so the recorder,
 /// the projector and the hub are exercised exactly as a production run exercises them.
 struct MockExecutor {
     scripts: Mutex<VecDeque<Script>>,
     observed: Mutex<Vec<Observed>>,
+    steer_option_pairs: SharedSteerOptionPairs,
+    captured_steers: SharedCapturedSteers,
 }
 
 impl MockExecutor {
@@ -133,12 +154,28 @@ impl MockExecutor {
         Self {
             scripts: Mutex::new(scripts.into()),
             observed: Mutex::new(Vec::new()),
+            steer_option_pairs: Arc::new(Mutex::new(Vec::new())),
+            captured_steers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     /// The runs this executor started, in start order.
     fn observed(&self) -> Vec<Observed> {
         self.observed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn steer_option_pairs(&self) -> Vec<SteerOptionPair> {
+        self.steer_option_pairs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn captured_steers(&self) -> Vec<CapturedSteer> {
+        self.captured_steers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -171,6 +208,7 @@ impl TurnExecutor for MockExecutor {
             steering_channel: input.steering.is_some(),
             action_host: input.action_host.is_some(),
             task_host: input.task_host.is_some(),
+            run_options: input.run_options.clone(),
         };
 
         let script = self
@@ -190,6 +228,10 @@ impl TurnExecutor for MockExecutor {
         let signal = input.signal.clone();
         let prompt = input.prompt.clone();
         let attachments = input.attachments.clone();
+        let session_id = input.session_id.clone();
+        let thread_id = input.thread_id.clone();
+        let steer_option_pairs = Arc::clone(&self.steer_option_pairs);
+        let captured_steers = Arc::clone(&self.captured_steers);
         let mut steering = input.steering;
 
         Box::pin(async move {
@@ -234,6 +276,89 @@ impl TurnExecutor for MockExecutor {
                         unused_steering: Vec::new(),
                     };
                 }
+                Script::FailCancelled { error } => {
+                    // The executor and pump hold clones of this same token. Cancelling it here
+                    // deterministically races a completed, non-cancelled host failure against store
+                    // settlement instead of merely testing the turn-local classification.
+                    signal.cancel();
+                    emit(HarnessEvent::Start {
+                        agent: AGENT.to_owned(),
+                        model: model.clone(),
+                        thread: None,
+                    });
+                    emit(HarnessEvent::ToolResult {
+                        agent: AGENT.to_owned(),
+                        name: "remote".to_owned(),
+                        content: error.clone(),
+                        is_error: true,
+                        call_id: Some("call-remote".to_owned()),
+                        outcome: Some(contract::HarnessToolOutcome::Failed),
+                        ui: Vec::new(),
+                        media: Vec::new(),
+                        duration_ms: Some(7),
+                        pending: None,
+                        thread: None,
+                    });
+                    emit(HarnessEvent::Error {
+                        agent: AGENT.to_owned(),
+                        error: HarnessErrorInfo {
+                            message: error.clone(),
+                        },
+                        thread: None,
+                    });
+
+                    return typecrate_harness::contract::TurnOutcome {
+                        usage: None,
+                        error: Some(error.clone()),
+                        cancelled: false,
+                        messages: vec![
+                            HarnessMessage::User {
+                                content: prompt,
+                                attachments,
+                                included: None,
+                                message_id: None,
+                            },
+                            HarnessMessage::Assistant {
+                                content: "committed before the remote failure".to_owned(),
+                                tool_calls: Vec::new(),
+                                reasoning: None,
+                                included: None,
+                                reasoning_included: None,
+                                message_id: None,
+                            },
+                            HarnessMessage::Tool {
+                                content: error.clone(),
+                                tool_call_id: "call-remote".to_owned(),
+                                name: "remote".to_owned(),
+                                attachments: Vec::new(),
+                                outcome: Some(contract::HarnessToolOutcome::Failed),
+                                included: None,
+                                message_id: None,
+                            },
+                        ],
+                        stop_reason: Some("api-error".to_owned()),
+                        unused_steering: Vec::new(),
+                    };
+                }
+                Script::CloseSteer {
+                    closed,
+                    release,
+                    answer,
+                } => {
+                    // Closing only the receiver leaves the store's sender and active owner in place,
+                    // which makes the next production send fail deterministically.
+                    drop(steering.take());
+                    closed
+                        .send(())
+                        .await
+                        .expect("the test observes the closed channel");
+                    let mut release = release;
+                    tokio::select! {
+                        Some(()) = release.recv() => {}
+                        () = signal.cancelled() => {}
+                    }
+                    answer
+                }
                 Script::Steer { answer } => {
                     let mut receiver = steering
                         .take()
@@ -247,6 +372,59 @@ impl TurnExecutor for MockExecutor {
                         text: format!("{}>{steered}", answer.text),
                         ..answer
                     }
+                }
+                Script::SteerCapture { answer } => {
+                    let mut receiver = steering
+                        .take()
+                        .expect("a live run owns its conversation's steer channel");
+                    let steered = receiver
+                        .recv()
+                        .await
+                        .expect("the store delivers the mailbox steer to the next run");
+                    let options = typecrate_harness::run_options::take_steer_options(
+                        &session_id,
+                        &thread_id,
+                        &steered,
+                    );
+                    captured_steers
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push((steered.clone(), options));
+
+                    Answer {
+                        text: format!("{}>{steered}", answer.text),
+                        ..answer
+                    }
+                }
+                Script::SteerPair => {
+                    let mut receiver = steering
+                        .take()
+                        .expect("a live run owns its conversation's steer channel");
+                    let first = receiver.recv().await.expect("the first identical steer");
+                    let first_options = typecrate_harness::run_options::take_steer_options(
+                        &session_id,
+                        &thread_id,
+                        &first,
+                    );
+                    let second = receiver.recv().await.expect("the second identical steer");
+                    let second_options = typecrate_harness::run_options::take_steer_options(
+                        &session_id,
+                        &thread_id,
+                        &second,
+                    );
+                    steer_option_pairs
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push((first_options, second_options));
+
+                    return typecrate_harness::contract::TurnOutcome {
+                        usage: None,
+                        error: None,
+                        cancelled: false,
+                        messages: Vec::new(),
+                        stop_reason: None,
+                        unused_steering: Vec::new(),
+                    };
                 }
                 Script::SteerFail { error } => {
                     let mut receiver = steering
@@ -448,6 +626,7 @@ impl ToolRuntime for MockRuntime {
         Box::pin(async move {
             if ctx.name == "probe" {
                 return ToolExecOutcome {
+                    result_ok: None,
                     ok: true,
                     content: format!("probed {}", ctx.arguments),
                     panels: None,
@@ -459,6 +638,7 @@ impl ToolRuntime for MockRuntime {
             }
 
             ToolExecOutcome {
+                result_ok: None,
                 ok: false,
                 content: String::new(),
                 panels: None,
@@ -645,6 +825,7 @@ impl Fixture {
         self.submit(
             id,
             typecrate_harness::contract::SubmitTaskRequest {
+                run_options: None,
                 input: input.to_owned(),
                 attachments: Vec::new(),
                 references: Vec::new(),
@@ -666,6 +847,7 @@ impl Fixture {
         self.submit(
             id,
             contract::SubmitTaskRequest {
+                run_options: None,
                 input: input.to_owned(),
                 attachments: vec![clip(
                     "att-1",
@@ -1156,6 +1338,522 @@ async fn a_session_refusal_names_the_harness_and_the_session() {
     );
 }
 
+#[tokio::test]
+async fn run_options_survive_submit_persistence_and_build_input() {
+    let fixture = Fixture::with_scripts("run-options", vec![Script::Ok(Answer::new("done", 1, 1))]);
+    let id = fixture.session(None).await;
+    let options = contract::RunOptions {
+        run: Some("run-1".to_owned()),
+        lease: Some("lease-1".to_owned()),
+        story: Some("story-1".to_owned()),
+        phase: Some("critic".to_owned()),
+        brief: Some("brief".to_owned()),
+        role: Some("editor".to_owned()),
+        parent_lease: Some("parent-1".to_owned()),
+        remote_tools: (0..57)
+            .map(|index| contract::ToolDecl {
+                name: format!("remote_{index}"),
+                description: "remote".to_owned(),
+                parameters: Some(json!({"type":"object"})),
+            })
+            .collect(),
+        allowed_tools: Some(vec!["remote_0".to_owned()]),
+        allow_native_controls: false,
+        suppress_tool_request: true,
+        knowledge_owner: Some("storyline:story-1".to_owned()),
+    };
+    let receipt = fixture
+        .submit(
+            &id,
+            contract::SubmitTaskRequest {
+                input: "run".to_owned(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                thread_id: None,
+                run_options: Some(options.clone()),
+            },
+        )
+        .await
+        .expect("submit accepted");
+    let record = fixture
+        .wait_turn(&id, &receipt.turn_id, SessionTurnStatus::Done)
+        .await;
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&record),
+        Some(options.clone())
+    );
+    let observed = fixture.executor.observed();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].run_options, Some(options));
+    let remote = observed[0]
+        .tools
+        .iter()
+        .filter(|name| name.starts_with("remote_"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(remote, vec!["remote_0".to_owned()]);
+}
+
+#[tokio::test]
+async fn identical_steers_keep_optionless_then_option_snapshots_in_arrival_order() {
+    let fixture = Fixture::with_scripts("steer-options-fifo", vec![Script::SteerPair]);
+    let id = fixture.session(None).await;
+    let thread = fixture
+        .thread(&id, &json!({"agent":"instruct","origin":"host"}))
+        .await;
+    let seed = fixture
+        .submit(
+            &id,
+            contract::SubmitTaskRequest {
+                run_options: None,
+                input: "seed".to_owned(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                thread_id: Some(thread.clone()),
+            },
+        )
+        .await
+        .expect("the running seed");
+    fixture.wait_running(&id, &seed.turn_id).await;
+
+    let steer = |options| contract::SubmitTaskRequest {
+        run_options: options,
+        input: "same-text".to_owned(),
+        attachments: Vec::new(),
+        references: Vec::new(),
+        thread_id: Some(thread.clone()),
+    };
+    fixture
+        .submit(&id, steer(None))
+        .await
+        .expect("the first optionless identical steer");
+    let options = contract::RunOptions {
+        run: Some("second-steer".to_owned()),
+        ..Default::default()
+    };
+    fixture
+        .submit(&id, steer(Some(options.clone())))
+        .await
+        .expect("the second option-bearing identical steer");
+
+    fixture
+        .wait_turn(&id, &seed.turn_id, SessionTurnStatus::Done)
+        .await;
+    assert_eq!(
+        fixture.executor.steer_option_pairs(),
+        vec![(None, Some(options))],
+        "the first text must consume the optionless marker, not the second text's snapshot"
+    );
+}
+
+#[tokio::test]
+async fn failed_steer_send_restores_owner_options_for_queued_submit() {
+    let (closed_tx, mut closed_rx) = mpsc::channel(1);
+    let (release_tx, release_rx) = mpsc::channel(1);
+    let fixture = Fixture::with_scripts(
+        "steer-send-rollback-queued",
+        vec![
+            Script::CloseSteer {
+                closed: closed_tx,
+                release: release_rx,
+                answer: Answer::new("owner done", 1, 1),
+            },
+            Script::Ok(Answer::new("queued done", 2, 2)),
+        ],
+    );
+    let id = fixture.session(None).await;
+    let thread = fixture
+        .thread(&id, &json!({"agent":"instruct","origin":"host"}))
+        .await;
+    let options_a = contract::RunOptions {
+        run: Some("owner-a".to_owned()),
+        lease: Some("owner-lease-a".to_owned()),
+        ..Default::default()
+    };
+    let options_b = contract::RunOptions {
+        run: Some("queued-b".to_owned()),
+        lease: Some("queued-lease-b".to_owned()),
+        ..Default::default()
+    };
+    let request = |input: &str, options: contract::RunOptions| contract::SubmitTaskRequest {
+        run_options: Some(options),
+        input: input.to_owned(),
+        attachments: Vec::new(),
+        references: Vec::new(),
+        thread_id: Some(thread.clone()),
+    };
+
+    let owner = fixture
+        .submit(&id, request("seed", options_a.clone()))
+        .await
+        .expect("the owner run starts with A");
+    fixture.wait_running(&id, &owner.turn_id).await;
+    closed_rx
+        .recv()
+        .await
+        .expect("the owner closes its steer receiver");
+
+    let queued = fixture
+        .submit(&id, request("queued fallback", options_b.clone()))
+        .await
+        .expect("the failed send falls back to a queued turn");
+    assert_eq!(queued.steered, None);
+    assert_ne!(queued.turn_id, owner.turn_id);
+    assert_eq!(queued.status, SessionTurnStatus::Queued);
+
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&fixture.turn(&id, &owner.turn_id)),
+        Some(options_a.clone()),
+        "the live owner never loses A to the rejected steer B"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .current_remote_run(&id, &thread)
+            .expect("the owner is still active")
+            .options,
+        Some(options_a.clone())
+    );
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&fixture.turn(&id, &queued.turn_id)),
+        Some(options_b.clone()),
+        "the queued fallback target alone owns B"
+    );
+    assert_eq!(
+        typecrate_harness::run_options::take_steer_options(&id, &thread, "queued fallback"),
+        None,
+        "the failed live-send marker is removed rather than reused by the queued turn"
+    );
+
+    let persisted = persisted_session(&fixture.store, &id);
+    let persisted_owner = persisted
+        .turns
+        .iter()
+        .find(|turn| turn.id == owner.turn_id)
+        .expect("the owner is durable");
+    let persisted_queued = persisted
+        .turns
+        .iter()
+        .find(|turn| turn.id == queued.turn_id)
+        .expect("the queued fallback is durable");
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(persisted_owner),
+        Some(options_a.clone())
+    );
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(persisted_queued),
+        Some(options_b.clone())
+    );
+
+    release_tx.send(()).await.expect("the owner can finish");
+    fixture
+        .wait_turn(&id, &owner.turn_id, SessionTurnStatus::Done)
+        .await;
+    fixture
+        .wait_turn(&id, &queued.turn_id, SessionTurnStatus::Done)
+        .await;
+    assert_eq!(
+        fixture
+            .executor
+            .observed()
+            .iter()
+            .map(|run| run.run_options.clone())
+            .collect::<Vec<_>>(),
+        vec![Some(options_a.clone()), Some(options_b)],
+        "subsequent lifecycle runs receive their own original snapshots"
+    );
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&fixture.turn(&id, &owner.turn_id)),
+        Some(options_a)
+    );
+}
+
+#[tokio::test]
+async fn failed_steer_send_restores_owner_options_for_thread_send_mailbox() {
+    let (closed_tx, mut closed_rx) = mpsc::channel(1);
+    let (release_tx, release_rx) = mpsc::channel(1);
+    let fixture = Fixture::with_scripts(
+        "steer-send-rollback-mailbox",
+        vec![
+            Script::CloseSteer {
+                closed: closed_tx,
+                release: release_rx,
+                answer: Answer::new("owner done", 1, 1),
+            },
+            Script::SteerCapture {
+                answer: Answer::new("mailbox done", 2, 2),
+            },
+        ],
+    );
+    let id = fixture.session(None).await;
+    let thread = fixture
+        .thread(&id, &json!({"agent":"instruct","origin":"host"}))
+        .await;
+    let options_a = contract::RunOptions {
+        run: Some("mailbox-owner-a".to_owned()),
+        lease: Some("mailbox-owner-lease-a".to_owned()),
+        ..Default::default()
+    };
+    let options_b = contract::RunOptions {
+        run: Some("mailbox-fallback-b".to_owned()),
+        lease: Some("mailbox-fallback-lease-b".to_owned()),
+        ..Default::default()
+    };
+
+    let owner = fixture
+        .submit(
+            &id,
+            contract::SubmitTaskRequest {
+                run_options: Some(options_a.clone()),
+                input: "seed".to_owned(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                thread_id: Some(thread.clone()),
+            },
+        )
+        .await
+        .expect("the owner run starts with A");
+    fixture.wait_running(&id, &owner.turn_id).await;
+    closed_rx
+        .recv()
+        .await
+        .expect("the owner closes its steer receiver");
+
+    let receipt = fixture
+        .store
+        .thread_send_with_options(typecrate_harness::store::threads::ThreadSendRequest {
+            session_id: &id,
+            caller: "",
+            sender_agent: "instruct",
+            branch_claim: None,
+            target: &thread,
+            message: "mailbox fallback",
+            run_options: Some(&options_b),
+        })
+        .expect("the closed live channel degrades to the durable mailbox");
+    assert_eq!(receipt["delivered"], json!("queued"));
+    let mailbox_text = "from agent \"instruct\":\nmailbox fallback".to_owned();
+
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&fixture.turn(&id, &owner.turn_id)),
+        Some(options_a.clone()),
+        "threadSend restores A on the old owner before registering mailbox B"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .current_remote_run(&id, &thread)
+            .expect("the owner is still active")
+            .options,
+        Some(options_a.clone())
+    );
+    let (mailbox, active) = {
+        let inner = fixture.store.lock();
+        let state = inner.session(&id).expect("the session");
+        (
+            state
+                .steer_mailbox
+                .get(&thread)
+                .map(|records| {
+                    records
+                        .iter()
+                        .map(|record| record.prompt.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+            state.steer_active,
+        )
+    };
+    assert_eq!(mailbox, vec![mailbox_text.clone()]);
+    assert_eq!(active, 1);
+
+    let persisted = persisted_session(&fixture.store, &id);
+    let persisted_owner = persisted
+        .turns
+        .iter()
+        .find(|turn| turn.id == owner.turn_id)
+        .expect("the owner is durable");
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(persisted_owner),
+        Some(options_a.clone()),
+        "the mailbox handoff persists the restored owner, not rejected B"
+    );
+    let durable_mailbox = store::restore_steer_mailbox(&persisted.core);
+    assert_eq!(
+        durable_mailbox.get(&thread).map(|records| {
+            records
+                .iter()
+                .map(|record| record.prompt.clone())
+                .collect::<Vec<_>>()
+        }),
+        Some(vec![mailbox_text.clone()]),
+        "the accepted fallback text is durable"
+    );
+
+    release_tx.send(()).await.expect("the owner can finish");
+    fixture
+        .wait_turn(&id, &owner.turn_id, SessionTurnStatus::Done)
+        .await;
+    let retry = fixture
+        .task(&id, "try again", Some(&thread))
+        .await
+        .expect("the next run accepts the mailbox handoff");
+    fixture
+        .wait_turn(&id, &retry.turn_id, SessionTurnStatus::Done)
+        .await;
+
+    assert_eq!(
+        fixture.executor.captured_steers(),
+        vec![(mailbox_text.clone(), Some(options_b.clone()))],
+        "the next run consumes exactly the fallback target's B marker"
+    );
+    assert_eq!(
+        typecrate_harness::run_options::take_steer_options(&id, &thread, &mailbox_text),
+        None,
+        "the single fallback registration is not left for an unrelated identical steer"
+    );
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&fixture.turn(&id, &owner.turn_id)),
+        Some(options_a.clone())
+    );
+
+    let persisted = persisted_session(&fixture.store, &id);
+    let persisted_owner = persisted
+        .turns
+        .iter()
+        .find(|turn| turn.id == owner.turn_id)
+        .expect("the settled owner remains durable");
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(persisted_owner),
+        Some(options_a)
+    );
+}
+
+#[tokio::test]
+async fn remote_run_lookup_uses_the_active_run_and_exact_continuation_turn() {
+    let (release, receiver) = mpsc::channel(1);
+    let fixture = Fixture::with_scripts(
+        "remote-correlation",
+        vec![
+            Script::Park {
+                release: receiver,
+                answer: Answer::new("A", 1, 1),
+            },
+            Script::Ok(Answer::new("B", 1, 1)),
+        ],
+    );
+    let id = fixture.session(None).await;
+    let thread = fixture
+        .thread(&id, &json!({"agent":"instruct","origin":"host"}))
+        .await;
+    let options_a = contract::RunOptions {
+        run: Some("run-a".to_owned()),
+        ..Default::default()
+    };
+    let options_b = contract::RunOptions {
+        run: Some("run-b".to_owned()),
+        ..Default::default()
+    };
+    let submit =
+        |input: &str, options: contract::RunOptions, with_clip: bool| contract::SubmitTaskRequest {
+            input: input.to_owned(),
+            attachments: if with_clip {
+                vec![clip(
+                    "att-correlation",
+                    "pic.png",
+                    "image/png",
+                    AttachmentKind::Image,
+                    "[Image 1]",
+                    3,
+                )]
+            } else {
+                Vec::new()
+            },
+            references: Vec::new(),
+            thread_id: Some(thread.clone()),
+            run_options: Some(options),
+        };
+    let first = fixture
+        .submit(&id, submit("A", options_a.clone(), false))
+        .await
+        .expect("the active submit");
+    fixture.wait_running(&id, &first.turn_id).await;
+    // An attachment deliberately forces B onto the backlog instead of steering A.
+    let second = fixture
+        .submit(&id, submit("B", options_b.clone(), true))
+        .await
+        .expect("the queued submit");
+    assert_eq!(fixture.turn(&id, &second.turn_id).status, "queued");
+
+    let current = fixture
+        .store
+        .current_remote_run(&id, &thread)
+        .expect("the active run, not the queued sibling");
+    assert_eq!(current.turn_id, first.turn_id);
+    assert_eq!(current.options, Some(options_a.clone()));
+    let exact_queued = fixture
+        .store
+        .remote_run_for_turn(&id, &thread, &second.turn_id)
+        .expect("an explicitly addressed queued turn");
+    assert_eq!(exact_queued.turn_id, second.turn_id);
+    assert_eq!(exact_queued.options, Some(options_b.clone()));
+    assert!(
+        fixture
+            .store
+            .remote_run_for_turn(&id, &thread, "missing-turn")
+            .is_none()
+    );
+
+    // With no active run, continuation lookup uses only the exact idle carrier. A newer terminal
+    // row and a missing carrier must never be guessed from the conversation's newest turn.
+    {
+        let mut inner = fixture.store.lock();
+        inner
+            .continuation_turns
+            .insert((id.clone(), thread.clone()), first.turn_id.clone());
+        let state = inner.session_mut(&id).expect("the session");
+        state.active.clear();
+        state
+            .turns
+            .get_mut(&first.turn_id)
+            .expect("the first turn")
+            .record
+            .status = "done".to_owned();
+        state
+            .turns
+            .get_mut(&second.turn_id)
+            .expect("the queued turn")
+            .record
+            .status = "done".to_owned();
+    }
+    assert!(
+        fixture
+            .store
+            .remote_run_for_turn(&id, &thread, &second.turn_id)
+            .is_none(),
+        "terminal identities are not active lifecycle callbacks"
+    );
+    let continuation = fixture
+        .store
+        .continuation_remote_run(&id, &thread)
+        .expect("the exact terminal continuation");
+    assert_eq!(continuation.turn_id, first.turn_id);
+    assert_eq!(continuation.options, Some(options_a));
+    fixture
+        .store
+        .lock()
+        .continuation_turns
+        .insert((id.clone(), thread.clone()), "missing-turn".to_owned());
+    assert!(
+        fixture
+            .store
+            .continuation_remote_run(&id, &thread)
+            .is_none()
+    );
+
+    release.send(()).await.expect("release the parked run");
+}
+
 // ---------------------------------------------------------------------------
 // 2. The queue path, end to end
 // ---------------------------------------------------------------------------
@@ -1518,6 +2216,109 @@ async fn a_failed_run_is_an_error_turn_and_raises_the_session_banner() {
     assert_eq!(fixture.session_status(&id), "idle");
 }
 
+#[tokio::test]
+async fn completed_host_error_survives_shared_token_cancellation_in_store_settlement() {
+    let error = "Remote callback request failed: connection refused".to_owned();
+    let fixture = Fixture::with_scripts(
+        "store-completed-error-cancel-race",
+        vec![Script::FailCancelled {
+            error: error.clone(),
+        }],
+    );
+    let id = fixture.session(None).await;
+    let thread = fixture.thread(&id, &json!({"agent":"instruct"})).await;
+    let receipt = fixture
+        .submit(
+            &id,
+            contract::SubmitTaskRequest {
+                run_options: None,
+                input: "run".to_owned(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                thread_id: Some(thread.clone()),
+            },
+        )
+        .await
+        .expect("the host-error run is accepted");
+
+    let record = fixture
+        .wait_turn(&id, &receipt.turn_id, SessionTurnStatus::Error)
+        .await;
+    assert_eq!(record.status, "error");
+    assert_eq!(
+        record
+            .events
+            .iter()
+            .map(|entry| store::read::event_type_name(&entry.event))
+            .collect::<Vec<_>>(),
+        vec!["start", "tool_result", "error"]
+    );
+    assert!(record.events.iter().any(|entry| {
+        matches!(
+            &entry.event,
+            HarnessEvent::ToolResult {
+                content,
+                is_error: true,
+                outcome: Some(contract::HarnessToolOutcome::Failed),
+                ..
+            } if content == &error
+        )
+    }));
+    assert_eq!(
+        record.extra.get("stopReason"),
+        Some(&json!("api-error")),
+        "the completed callback failure keeps its API classification"
+    );
+
+    let expected_history = vec![
+        HarnessMessage::User {
+            content: "run".to_owned(),
+            attachments: Vec::new(),
+            included: None,
+            message_id: None,
+        },
+        HarnessMessage::Assistant {
+            content: "committed before the remote failure".to_owned(),
+            tool_calls: Vec::new(),
+            reasoning: None,
+            included: None,
+            reasoning_included: None,
+            message_id: None,
+        },
+        HarnessMessage::Tool {
+            content: error.clone(),
+            tool_call_id: "call-remote".to_owned(),
+            name: "remote".to_owned(),
+            attachments: Vec::new(),
+            outcome: Some(contract::HarnessToolOutcome::Failed),
+            included: None,
+            message_id: None,
+        },
+    ];
+    assert_eq!(
+        fixture.transcript(&id, &thread),
+        expected_history,
+        "settlement preserves the committed host round and its exact error text"
+    );
+    assert_eq!(fixture.session_status(&id), "error");
+    assert_eq!(
+        fixture.resource(&id).await.session.last_error.as_deref(),
+        Some(error.as_str())
+    );
+
+    let persisted = persisted_session(&fixture.store, &id);
+    let persisted_turn = persisted
+        .turns
+        .iter()
+        .find(|turn| turn.id == receipt.turn_id)
+        .expect("the terminal turn is durable");
+    assert_eq!(persisted_turn.status, "error");
+    assert_eq!(
+        persisted_turn.extra.get("stopReason"),
+        Some(&json!("api-error"))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 3. Lanes: FIFO inside one, concurrency across two
 // ---------------------------------------------------------------------------
@@ -1844,6 +2645,7 @@ async fn a_steer_never_addresses_an_idle_conversation() {
                 .submit(
                     &id,
                     contract::SubmitTaskRequest {
+                        run_options: None,
                         input: "lost".to_owned(),
                         attachments: Vec::new(),
                         references: Vec::new(),
@@ -2655,6 +3457,7 @@ async fn attachment_refusals_happen_before_any_turn_exists() {
         fixture.submit(
             &id,
             contract::SubmitTaskRequest {
+                run_options: None,
                 input: input.to_owned(),
                 attachments,
                 references: Vec::new(),
@@ -2937,6 +3740,7 @@ async fn attachments_past_the_retired_count_and_byte_caps_are_accepted() {
         .submit(
             &id,
             contract::SubmitTaskRequest {
+                run_options: None,
                 input: "all five".to_owned(),
                 attachments: attachments.clone(),
                 references: Vec::new(),

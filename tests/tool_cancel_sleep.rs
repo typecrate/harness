@@ -243,6 +243,7 @@ impl ToolRuntime for DelayedRuntime {
 
 fn completed(content: &str, duration_ms: u64) -> ToolExecOutcome {
     ToolExecOutcome {
+        result_ok: None,
         ok: true,
         content: content.to_owned(),
         panels: None,
@@ -278,6 +279,8 @@ async fn run_on(
     let sink = Arc::clone(&events);
 
     let input = TurnInput {
+        run_options: None,
+        remote_callback: None,
         agent: Default::default(),
         agent_runs: None,
         agent_ledger: None,
@@ -670,6 +673,7 @@ impl StoreFixture {
             .submit_task(
                 session_id,
                 SubmitTaskRequest {
+                    run_options: None,
                     input: input.to_owned(),
                     attachments: Vec::new(),
                     references: Vec::new(),
@@ -998,6 +1002,7 @@ async fn already_available_reports_tool_cancel_under_the_window_and_never_for_th
 async fn sleep_call(arguments: Value, signal: CancellationToken) -> ToolExecOutcome {
     let runtime = ToolRegistry::new();
     let ctx = ToolExecCtx {
+        run_options: None,
         agent: Default::default(),
         thread_id: String::new(),
         run_depth: 0,
@@ -1293,6 +1298,7 @@ async fn the_arm_and_sweep_sites_filter_through_the_async_predicate() {
         LifecycleEvent::RunFailed,
         Payload::RunFailed {
             run: RunLifecycle {
+                turn_id: "turn-1".to_owned(),
                 thread_id: None,
                 agent: "primary".to_owned(),
                 depth: 0,

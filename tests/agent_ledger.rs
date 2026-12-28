@@ -294,6 +294,7 @@ impl ToolRuntime for CtxRuntime {
 
         Box::pin(async move {
             ToolExecOutcome {
+                result_ok: None,
                 ok: true,
                 content: "tool-ok".to_owned(),
                 panels: None,
@@ -317,6 +318,8 @@ fn input(
     steering: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
 ) -> TurnInput {
     TurnInput {
+        run_options: None,
+        remote_callback: None,
         session_id: "session-1".to_owned(),
         turn_id: "turn-1".to_owned(),
         index: 0,

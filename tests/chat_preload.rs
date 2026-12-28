@@ -313,6 +313,7 @@ impl ToolRuntime for QuietRuntime {
     fn execute(&self, _ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome> {
         Box::pin(async {
             ToolExecOutcome {
+                result_ok: None,
                 ok: true,
                 content: String::new(),
                 panels: None,
@@ -508,6 +509,7 @@ fn model_round(store: &Store, session: &str, thread: &str, iteration: u64) -> Mo
     projection.push(user("target question"));
 
     ModelRound {
+        turn_id: "turn-1".to_owned(),
         thread_id: thread.to_owned(),
         agent: "instruct".to_owned(),
         actor_key: format!("thread:{thread}"),
@@ -873,6 +875,7 @@ fn hook_bus(
 
 async fn emit_round(bus: &Arc<HookBus>, turn: &Arc<FakeTurn>, iteration: u64) -> Contribution {
     let payload = Payload::TurnBefore(TurnBeforePayload {
+        turn_id: "turn-1".to_owned(),
         thread_id: "thread-target".to_owned(),
         agent: "instruct".to_owned(),
         iteration,
@@ -1319,6 +1322,7 @@ async fn pump_fallback_removes_the_request_only_overlay_before_settlement() {
             .submit_task(
                 &target,
                 SubmitTaskRequest {
+                    run_options: None,
                     input: "target question".to_owned(),
                     attachments: Vec::new(),
                     references: Vec::new(),
@@ -1414,6 +1418,7 @@ async fn fallback_stop_preserves_the_prompt_without_the_preload_overlay() {
             .submit_task(
                 &target,
                 SubmitTaskRequest {
+                    run_options: None,
                     input: "target question".to_owned(),
                     attachments: Vec::new(),
                     references: Vec::new(),

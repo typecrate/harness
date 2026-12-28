@@ -149,6 +149,17 @@ pub(crate) struct RunPlan {
     pub input: TurnInput,
 }
 
+/// Borrowed identity and prompt for the post-run lifecycle dispatchers. Keeping this context in one
+/// value avoids threading the same run metadata through both event boundaries independently.
+struct RunDispatch<'a> {
+    session_id: &'a str,
+    turn_id: &'a str,
+    thread_id: Option<&'a str>,
+    agent: &'a str,
+    depth: u64,
+    prompt: &'a str,
+}
+
 impl SessionStore {
     // -----------------------------------------------------------------------
     // The submit surface
@@ -210,6 +221,7 @@ impl SessionStore {
                 &input,
                 (!bound.is_empty()).then_some(bound.as_slice()),
                 now,
+                request.run_options.as_ref(),
             )?;
 
             if let Some(steered) = steered {
@@ -242,7 +254,7 @@ impl SessionStore {
         state.turn_seq += 1;
 
         let turn_id = ids::new_turn_id();
-        let turn = build_queued_turn(
+        let mut turn = build_queued_turn(
             &turn_id,
             index,
             &input,
@@ -252,6 +264,7 @@ impl SessionStore {
             &attachments,
             now,
         );
+        crate::run_options::attach(&mut turn, request.run_options.as_ref());
 
         // A fresh turn starts an empty fold and is settled at `queued`, so the row a listener receives
         // before the run starts is the same row a reload rebuilds (`turn-projector.ts`'s settle step).
@@ -365,6 +378,7 @@ impl SessionStore {
         session_id: &str,
         thread_id: &str,
         prompt: &str,
+        run_options: Option<contract::RunOptions>,
     ) -> Result<String, String> {
         let now = now_millis();
 
@@ -380,7 +394,7 @@ impl SessionStore {
             state.turn_seq += 1;
 
             let turn_id = ids::new_turn_id();
-            let turn = build_queued_turn(
+            let mut turn = build_queued_turn(
                 &turn_id,
                 index,
                 prompt,
@@ -390,6 +404,7 @@ impl SessionStore {
                 &[],
                 now,
             );
+            crate::run_options::attach(&mut turn, run_options.as_ref());
 
             // A fresh turn starts an empty fold and is settled at `queued` — the same pair the
             // submit path settles it with, so a listener that receives the frame reads one row.
@@ -511,7 +526,7 @@ impl SessionStore {
 
             // Born `running` (never queued - there is no pump in its life) and with NO thread, the
             // record shape the UI already renders for a thread-less turn (`:6119-6132`).
-            let turn = SessionTurn {
+            let mut turn = SessionTurn {
                 id: turn_id.clone(),
                 index,
                 prompt: input.clone(),
@@ -532,6 +547,7 @@ impl SessionStore {
                 steer_texts: None,
                 extra: serde_json::Map::new(),
             };
+            crate::run_options::attach(&mut turn, request.run_options.as_ref());
 
             let seed = state.projector_seed(&turn);
             let mut turn_state = TurnState::seeded(self, turn, seed);
@@ -1001,6 +1017,22 @@ impl SessionStore {
             // in `build_input`, because the bus installer takes the store lock and the
             // claim above held it. Every emit site is `has`-guarded, so `None` is silent.
             plan.input.plugin_bus = store.session_plugin_bus(&run_session);
+            // Custom executors retain pump-level hooks and therefore do not enter AgentExecutor's
+            // decorator. Wrap them here so remote declarations and HTTP execution are not bypassed.
+            if !store.executor.supports_model_round_hooks() {
+                plan.input.tool_runtime = crate::remote_callback::decorate_runtime(
+                    plan.input.tool_runtime.clone(),
+                    plan.input.remote_callback.clone(),
+                    plan.input.run_options.clone(),
+                );
+            }
+            // Lifecycle depth is one-based even for a root run; delegated/fork seeds carry the
+            // actual nesting depth from their parent.
+            let run_depth = plan
+                .input
+                .run_seed
+                .as_ref()
+                .map_or(1, |seed| u64::from(seed.depth) + 1);
             // Keep the admitted canonical history separate from the request projection. The
             // pump-level fallback can rewrite `input.transcript` with a request-only overlay;
             // a boundary stop must still preserve the canonical history and accepted prompt.
@@ -1013,7 +1045,7 @@ impl SessionStore {
             // AgentExecutor owns the actual model loop and dispatches here once per iteration.
             // Custom executors retain the historical pump-level first-request boundary.
             let decision = if store.executor.supports_model_round_hooks() {
-                None
+                Ok(None)
             } else {
                 store
                     .dispatch_turn_before(
@@ -1046,7 +1078,39 @@ impl SessionStore {
             // in `requestTurn`). Every other decision leaves the request path unchanged: `pause` was
             // applied to the thread inside the round, `replace` already rides the transcript channel.
             let mut outcome = match decision {
-                Some(TurnDecision::Stop { reason }) => {
+                Err(message) => {
+                    // A fail-closed callback error is a non-cancelled API failure. Keep the accepted
+                    // prompt and canonical writes without pretending the Critic intentionally stopped.
+                    let mut failed_messages =
+                        crate::turn::backfill_message_ids(canonical_transcript.clone());
+                    let has_prompt = failed_messages.iter().skip(admitted_len).any(|message| {
+                        matches!(message, HarnessMessage::User { content, attachments, .. }
+                            if content == &plan.input.prompt
+                                && attachments == &plan.input.attachments)
+                    });
+                    if plan.input.append_prompt && !has_prompt {
+                        let prompt = crate::turn::assign_message_id(
+                            HarnessMessage::User {
+                                content: plan.input.prompt.clone(),
+                                attachments: plan.input.attachments.clone(),
+                                included: None,
+                                message_id: None,
+                            },
+                            &failed_messages,
+                        );
+                        failed_messages.push(prompt);
+                    }
+                    request_len = failed_messages.len();
+                    contract::TurnOutcome {
+                        usage: None,
+                        error: Some(message),
+                        cancelled: false,
+                        messages: failed_messages,
+                        stop_reason: Some("api-error".to_owned()),
+                        unused_steering: Vec::new(),
+                    }
+                }
+                Ok(Some(TurnDecision::Stop { reason })) => {
                     // A boundary stop happens after admission but before the executor appends its
                     // prompt. Commit the canonical store history plus that accepted prompt, never
                     // the request-only projection (which may carry a preload or another writer).
@@ -1124,6 +1188,17 @@ impl SessionStore {
                 request_len = request_len.saturating_sub(block.len());
             }
 
+            // Share one borrowed run context across the post-run event boundaries so their payload
+            // identity cannot drift while the argument list stays small.
+            let dispatch = RunDispatch {
+                session_id: &run_session,
+                turn_id: &run_turn,
+                thread_id: run_thread.as_deref(),
+                agent: &run_agent,
+                depth: run_depth,
+                prompt: &prompt,
+            };
+
             // `turn.after` BEFORE the terminal events: `ContextCompactionPlugin` flips its
             // `compacting` phase to `finishing` on the tool-free answer here, which is what makes
             // the terminal nets leave the lane raised.
@@ -1131,28 +1206,13 @@ impl SessionStore {
             // retain the pump-level post-return boundary; emitting both would duplicate the event.
             if !store.executor.supports_model_round_hooks() {
                 store
-                    .dispatch_turn_after(
-                        &run_session,
-                        run_thread.as_deref(),
-                        &run_agent,
-                        &prompt,
-                        request_len,
-                        &outcome,
-                    )
+                    .dispatch_turn_after(&dispatch, request_len, &mut outcome)
                     .await;
             }
 
             // Only one of the pair is emitted (`run.finished` for a run that answered,
             // `run.failed` for every other exit), so a handler never sees both.
-            store
-                .dispatch_run_terminal(
-                    &run_session,
-                    run_thread.as_deref(),
-                    &run_agent,
-                    &prompt,
-                    &outcome,
-                )
-                .await;
+            store.dispatch_run_terminal(&dispatch, &outcome).await;
 
             // The run loop owns the unpark of a plugin park (`context-compaction`'s `turn.after`
             // does this in TS, but the run-scoped surface is not on that payload here). Lifting it
@@ -1180,7 +1240,7 @@ impl SessionStore {
             // `context-compaction.plugin.ts:2928`). A paused or stopped record refuses it, exactly as
             // the TS emit does.
             store
-                .dispatch_thread_idle(&run_session, run_thread.as_deref())
+                .dispatch_thread_idle(&run_session, &run_turn, run_thread.as_deref())
                 .await;
 
             if !keep_draining {
@@ -1205,15 +1265,17 @@ impl SessionStore {
     async fn dispatch_turn_before(
         &self,
         session_id: &str,
-        _turn_id: &str,
+        turn_id: &str,
         thread_id: Option<&str>,
         agent: &str,
         input: &mut TurnInput,
-    ) -> Option<TurnDecision> {
-        let bus = self.session_plugin_bus(session_id)?;
+    ) -> Result<Option<TurnDecision>, String> {
+        let Some(bus) = self.session_plugin_bus(session_id) else {
+            return Ok(None);
+        };
 
         if !bus.has(LifecycleEvent::TurnBefore) {
-            return None;
+            return Ok(None);
         }
 
         // The prompt is not in the committed transcript yet (the executor appends it), so the
@@ -1243,6 +1305,7 @@ impl SessionStore {
         ));
         let turn_controls: Arc<dyn crate::plugin::context::TurnControls> = controls.clone();
         let payload = Payload::TurnBefore(TurnBeforePayload {
+            turn_id: turn_id.to_owned(),
             thread_id: thread_id.unwrap_or_default().to_owned(),
             agent: agent.to_owned(),
             // One boundary per claimed run: this build's executor owns its own model loop, so the
@@ -1253,7 +1316,11 @@ impl SessionStore {
             actor_key: thread_id
                 .map(|id| format!("thread:{id}"))
                 .unwrap_or_else(|| agent.to_owned()),
-            branch_id: None,
+            branch_id: input
+                .agent
+                .branch
+                .as_ref()
+                .map(|branch| branch.branch_id.clone()),
             thread_status: thread_id
                 .and_then(|thread_id| self.thread_record(session_id, thread_id))
                 .map(|record| record.status),
@@ -1308,7 +1375,13 @@ impl SessionStore {
             let _ = self.pause_thread(session_id, thread_id, "");
         }
 
-        contribution.decision
+        if let Some(message) = contribution.error {
+            // Transport, timeout and invalid-response failures stay non-cancelled run errors. Only
+            // an explicit Critic decision may take the native Stop path below.
+            return Err(message);
+        }
+
+        Ok(contribution.decision)
     }
 
     /// Emits `turn.after` once per assistant message THIS run produced, in transcript order.
@@ -1317,14 +1390,11 @@ impl SessionStore {
     /// the compaction plugin itself filters on `isAnswerMessage`, so the pump stays policy-free.
     async fn dispatch_turn_after(
         &self,
-        session_id: &str,
-        thread_id: Option<&str>,
-        agent: &str,
-        prompt: &str,
+        dispatch: &RunDispatch<'_>,
         request_len: usize,
-        outcome: &contract::TurnOutcome,
+        outcome: &mut contract::TurnOutcome,
     ) {
-        let Some(bus) = self.session_plugin_bus(session_id) else {
+        let Some(bus) = self.session_plugin_bus(dispatch.session_id) else {
             return;
         };
 
@@ -1334,10 +1404,11 @@ impl SessionStore {
 
         let start = request_len.min(outcome.messages.len());
         let run = RunLifecycle {
-            thread_id: thread_id.map(str::to_owned),
-            agent: agent.to_owned(),
-            depth: 1,
-            input: prompt.to_owned(),
+            turn_id: dispatch.turn_id.to_owned(),
+            thread_id: dispatch.thread_id.map(str::to_owned),
+            agent: dispatch.agent.to_owned(),
+            depth: dispatch.depth,
+            input: dispatch.prompt.to_owned(),
         };
 
         for message in outcome.messages[start..].iter() {
@@ -1345,14 +1416,24 @@ impl SessionStore {
                 continue;
             }
 
-            bus.emit(
-                LifecycleEvent::TurnAfter,
-                Payload::TurnAfter(TurnAfterPayload {
-                    run: run.clone(),
-                    message: message.clone(),
-                }),
-            )
-            .await;
+            let contribution = bus
+                .emit(
+                    LifecycleEvent::TurnAfter,
+                    Payload::TurnAfter(TurnAfterPayload {
+                        run: run.clone(),
+                        message: message.clone(),
+                    }),
+                )
+                .await;
+            if let Some(error) = contribution.error {
+                // Keep the native stopped history/error outcome; never report a callback failure as
+                // a successful verdict or silently drop the Critic's after-hook.
+                outcome.error = Some(error);
+                // A callback transport/policy failure is a run error, not an intentional Critic stop.
+                outcome.cancelled = false;
+                outcome.stop_reason = Some("api-error".to_owned());
+                return;
+            }
         }
     }
 
@@ -1360,21 +1441,19 @@ impl SessionStore {
     /// `run.failed` (including a cancellation).
     async fn dispatch_run_terminal(
         &self,
-        session_id: &str,
-        thread_id: Option<&str>,
-        agent: &str,
-        prompt: &str,
+        dispatch: &RunDispatch<'_>,
         outcome: &contract::TurnOutcome,
     ) {
-        let Some(bus) = self.session_plugin_bus(session_id) else {
+        let Some(bus) = self.session_plugin_bus(dispatch.session_id) else {
             return;
         };
 
         let run = RunLifecycle {
-            thread_id: thread_id.map(str::to_owned),
-            agent: agent.to_owned(),
-            depth: 1,
-            input: prompt.to_owned(),
+            turn_id: dispatch.turn_id.to_owned(),
+            thread_id: dispatch.thread_id.map(str::to_owned),
+            agent: dispatch.agent.to_owned(),
+            depth: dispatch.depth,
+            input: dispatch.prompt.to_owned(),
         };
 
         if outcome.error.is_none() && !outcome.cancelled {
@@ -1414,7 +1493,7 @@ impl SessionStore {
 
     /// Emits `thread.idle` only for a REAL transition to idle (`sessions.ts`'s finally arm): a
     /// paused or stopped row already reported its own transition and must not report idle too.
-    async fn dispatch_thread_idle(&self, session_id: &str, thread_id: Option<&str>) {
+    async fn dispatch_thread_idle(&self, session_id: &str, turn_id: &str, thread_id: Option<&str>) {
         let Some(thread_id) = thread_id else {
             return;
         };
@@ -1426,10 +1505,33 @@ impl SessionStore {
             return;
         }
 
+        // Install the exact terminal carrier on the REAL idle transition, independently of whether
+        // a policy subscribed to this event. Compaction's fire-and-forget send can therefore resolve
+        // the settled turn that emitted idle instead of inferring a newer terminal row. A running or
+        // queued row never installs a continuation carrier.
+        let terminal = {
+            let mut inner = self.lock();
+            let terminal = inner
+                .session(session_id)
+                .and_then(|state| state.turn(turn_id))
+                .is_some_and(|turn| {
+                    matches!(turn.record.status.as_str(), "done" | "error" | "cancelled")
+                });
+            if terminal {
+                inner.continuation_turns.insert(
+                    (session_id.to_owned(), thread_id.to_owned()),
+                    turn_id.to_owned(),
+                );
+            }
+            terminal
+        };
+        if !terminal {
+            return;
+        }
+
         let Some(bus) = self.session_plugin_bus(session_id) else {
             return;
         };
-
         if bus.has(LifecycleEvent::ThreadIdle) {
             bus.emit(
                 LifecycleEvent::ThreadIdle,
@@ -1456,34 +1558,47 @@ impl SessionStore {
         // instruction ladder reads the live global overlay, and `inner` cannot be borrowed twice.
         let catalogue = Arc::clone(&inner.host_agents);
 
+        // Peek under an immutable guard first. The continuation carrier is a different StoreInner
+        // field, so it can be invalidated only after a real queued turn has been found.
+        let turn_id = {
+            let state = inner.sessions.get(session_id)?;
+
+            if state.disposed {
+                return None;
+            }
+
+            // A lane under a STOP request finishes its current turn and claims nothing else
+            // (`sessions.ts:7530 stopRequested`): the backlog survives for the next explicit submit.
+            if !lane_key.is_empty()
+                && state
+                    .lanes
+                    .get(lane_key)
+                    .is_some_and(|lane| lane.stop_requested)
+            {
+                return None;
+            }
+
+            // Peek, never shift, until the turn is actually started (`sessions.ts:6593-6605`): FIFO
+            // survives a cancel, a steer, and a concurrent submit.
+            if lane_key.is_empty() {
+                state.queue.first().cloned()
+            } else {
+                state
+                    .lanes
+                    .get(lane_key)
+                    .and_then(|lane| lane.queue.first().cloned())
+            }?
+        };
+
+        // Only a REAL claim invalidates the previous idle continuation. An empty pump wake must
+        // not erase the exact terminal carrier before a compaction continuation is submitted.
+        if !lane_key.is_empty() {
+            inner
+                .continuation_turns
+                .remove(&(session_id.to_owned(), lane_key.to_owned()));
+        }
+
         let state = inner.sessions.get_mut(session_id)?;
-
-        if state.disposed {
-            return None;
-        }
-
-        // A lane under a STOP request finishes its current turn and claims nothing else
-        // (`sessions.ts:7530 stopRequested`): the backlog survives for the next explicit submit.
-        if !lane_key.is_empty()
-            && state
-                .lanes
-                .get(lane_key)
-                .is_some_and(|lane| lane.stop_requested)
-        {
-            return None;
-        }
-
-        // Peek, never shift, until the turn is actually started (`sessions.ts:6593-6605`): FIFO
-        // survives a cancel, a steer, and a concurrent submit.
-        let turn_id = if lane_key.is_empty() {
-            state.queue.first().cloned()
-        } else {
-            state
-                .lanes
-                .get(lane_key)
-                .and_then(|lane| lane.queue.first().cloned())
-        }?;
-
         let thread_id = if lane_key.is_empty() {
             None
         } else {
@@ -1595,7 +1710,15 @@ impl SessionStore {
 
                 if let Some(sender) = state.steer_tx.get(conversation).cloned() {
                     for record in records {
-                        let _ = sender.send(record.prompt.clone());
+                        if sender.send(record.prompt.clone()).is_err() {
+                            // The mailbox item was not released to the new run. Do not leave its
+                            // option marker to be consumed by a later, unrelated identical steer.
+                            crate::run_options::remove_steer_options(
+                                session_id,
+                                conversation,
+                                &record.prompt,
+                            );
+                        }
                     }
                 }
 
@@ -1925,11 +2048,21 @@ impl SessionStore {
             return false;
         }
 
-        let cancelled = outcome.cancelled
-            || token.is_cancelled()
-            || state
-                .active_run_of(turn_id)
-                .is_some_and(|run| run.cancel_requested);
+        // A completed, non-empty error is authoritative even when the shared run token becomes
+        // cancelled before this settlement. `TurnOutcome::cancelled == true` remains the deliberate
+        // stop/TaskAborted channel (including stops that carry a reason), so only a non-cancelled
+        // outcome with error text takes the completed-error precedence.
+        let completed_error = !outcome.cancelled
+            && outcome
+                .error
+                .as_ref()
+                .is_some_and(|error| !error.is_empty());
+        let cancelled = !completed_error
+            && (outcome.cancelled
+                || token.is_cancelled()
+                || state
+                    .active_run_of(turn_id)
+                    .is_some_and(|run| run.cancel_requested));
 
         // A run that settled as an abort is terminal as `cancelled` even if the transport returned
         // instead of throwing (`sessions.ts:7341-7348`).
@@ -2497,8 +2630,21 @@ impl SessionStore {
             }),
         );
 
+        let run_options = crate::run_options::from_turn(&turn.record);
+        let remote_callback = inner.host_config.remote_callback.clone();
+        // Project the immutable remote snapshot into the seeded declarations as well as the
+        // runtime decorator. Custom executors that read `TurnInput::tools` directly therefore see
+        // the same remote tools as AgentExecutor, without mutating the native CreatedTool registry.
+        let tools = match run_options.as_ref() {
+            Some(options) => {
+                crate::remote_callback::project_declarations(self.declarations_for(state), options)
+            }
+            None => self.declarations_for(state),
+        };
         Some((
             TurnInput {
+                run_options,
+                remote_callback,
                 session_id: session_id.to_owned(),
                 turn_id: turn_id.to_owned(),
                 index,
@@ -2548,7 +2694,7 @@ impl SessionStore {
                     .and_then(|thread_id| state.thread_messages(thread_id))
                     .map(crate::turn::backfill_message_ids)
                     .unwrap_or_default(),
-                tools: self.declarations_for(state),
+                tools,
                 // The trio is the session override merged over the deployment, and the MODEL is the agent's
                 // own: `agentModels[agent]` wins over the frozen harness default, which wins over the session
                 // model (`read::agent_model`, `api-reads.ts:740-752`), which is the figure the roster row
@@ -2783,6 +2929,8 @@ impl SessionStore {
         }
 
         TurnInput {
+            run_options: None,
+            remote_callback: None,
             session_id: session_id.to_owned(),
             // The scope is ALWAYS the turn id (`turn.rs`'s scheduler identity); a uuid keeps two
             // concurrent previews on one conversation from sharing a scope.
@@ -3540,6 +3688,14 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
         &self,
         request: crate::ports::DelegationRequest,
     ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::DelegationOutcome, String>> {
+        self.run_child_with_options(request, None)
+    }
+
+    fn run_child_with_options(
+        &self,
+        request: crate::ports::DelegationRequest,
+        run_options: Option<crate::contract::RunOptions>,
+    ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::DelegationOutcome, String>> {
         Box::pin(async move {
             let target = request.target.clone();
             let started_at = now_millis();
@@ -3652,7 +3808,7 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
 
                 let turn_id = ids::new_turn_id();
                 let now = now_millis();
-                let turn = build_queued_turn(
+                let mut turn = build_queued_turn(
                     &turn_id,
                     index,
                     &request.input,
@@ -3662,6 +3818,7 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
                     &[],
                     now,
                 );
+                crate::run_options::attach(&mut turn, run_options.as_ref());
 
                 let seed = state.projector_seed(&turn);
                 let mut turn_state = TurnState::seeded(&self.store, turn, seed);
@@ -3884,6 +4041,14 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
         &self,
         request: crate::ports::ForkRequest,
     ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::BranchHandle, String>> {
+        self.begin_branch_with_options(request, None)
+    }
+
+    fn begin_branch_with_options(
+        &self,
+        request: crate::ports::ForkRequest,
+        run_options: Option<crate::contract::RunOptions>,
+    ) -> futures_util::future::BoxFuture<'_, Result<crate::ports::BranchHandle, String>> {
         Box::pin(async move {
             use crate::tools::thread_fork as fork;
 
@@ -3963,7 +4128,7 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
 
             let turn_id = ids::new_turn_id();
             let now = now_millis();
-            let turn = build_queued_turn(
+            let mut turn = build_queued_turn(
                 &turn_id,
                 index,
                 &request.input,
@@ -3973,6 +4138,7 @@ impl crate::ports::DelegationHost for SessionDelegationHost {
                 &[],
                 now,
             );
+            crate::run_options::attach(&mut turn, run_options.as_ref());
 
             let seed = state.projector_seed(&turn);
             let mut turn_state = TurnState::seeded(&self.store, turn, seed);
@@ -4700,6 +4866,7 @@ impl SessionStore {
         input: &str,
         references: Option<&[contract::AgentResultReference]>,
         at: u64,
+        run_options: Option<&contract::RunOptions>,
     ) -> Result<Option<TaskReceipt>, ApiError> {
         let Some(sender) = state.steer_tx.get(thread_id).cloned() else {
             return Ok(None);
@@ -4727,6 +4894,25 @@ impl SessionStore {
             .get(&owning_turn_id)
             .and_then(|owner| owner.record.thread_id.clone())
             .filter(|owner_thread| owner_thread != thread_id);
+
+        // The live run reads its carrier from the owning turn for subsequent lifecycle callbacks.
+        // Preserve the exact prior extension value (including absence) so a closed send can roll the
+        // optimistic snapshot back without disturbing the legacy snake_case alias.
+        let previous_run_options = state.turns.get(&owning_turn_id).and_then(|owner| {
+            owner
+                .record
+                .extra
+                .get(crate::run_options::EXTRA_RUN_OPTIONS)
+                .cloned()
+        });
+
+        // Attach B before registration/send so a fast receiver that drains immediately still sees
+        // the accepted steer's snapshot. The send-failure arm below restores A transactionally.
+        if let Some(options) = run_options
+            && let Some(turn) = state.turns.get_mut(&owning_turn_id)
+        {
+            crate::run_options::attach(&mut turn.record, Some(options));
+        }
 
         // Assigned inside the borrow block below: the row a steer announces IS the owning turn's row
         // after the steer landed, and `turn.row()` needs the mutable turn borrow.
@@ -4771,9 +4957,32 @@ impl SessionStore {
 
         state.record.updated_at = at;
 
+        // Register the complete per-submission marker BEFORE releasing the text. The receiver may
+        // drain immediately after `send`, so registering afterwards loses the fast-drain race. The
+        // marker is present for optionless steers as well; this is what keeps identical texts in
+        // arrival order instead of letting a later snapshot cover both of them.
+        crate::run_options::register_steer(&session_id, thread_id, input, run_options);
+
         // Deliver the text. A closed channel means the run settled between the check and the send,
-        // and the submit then becomes a queued continuation like any other (`:6377-6378`).
+        // and the submit then becomes a queued continuation like any other (`:6377-6378`). The send
+        // did not release this text, so remove exactly the marker just appended.
         if sender.send(input.to_owned()).is_err() {
+            // Ownership never moved to B: restore the old owner's exact carrier before either
+            // caller applies B to its queued turn or durable mailbox fallback.
+            if let Some(turn) = state.turns.get_mut(&owning_turn_id) {
+                if let Some(previous) = previous_run_options {
+                    turn.record
+                        .extra
+                        .insert(crate::run_options::EXTRA_RUN_OPTIONS.to_owned(), previous);
+                } else {
+                    turn.record
+                        .extra
+                        .remove(crate::run_options::EXTRA_RUN_OPTIONS);
+                }
+            }
+
+            // The failed send did not release this text, so discard exactly its FIFO marker.
+            crate::run_options::remove_steer_options(&session_id, thread_id, input);
             return Ok(None);
         }
 
@@ -4925,12 +5134,8 @@ mod lifecycle_tests {
             "lifecycle-old-invocation",
             old_sender,
         );
-        let old_door = install_action_release(
-            session_id,
-            old_epoch,
-            turn_id,
-            Arc::new(|| Vec::<String>::new()),
-        );
+        let old_door =
+            install_action_release(session_id, old_epoch, turn_id, Arc::new(Vec::<String>::new));
 
         // Recreate the same session id: the next admission receives a different epoch even though
         // the string key and turn id are identical.
@@ -4946,12 +5151,7 @@ mod lifecycle_tests {
             "lifecycle-new-invocation",
             new_sender,
         );
-        install_action_release(
-            session_id,
-            new_epoch,
-            turn_id,
-            Arc::new(|| Vec::<String>::new()),
-        );
+        install_action_release(session_id, new_epoch, turn_id, Arc::new(Vec::<String>::new));
 
         cleanup_run_releases(
             session_id,

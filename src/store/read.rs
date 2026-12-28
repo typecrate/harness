@@ -16,7 +16,7 @@
 //! The bounds are TS's, restated here so a preview length is one line away from the row that uses
 //! it (`api-reads.ts:95-102`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -488,6 +488,39 @@ pub fn session_endpoint_of(state: &SessionState) -> contract::ProviderDefaults {
     }
 }
 
+/// The durable retirement ledger plus the markers on retained rows. A restored document can carry
+/// `inactiveThreads` even after a row has been pruned, while this build's soft writer marks the row
+/// itself; union both so a fresh read never loses the deletion evidence. Sorting makes the wire
+/// stable across HashMap iteration and across reopening the session.
+pub(crate) fn inactive_thread_ids_of(state: &SessionState) -> Option<Vec<String>> {
+    let mut ids = BTreeSet::new();
+
+    if let Some(retained) = state
+        .record
+        .extra
+        .get("inactiveThreads")
+        .and_then(Value::as_array)
+    {
+        ids.extend(
+            retained
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+        );
+    }
+
+    ids.extend(
+        state
+            .threads
+            .values()
+            .filter(|thread| thread.inactive == Some(true))
+            .map(|thread| thread.id.clone()),
+    );
+
+    (!ids.is_empty()).then(|| ids.into_iter().collect())
+}
+
 /// The identified session read (`sessionResourceOf`, `api-reads.ts:221-230`).
 #[must_use]
 pub fn session_resource_of(
@@ -507,6 +540,9 @@ pub fn session_resource_of(
         pending_action_count: u64::try_from(state.pending_actions.len()).unwrap_or(u64::MAX),
         created_tool_count: u64::try_from(state.created_tools.len()).unwrap_or(u64::MAX),
         created_tool_limit: u64::try_from(crate::contract::MAX_CREATED_TOOLS).unwrap_or(u64::MAX),
+        // The roster hides these retained rows; the header is their positive deletion evidence for
+        // a browser that reopens the session without having watched the delete (`F7/T-W6`).
+        inactive_thread_ids: inactive_thread_ids_of(state),
         // T1.5's last mile (`api-reads.ts:242-256`): the journal rides the identified session read ONLY
         // when it is non-empty, so a healthy session keeps its exact pre-T4 key set. The entries are
         // copied, never aliased, which is what stops a consumer writing through the response into the
@@ -1069,6 +1105,11 @@ pub fn thread_row_of(state: &SessionState, thread_id: &str) -> Option<ThreadSumm
         agent: thread.agent.clone(),
         origin: parse_origin(&thread.origin),
         status: parse_lifecycle(&thread.status),
+        // Keep the soft-delete fact on identified reads and noncanonical raw projections. The
+        // canonical roster filters this row before calling `thread_row_of`; it is not a reason to
+        // destroy the record or its transcript.
+        inactive: thread.inactive,
+        inactive_at: thread.inactive_at,
         // W8 vocabulary: the record's two new wire keys ride the row verbatim (the record is the
         // authority; this projection states them).
         stop_reason: thread.stop_reason.clone(),

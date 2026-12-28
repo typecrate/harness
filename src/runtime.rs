@@ -996,14 +996,14 @@ pub fn evict_runtime_root(root: &RuntimeRoot) {
         guard.remove(&cache_key(root))
     };
 
-    if let Some(active) = removed {
-        if active.store.is_memory() {
-            // Eviction closes this root's streams but does not invalidate an in-flight Arc or mark
-            // its store shut down. The registration Drop prunes the identity after the last handle.
-            active.close_streams(1001);
-            prune_active_memory_root(&active.root);
-            crate::tools::settings::evict_memory(&active.root);
-        }
+    if let Some(active) = removed
+        && active.store.is_memory()
+    {
+        // Eviction closes this root's streams but does not invalidate an in-flight Arc or mark
+        // its store shut down. The registration Drop prunes the identity after the last handle.
+        active.close_streams(1001);
+        prune_active_memory_root(&active.root);
+        crate::tools::settings::evict_memory(&active.root);
     }
     if let RuntimeRoot::Memory(identity) = root {
         // Eviction is also a prune when the runtime was never cached. The weak lookup entry keeps
@@ -1264,7 +1264,8 @@ fn build_runtime(
         },
         ..crate::tools::Options::default()
     });
-    let executor = AgentExecutor::new();
+    let executor =
+        AgentExecutor::with_retry_policy(loaded_config.max_retries, loaded_config.retry_delay_ms);
     let projector = TurnProjectorFactory::new();
     let task_host = Arc::new(StoreTaskHost::new());
     let hub = Arc::new(EventHub::new());
@@ -1623,7 +1624,25 @@ impl HarnessRuntime {
         self.store.begin_shutdown();
         self.close_streams(1001);
 
-        self.save()
+        // Knowledge commits synchronously, but a previously failed article/index write remains
+        // pending. The normal host checkpoint must retry it just like the session document; dispose
+        // remains a client-only barrier and never calls this process-wide shutdown path.
+        let save = self.save();
+        let knowledge = self.store.knowledge().flush();
+
+        if knowledge.pending {
+            let mut messages = knowledge.diagnostics;
+            if let Err(error) = save {
+                messages.push(error.message);
+            }
+            if messages.is_empty() {
+                messages.push("Knowledge durability is still pending.".to_owned());
+            }
+
+            return Err(ApiError::internal(messages.join("; ")));
+        }
+
+        save
     }
 
     /// Commits the agent overlay to `<root>/harness/agents.json`

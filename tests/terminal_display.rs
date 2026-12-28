@@ -199,6 +199,7 @@ impl ToolRuntime for QuietRuntime {
     fn execute(&self, _ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome> {
         Box::pin(async {
             ToolExecOutcome {
+                result_ok: None,
                 ok: true,
                 content: String::new(),
                 panels: None,
@@ -281,6 +282,7 @@ impl Fixture {
                 .submit_task(
                     session,
                     SubmitTaskRequest {
+                        run_options: None,
                         input: "hello".to_owned(),
                         attachments: Vec::new(),
                         references: Vec::new(),
@@ -572,6 +574,7 @@ async fn command_turn_publishes_terminal_display_ops() {
         .submit_command(
             &session,
             &SubmitTaskRequest {
+                run_options: None,
                 input: "/help".to_owned(),
                 attachments: Vec::new(),
                 references: Vec::new(),

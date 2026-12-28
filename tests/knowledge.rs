@@ -73,6 +73,14 @@ impl AgentRuns for BaseRuns {
     fn knowledge(&self, parameters: &Value) -> Result<Value, String> {
         self.base.call(parameters)
     }
+
+    fn knowledge_with_options(
+        &self,
+        parameters: &Value,
+        knowledge_owner: Option<&str>,
+    ) -> Result<Value, String> {
+        self.base.call_with_owner(parameters, knowledge_owner)
+    }
 }
 
 /// One engine call; panics on a rejection (the rejection pins call `execute` directly).
@@ -1011,7 +1019,19 @@ fn door_call(
     base: &Arc<typecrate_harness::store::knowledge::KnowledgeBase>,
     arguments: Value,
 ) -> Result<door::DoorAnswer, typecrate_harness::tools::result::ToolFailure> {
+    door_call_with_owner(base, arguments, None)
+}
+
+fn door_call_with_owner(
+    base: &Arc<typecrate_harness::store::knowledge::KnowledgeBase>,
+    arguments: Value,
+    knowledge_owner: Option<&str>,
+) -> Result<door::DoorAnswer, typecrate_harness::tools::result::ToolFailure> {
     let ctx = ToolExecCtx {
+        run_options: knowledge_owner.map(|owner| typecrate_harness::contract::RunOptions {
+            knowledge_owner: Some(owner.to_owned()),
+            ..Default::default()
+        }),
         name: door::NAME.to_owned(),
         arguments,
         call_id: "call-knowledge".to_owned(),
@@ -1045,6 +1065,7 @@ fn door_manual(
     arguments: Value,
 ) -> Result<Value, typecrate_harness::tools::result::ToolFailure> {
     let ctx = ToolExecCtx {
+        run_options: None,
         name: door::NAME.to_owned(),
         arguments,
         call_id: "call-knowledge".to_owned(),
@@ -1101,6 +1122,54 @@ fn an_empty_call_is_the_default_list_and_the_unwrap_reads_both_spellings() {
 }
 
 #[test]
+fn knowledge_owner_is_isolated_per_story_and_survives_modification() {
+    let fixture = DoorFixture::new("story-owners");
+    let base = &fixture.base;
+    let first = door_call_with_owner(
+        base,
+        json!({"verb":"create","title":"First","content":["first story"]}),
+        Some("  story-one  "),
+    )
+    .expect("the first story create");
+    let second = door_call_with_owner(
+        base,
+        json!({"verb":"create","title":"Second","content":["second story"]}),
+        Some("story-two"),
+    )
+    .expect("the second story create");
+    let first_id = article_id(&first.machine);
+    let second_id = article_id(&second.machine);
+
+    let snapshot = base.snapshot();
+    let articles = snapshot["articles"].as_array().expect("articles");
+    assert_eq!(articles.len(), 2);
+    assert_eq!(articles[0]["id"], json!(first_id));
+    assert_eq!(articles[0]["harness"], json!("story-one"));
+    assert_eq!(articles[1]["id"], json!(second_id));
+    assert_eq!(articles[1]["harness"], json!("story-two"));
+
+    // A different story may modify the shared article, but ownership remains the creator's fact.
+    door_call_with_owner(
+        base,
+        json!({"verb":"modify","id":first_id,"addContent":["second story edit"]}),
+        Some("story-two"),
+    )
+    .expect("the cross-story modification");
+    let snapshot = base.snapshot();
+    let articles = snapshot["articles"].as_array().expect("articles");
+    let first = articles
+        .iter()
+        .find(|article| article["id"] == json!(first_id))
+        .expect("the first article");
+    let second = articles
+        .iter()
+        .find(|article| article["id"] == json!(second_id))
+        .expect("the second article");
+    assert_eq!(first["harness"], json!("story-one"));
+    assert_eq!(second["harness"], json!("story-two"));
+}
+
+#[test]
 fn expects_carries_at_most_one_token_at_the_door() {
     let fixture = DoorFixture::new("expects");
     let base = &fixture.base;
@@ -1135,6 +1204,7 @@ fn a_call_with_no_seam_refuses_with_the_input_code() {
     // The entry's own refusal (knowledge.tool.ts:989-994): no base means no store, and the code
     // folds into the single-string outcome as its first token.
     let ctx = ToolExecCtx {
+        run_options: None,
         name: door::NAME.to_owned(),
         arguments: json!({}),
         call_id: "call-knowledge".to_owned(),
@@ -1238,6 +1308,7 @@ async fn the_dispatch_arm_answers_the_default_case_over_a_live_registry() {
 
     let runtime: Arc<dyn ToolRuntime> = registry;
     let ctx = ToolExecCtx {
+        run_options: None,
         name: door::NAME.to_owned(),
         arguments: json!({}),
         call_id: "call-knowledge".to_owned(),

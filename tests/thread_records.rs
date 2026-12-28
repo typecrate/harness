@@ -156,6 +156,7 @@ impl Fixture {
             let state = inner.session(id).expect("the fixture session");
 
             ToolExecCtx {
+                run_options: None,
                 name: name.to_owned(),
                 arguments,
                 call_id: "call-thread".to_owned(),

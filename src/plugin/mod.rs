@@ -66,6 +66,8 @@ pub mod diagnostics;
 pub mod event;
 pub mod hooks;
 pub mod host;
+/// Fail-closed native loopback lifecycle bridge, installed after the context policies.
+pub mod remote_callback;
 pub mod settings;
 
 pub use chat_preload::{
@@ -120,4 +122,5 @@ pub use host::{
     HostError, Plugin, PluginApi, PluginHost, PluginHostReport, ResolvedPlugin,
     SettingsProviderFactory, resolve_plugin_list,
 };
+pub use remote_callback::{REMOTE_CALLBACK_PLUGIN_NAME, RemoteCallbackPlugin};
 pub use settings::{MapSettingsProvider, SettingsProvider, SettingsView};

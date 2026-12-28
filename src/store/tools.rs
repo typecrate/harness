@@ -1128,6 +1128,7 @@ impl Store {
         call_id: &str,
     ) -> ToolExecCtx {
         ToolExecCtx {
+            run_options: None,
             name: name.to_owned(),
             arguments,
             call_id: call_id.to_owned(),

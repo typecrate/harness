@@ -1318,6 +1318,21 @@ pub fn tool_media_cap_refusal(value: &Value) -> Option<String> {
     }
 }
 
+/// Validates the decoded `__toolMedia` attachments with the same native grammar used at the
+/// transcript/upload boundary. The download cap gate above measures sizes but deliberately does not
+/// prove marker/id/name/MIME/base64/signature validity; remote callback results use this second gate
+/// before committing the native outcome. Malformed envelopes are left to `tool_media_cap_refusal` so
+/// their established error sentence and precedence remain unchanged.
+#[must_use]
+pub fn tool_media_grammar_refusal(value: &Value) -> Option<String> {
+    let extracted = unwrap_tool_result(value.clone()).ok()?;
+    let media = extracted.media?;
+    if let Err(error) = crate::attachments::validate_attachments(&media) {
+        return Some(format!("Cannot attach tool media: {}", error.message));
+    }
+    None
+}
+
 /// The committed form of a SUCCESSFUL tool body: unwrap the envelopes, serialize, bound
 /// to the model budget, and stamp the measured span (`deliverTask`'s `completed`
 /// branch, `harness.ts:5031-5092`).
@@ -1370,6 +1385,7 @@ pub fn completed_outcome_with_budget(
                 attachments: Vec::new(),
                 error: Some(detail),
                 duration_ms: elapsed_millis(started),
+                result_ok: None,
             };
         }
     };
@@ -1385,6 +1401,7 @@ pub fn completed_outcome_with_budget(
     let error = bounded.rejected.map(|rejection| rejection.message);
 
     ToolExecOutcome {
+        result_ok: None,
         ok: !refused,
         content: bounded.content,
         panels: panels.map(|entries| {
@@ -1424,6 +1441,7 @@ pub fn failed_outcome(name: &str, message: &str, started: Instant) -> ToolExecOu
     );
 
     ToolExecOutcome {
+        result_ok: None,
         ok: false,
         content: bounded.content.clone(),
         panels: None,
@@ -1445,6 +1463,7 @@ pub fn rejected_outcome(message: &str) -> ToolExecOutcome {
     let bounded = bound_tool_result(message, MODEL_TOOL_RESULT_BUDGET_BYTES);
 
     ToolExecOutcome {
+        result_ok: None,
         ok: false,
         content: bounded.content.clone(),
         panels: None,

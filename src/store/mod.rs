@@ -807,6 +807,10 @@ pub struct StoreInner {
     /// exit.
     pub plugin_hosts: BTreeMap<String, Arc<crate::plugin::hooks::HookBus>>,
 
+    /// Exact terminal turn used by the current `thread.idle` continuation. The key is the same
+    /// `(session id, conversation id)` pair as the plugin park; no newest-turn inference is allowed.
+    pub continuation_turns: HashMap<(String, String), String>,
+
     /// `(session id, conversation id)` -> the plugin that owns that conversation's park
     /// (`harness.ts:8444 parkOwner`).
     ///
@@ -895,6 +899,8 @@ impl StoreInner {
         self.plugin_hosts.remove(session_id);
         self.park_owners
             .retain(|(owner_session, _), _| owner_session != session_id);
+        self.continuation_turns
+            .retain(|(owner_session, _), _| owner_session != session_id);
         Some(removed)
     }
 
@@ -956,6 +962,7 @@ impl StoreInner {
             plugins: Arc::new(Mutex::new(crate::plugins::PluginSettingsStore::default())),
             // No session has dispatched a turn yet; `session_plugin_bus` installs on first use.
             plugin_hosts: BTreeMap::new(),
+            continuation_turns: HashMap::new(),
             // No conversation is parked before the first run.
             park_owners: BTreeMap::new(),
         }
@@ -1686,6 +1693,125 @@ impl Store {
     // ------------------------------------------------------------------
     // Collaborator access (the transport reads these, never `inner`)
     // ------------------------------------------------------------------
+
+    /// The single active run for a conversation, if one exists. A queued sibling is never a
+    /// substitute: lifecycle callbacks must remain attached to the run that actually emitted them.
+    #[must_use]
+    pub fn current_remote_run(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+    ) -> Option<crate::contract::RemoteRunContext> {
+        let inner = self.lock();
+        let state = inner.session(session_id)?;
+        let mut active = state.active.iter().filter(|run| {
+            if thread_id.is_empty() {
+                run.thread_id.is_empty()
+            } else {
+                run.thread_id == thread_id
+            }
+        });
+        let run = active.next()?;
+        if active.next().is_some() {
+            return None;
+        }
+        Self::remote_context_for_turn(state, &run.turn_id)
+    }
+
+    /// Resolves exactly one queued/running turn. Missing and terminal identities return `None`;
+    /// callers that need a terminal continuation use `continuation_remote_run` explicitly.
+    #[must_use]
+    pub fn remote_run_for_turn(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<crate::contract::RemoteRunContext> {
+        if turn_id.is_empty() {
+            return None;
+        }
+        let inner = self.lock();
+        let state = inner.session(session_id)?;
+        let turn = state.turns.get(turn_id)?;
+        let thread_matches = if thread_id.is_empty() {
+            turn.record.thread_id.is_none()
+        } else {
+            turn.record.thread_id.as_deref() == Some(thread_id)
+        };
+        if !thread_matches || !matches!(turn.record.status.as_str(), "queued" | "running") {
+            return None;
+        }
+        Some(Self::remote_context_from_record(state, &turn.record))
+    }
+
+    /// Compaction's explicit last-turn carrier. The active run wins when present; otherwise only
+    /// the exact terminal turn recorded by `thread.idle` supplies options for that continuation.
+    #[must_use]
+    pub fn continuation_remote_run(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+    ) -> Option<crate::contract::RemoteRunContext> {
+        if let Some(context) = self.current_remote_run(session_id, thread_id) {
+            return Some(context);
+        }
+
+        let inner = self.lock();
+        let turn_id = inner
+            .continuation_turns
+            .get(&(session_id.to_owned(), thread_id.to_owned()))?
+            .clone();
+        let state = inner.session(session_id)?;
+        let turn = state.turns.get(&turn_id)?;
+        let thread_matches = if thread_id.is_empty() {
+            turn.record.thread_id.is_none()
+        } else {
+            turn.record.thread_id.as_deref() == Some(thread_id)
+        };
+        if !thread_matches || !matches!(turn.record.status.as_str(), "done" | "error" | "cancelled")
+        {
+            return None;
+        }
+        Some(Self::remote_context_from_record(state, &turn.record))
+    }
+
+    /// Active-run cancellation for lifecycle callbacks, addressed by both thread and exact turn.
+    #[must_use]
+    pub fn current_run_cancellation(
+        &self,
+        session_id: &str,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        let inner = self.lock();
+        let state = inner.session(session_id)?;
+        state
+            .active
+            .iter()
+            .find(|run| run.turn_id == turn_id && run.thread_id == thread_id)
+            .map(|run| run.cancel.clone())
+    }
+
+    fn remote_context_for_turn(
+        state: &SessionState,
+        turn_id: &str,
+    ) -> Option<crate::contract::RemoteRunContext> {
+        let turn = state.turns.get(turn_id)?;
+        Some(Self::remote_context_from_record(state, &turn.record))
+    }
+
+    fn remote_context_from_record(
+        state: &SessionState,
+        record: &crate::persistence::SessionTurn,
+    ) -> crate::contract::RemoteRunContext {
+        crate::contract::RemoteRunContext {
+            session_id: state.id().to_owned(),
+            turn_id: record.id.clone(),
+            thread_id: record.thread_id.clone().unwrap_or_default(),
+            run_scope: record.id.clone(),
+            options: crate::run_options::from_turn(record),
+        }
+    }
 
     #[must_use]
     pub fn config(&self) -> &StoreConfig {
@@ -2679,6 +2805,19 @@ impl SessionState {
     /// document honest.
     fn write_core_into(&self, record: &mut HarnessSessionRecord) {
         let mut core = record.core.as_object().cloned().unwrap_or_default();
+
+        // THE DURABLE DELETION LEDGER (R3): `src/store/threads.rs:1771`
+        // (`cap_retired_thread_records`) can remove the only row that carried `inactive`, while
+        // `record.turns` continues to address that conversation. Persist the same sorted union read
+        // by `src/store/read.rs:495` (`inactive_thread_ids_of`) BEFORE the capped core is written,
+        // so a restart can hide the retained turn even when its row is no longer in `core.threads`.
+        // Existing ledger ids stay unioned: a later live row may revive through row-first precedence,
+        // and a pruned row remains represented after this build's next save.
+        if let Some(inactive) = crate::store::read::inactive_thread_ids_of(self) {
+            record
+                .extra
+                .insert("inactiveThreads".into(), json!(inactive));
+        }
 
         core.insert(
             "activeThreadId".into(),

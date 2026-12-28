@@ -626,11 +626,11 @@ async fn run(config: Config) -> i32 {
     // A9's manifest is startup input, not a lazy request setting. Parse and compose it for the chat
     // root before the single bind and before PARITY-LISTEN; malformed or unsupported JSON therefore
     // exits nonzero with a stderr diagnostic instead of leaving waitForParity waiting for a line.
-    if config.profile == Profile::Chat {
-        if let Err(error) = server::prepare_chat_deployment_root(&database_root) {
-            eprintln!("{program}: {}", error.message);
-            return EXIT_FAILURE;
-        }
+    if config.profile == Profile::Chat
+        && let Err(error) = server::prepare_chat_deployment_root(&database_root)
+    {
+        eprintln!("{program}: {}", error.message);
+        return EXIT_FAILURE;
     }
 
     let address = match config.listen.address() {
@@ -1206,7 +1206,7 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&text).expect("the manifest text is JSON");
 
-        assert_eq!(parsed["counts"]["templates"], serde_json::json!(55));
+        assert_eq!(parsed["counts"]["templates"], serde_json::json!(59));
         assert_eq!(
             parsed["delivery_surface"]["static_mirror"]["root"],
             serde_json::json!("/srv/ui/dist")

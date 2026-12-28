@@ -369,6 +369,7 @@ fn tool_ctx(ctx: &Ctx, name: String, arguments: Value) -> ToolExecCtx {
     let action_host: Option<std::sync::Arc<dyn ActionHost>> = None;
 
     ToolExecCtx {
+        run_options: None,
         name,
         arguments,
         call_id: ids::new_request_id(),

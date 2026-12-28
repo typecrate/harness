@@ -81,6 +81,7 @@ impl ToolRuntime for QuietRuntime {
     fn execute(&self, _ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome> {
         Box::pin(async {
             ToolExecOutcome {
+                result_ok: None,
                 ok: true,
                 content: String::new(),
                 panels: None,
@@ -358,6 +359,7 @@ async fn a_legacy_transcript_gets_its_message_ids_minted_on_the_first_run_after_
             .submit_task(
                 &id,
                 SubmitTaskRequest {
+                    run_options: None,
                     input: "go".to_owned(),
                     attachments: Vec::new(),
                     references: Vec::new(),
@@ -791,6 +793,8 @@ fn answered(text: &str) -> String {
 
 fn bare_input(base: &str, transcript: Vec<HarnessMessage>) -> TurnInput {
     TurnInput {
+        run_options: None,
+        remote_callback: None,
         session_id: "session-1".to_owned(),
         turn_id: "turn-1".to_owned(),
         index: 0,

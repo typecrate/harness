@@ -1714,10 +1714,10 @@ async fn the_manifest_subcommand_writes_the_table_the_router_mounts() {
     let parsed: Value = serde_json::from_str(&text).expect("the manifest is JSON");
 
     // The counts are the dispatcher's own, from the table `src/api/mod.rs` owns. T27 mounted the
-    // last three held-back operations (regenerate, sample, sample/stream), so the manifest and the
-    // TypeScript contract now agree at 55/77 - tests/routes.rs pins the held-back set EMPTY.
-    assert_eq!(parsed["counts"]["templates"], Value::Number(55.into()));
-    assert_eq!(parsed["counts"]["operations"], Value::Number(77.into()));
+    // last three held-back operations (regenerate, sample, sample/stream). The TypeScript contract
+    // remains 55/77; the native manifest adds exactly four knowledge controls for 59/81.
+    assert_eq!(parsed["counts"]["templates"], Value::Number(59.into()));
+    assert_eq!(parsed["counts"]["operations"], Value::Number(81.into()));
     assert_eq!(parsed["api_root"], Value::String("/v1/harness".to_owned()));
     assert_eq!(
         parsed["version"],
@@ -1773,7 +1773,7 @@ async fn the_manifest_subcommand_writes_the_table_the_router_mounts() {
     assert_eq!(
         serde_json::from_str::<Value>(&String::from_utf8_lossy(&stdout_form.stdout))
             .expect("stdout carries the same document")["counts"]["templates"],
-        Value::Number(55.into())
+        Value::Number(59.into())
     );
 
     // And the library's own document is the one the bin wrote: no second table anywhere.

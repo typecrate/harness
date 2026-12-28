@@ -1133,6 +1133,56 @@ fn a_result_only_frame_renders_instead_of_being_dropped() {
 }
 
 #[test]
+fn a_result_only_frame_keeps_its_media_envelope() {
+    // The result-only branch has no opening `tool_call` whose patch could carry media.
+    // It must emit the same `{ media, count }` envelope as a settled call.
+    let events = vec![
+        HarnessEvent::Start {
+            agent: "primary".to_owned(),
+            model: "model-a".to_owned(),
+            thread: root_thread(),
+        },
+        HarnessEvent::ToolResult {
+            agent: "primary".to_owned(),
+            name: "screenshot".to_owned(),
+            content: String::new(),
+            is_error: false,
+            call_id: Some("call-missing".to_owned()),
+            outcome: Some(HarnessToolOutcome::Completed),
+            ui: vec![],
+            media: vec![ToolMediaDescriptor {
+                id: "shot-1".to_owned(),
+                kind: AttachmentKind::Image,
+                name: "screenshot.png".to_owned(),
+                mime: "image/png".to_owned(),
+                size: 5,
+                quality_reduced: false,
+            }],
+            duration_ms: None,
+            pending: None,
+            thread: root_thread(),
+        },
+    ];
+    let (_, _, display) = fold(&events, None);
+    let step = &display["sections"][0]["nodes"][0];
+
+    assert_eq!(
+        step["media"],
+        json!({
+            "media": [{
+                "id": "shot-1",
+                "kind": "image",
+                "name": "screenshot.png",
+                "mime": "image/png",
+                "size": 5
+            }],
+            "count": 1
+        })
+    );
+    assert_eq!(step["detail"]["hasResult"], json!(false));
+}
+
+#[test]
 fn an_unrouted_agent_gets_its_own_flow() {
     // A threadless frame from another agent still needs a row of its own, so its prose is not
     // dropped, and the row is a subagent nested under the root.

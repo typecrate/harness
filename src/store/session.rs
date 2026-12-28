@@ -738,6 +738,12 @@ impl SessionStore {
                 return Err(error);
             }
 
+            // The terminal-idle continuation belongs to the discarded conversation. Clear it only
+            // after the durable reset commits, so a refused commit leaves the exact carrier intact.
+            inner
+                .continuation_turns
+                .retain(|(session_id, _), _| session_id != id);
+
             outcome.revision
         };
 
@@ -2607,6 +2613,27 @@ impl crate::ports::AgentRuns for SessionAgentRuns {
         )
     }
 
+    fn thread_send_with_options(
+        &self,
+        caller: &str,
+        sender_agent: &str,
+        branch: Option<&crate::ports::BranchClaim>,
+        target: &str,
+        message: &str,
+        run_options: Option<&crate::contract::RunOptions>,
+    ) -> Result<Value, String> {
+        self.store
+            .thread_send_with_options(crate::store::threads::ThreadSendRequest {
+                session_id: &self.session_id,
+                caller,
+                sender_agent,
+                branch_claim: branch,
+                target,
+                message,
+                run_options,
+            })
+    }
+
     /// W8b: one `threadDelete` release — same pass-through posture
     /// (`store::threads::thread_delete`).
     fn thread_delete(
@@ -2637,6 +2664,15 @@ impl crate::ports::AgentRuns for SessionAgentRuns {
     /// session it was built for is irrelevant (the mount's whole point).
     fn knowledge(&self, parameters: &Value) -> Result<Value, String> {
         self.store.knowledge_call(parameters)
+    }
+
+    fn knowledge_with_options(
+        &self,
+        parameters: &Value,
+        knowledge_owner: Option<&str>,
+    ) -> Result<Value, String> {
+        self.store
+            .knowledge_call_with_owner(parameters, knowledge_owner)
     }
 
     /// Issue 0019's child probe: the ring row a `(parent scope, parent call)` pair stamps,

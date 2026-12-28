@@ -1155,6 +1155,7 @@ impl ToolRuntime for QuietRuntime {
     fn execute(&self, _ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome> {
         Box::pin(async {
             ToolExecOutcome {
+                result_ok: None,
                 ok: true,
                 content: String::new(),
                 panels: None,
@@ -1326,6 +1327,7 @@ async fn round(
     )) as Arc<dyn TurnControls>;
 
     let payload = Payload::TurnBefore(TurnBeforePayload {
+        turn_id: "turn-1".to_owned(),
         thread_id: thread.to_owned(),
         agent: agent.to_owned(),
         iteration,
@@ -1445,6 +1447,8 @@ async fn wire_run(
     let (base, state) = provider(answers).await;
 
     let input = TurnInput {
+        run_options: None,
+        remote_callback: None,
         session_id: "session-1".to_owned(),
         turn_id: "turn-1".to_owned(),
         index: 0,
@@ -2185,6 +2189,7 @@ async fn the_pass_parks_writes_every_member_and_resumes_in_one_window() {
 
     let controls_for_round: Arc<dyn TurnControls> = Arc::clone(&controls) as Arc<dyn TurnControls>;
     let payload = Payload::TurnBefore(TurnBeforePayload {
+        turn_id: "turn-1".to_owned(),
         thread_id: "thread-rec".to_owned(),
         agent: "instruct".to_owned(),
         iteration: 1,

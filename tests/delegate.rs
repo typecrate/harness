@@ -358,6 +358,7 @@ impl Fixture {
             .submit_queued(
                 id,
                 SubmitTaskRequest {
+                    run_options: None,
                     input: prompt.to_owned(),
                     attachments: Vec::new(),
                     references: Vec::new(),
@@ -436,6 +437,7 @@ impl Fixture {
         let state = inner.session(id).expect("the fixture session");
 
         ToolExecCtx {
+            run_options: None,
             name: name.to_owned(),
             arguments,
             call_id: "call-crafted".to_owned(),
@@ -1293,6 +1295,71 @@ async fn the_async_flow_launches_continues_placeholders_and_delivers_the_envelop
 }
 
 #[tokio::test]
+async fn the_delegated_child_turn_carries_the_parent_run_options() {
+    let (base, provider) = provider(vec![
+        (
+            "parent-prompt",
+            vec![
+                tool_turn(
+                    "call-1",
+                    "delegate",
+                    "{\"agent\":\"general\",\"input\":\"child-brief\",\"async\":true}",
+                ),
+                answered("waiting"),
+                answered("done"),
+            ],
+        ),
+        ("child-brief", vec![answered("child-answer")]),
+    ])
+    .await;
+    let fixture = Fixture::new("delegate-options", base, provider).await;
+    let id = fixture.session("instruct").await;
+    let options = typecrate_harness::contract::RunOptions {
+        run: Some("run-parent".to_owned()),
+        lease: Some("lease-parent".to_owned()),
+        remote_tools: vec![typecrate_harness::contract::ToolDecl {
+            name: "story_tool".to_owned(),
+            description: "remote child tool".to_owned(),
+            parameters: Some(json!({"type":"object"})),
+        }],
+        ..Default::default()
+    };
+    let receipt = fixture
+        .store
+        .submit_queued(
+            &id,
+            SubmitTaskRequest {
+                run_options: Some(options.clone()),
+                input: "parent-prompt".to_owned(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                thread_id: None,
+            },
+        )
+        .await
+        .expect("the parent submit");
+    fixture
+        .wait_turn(&id, &receipt.turn_id, SessionTurnStatus::Done)
+        .await;
+
+    let child = {
+        let inner = fixture.store.lock();
+        let state = inner.session(&id).expect("the session");
+        state
+            .turns
+            .values()
+            .find(|turn| turn.record.prompt == "child-brief")
+            .expect("the delegated child turn")
+            .record
+            .clone()
+    };
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&child),
+        Some(options)
+    );
+}
+
+#[tokio::test]
 async fn the_lone_delegate_refinement_resolves_a_lone_call_sync() {
     let (base, provider) = provider(vec![
         (
@@ -1685,8 +1752,13 @@ async fn the_scope_allowlist_gates_the_children_launches_and_declarations() {
 
     assert_eq!(
         tools,
-        vec!["toolRequest".to_owned(), "read".to_owned()],
-        "the scoped child is offered only its allowlist plus the escape hatch"
+        vec![
+            "toolRequest".to_owned(),
+            "threadFork".to_owned(),
+            "threadSend".to_owned(),
+            "read".to_owned(),
+        ],
+        "the scoped child keeps its allowlist, the escape hatch, and reserved native controls"
     );
 
     let refusal = {
@@ -1948,6 +2020,7 @@ async fn delete_releases_a_queued_child_and_the_live_action_request() {
         .submit_queued(
             &id,
             SubmitTaskRequest {
+                run_options: None,
                 input: "root-delete".to_owned(),
                 attachments: Vec::new(),
                 references: Vec::new(),

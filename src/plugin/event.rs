@@ -232,6 +232,10 @@ pub struct PendingTool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunLifecycle {
+    /// Exact native turn identity. It is empty only for legacy hand-built payloads; production
+    /// executors always populate it so callbacks never fall back to newest-turn guessing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub turn_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     pub agent: String,
@@ -245,6 +249,9 @@ pub struct RunLifecycle {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnBeforePayload {
+    /// The claimed turn, not the thread's newest queued row.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub turn_id: String,
     pub thread_id: String,
     pub agent: String,
     /// Which model request of this run this is (1-based, `types:4429-4431`).
@@ -290,6 +297,8 @@ pub struct ToolAfterPayload {
     pub is_error: bool,
     pub outcome: HarnessToolOutcome,
     pub duration_ms: u64,
+    /// Raw remote host verdict, kept beside—not folded into—the native `outcome` delivery status.
+    pub result_ok: Option<bool>,
 }
 
 /// The `async.pending` / `async.drained` payload (`types:4248-4249`, 4723).
@@ -376,6 +385,9 @@ pub struct Contribution {
     pub transcript: Option<Vec<HarnessMessage>>,
     pub decision: Option<TurnDecision>,
     pub invalid_decision: Option<serde_json::Value>,
+    /// A fail-closed registration's transport or policy error. Ordinary fail-open handlers never
+    /// set this channel; the turn loop turns it into a non-successful run outcome.
+    pub error: Option<String>,
 }
 
 impl Contribution {
@@ -410,6 +422,7 @@ impl Contribution {
             transcript,
             decision: Some(decision),
             invalid_decision: None,
+            error: None,
         }
     }
 
@@ -425,6 +438,7 @@ impl Contribution {
             transcript,
             decision: None,
             invalid_decision: Some(received),
+            error: None,
         }
     }
 
@@ -438,6 +452,12 @@ impl Contribution {
 
         if contribution.decision.is_some() {
             self.decision.clone_from(&contribution.decision);
+        }
+
+        // Fail-closed errors are sticky: a later ordinary plugin cannot turn a failed Critic or
+        // callback into a successful verdict by returning `continue`.
+        if contribution.error.is_some() {
+            self.error.clone_from(&contribution.error);
         }
     }
 
@@ -631,6 +651,7 @@ mod tests {
     #[test]
     fn the_reducer_is_last_wins_per_channel() {
         let first = Contribution {
+            error: None,
             transcript: Some(vec![HarnessMessage::System {
                 content: "first".to_owned(),
                 included: None,

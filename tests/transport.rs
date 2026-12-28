@@ -324,6 +324,178 @@ async fn the_request_document_and_headers_are_the_documented_shape() {
 }
 
 #[tokio::test]
+async fn native_tool_names_survive_mixed_round_request_projection() {
+    let script = Script::streaming(stream(&[final_chunk(
+        "native final answer",
+        "stop",
+        json!({ "prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6 }),
+    )]));
+    let messages = vec![
+        HarnessMessage::System {
+            content: "NATIVE BRIEF".to_owned(),
+            included: None,
+            message_id: None,
+        },
+        HarnessMessage::User {
+            content: "kickoff".to_owned(),
+            attachments: vec![],
+            included: None,
+            message_id: None,
+        },
+        HarnessMessage::Assistant {
+            content: String::new(),
+            tool_calls: vec![HarnessToolCall {
+                id: "call-native".to_owned(),
+                name: "nativeProbe".to_owned(),
+                arguments: "{\"value\":42}".to_owned(),
+            }],
+            reasoning: None,
+            included: None,
+            reasoning_included: None,
+            message_id: None,
+        },
+        HarnessMessage::Tool {
+            content: "{\"ok\":true,\"data\":{\"answer\":42}}".to_owned(),
+            tool_call_id: "call-native".to_owned(),
+            name: "nativeProbe".to_owned(),
+            attachments: vec![],
+            outcome: None,
+            included: None,
+            message_id: None,
+        },
+        HarnessMessage::User {
+            content: "continue".to_owned(),
+            attachments: vec![],
+            included: None,
+            message_id: None,
+        },
+        HarnessMessage::Assistant {
+            content: "native final answer".to_owned(),
+            tool_calls: vec![],
+            reasoning: None,
+            included: None,
+            reasoning_included: None,
+            message_id: None,
+        },
+    ];
+    let tools = vec![ToolDecl {
+        name: "nativeProbe".to_owned(),
+        description: "Native probe.".to_owned(),
+        parameters: Some(json!({
+            "type":"object",
+            "properties":{"value":{"type":"number"}}
+        })),
+    }];
+
+    let (_result, _events, state) = ask(script, messages, tools, &CancellationToken::new())
+        .await
+        .expect("the native mixed round completes");
+    let captured = state
+        .captured
+        .lock()
+        .expect("the capture lock is uncontended")
+        .clone()
+        .expect("the provider saw the replay");
+
+    assert_eq!(
+        captured.body,
+        json!({
+            "model": "model-of-the-hour",
+            "stream": true,
+            "messages": [
+                {"role":"system","content":"NATIVE BRIEF"},
+                {"role":"user","content":"kickoff"},
+                {
+                    "role":"assistant",
+                    "content":"",
+                    "tool_calls":[{
+                        "id":"call-native",
+                        "type":"function",
+                        "function":{"name":"nativeProbe","arguments":"{\"value\":42}"}
+                    }]
+                },
+                {
+                    "role":"tool",
+                    "tool_call_id":"call-native",
+                    "content":"{\"ok\":true,\"data\":{\"answer\":42}}",
+                    "name":"nativeProbe"
+                },
+                {"role":"user","content":"continue"},
+                {"role":"assistant","content":"native final answer"}
+            ],
+            "tools":[{
+                "type":"function",
+                "function":{
+                    "name":"nativeProbe",
+                    "description":"Native probe.",
+                    "parameters":{"type":"object","properties":{"value":{"type":"number"}}}
+                }
+            }]
+        }),
+        "the call, result name, content, id, later user round, and declaration all survive"
+    );
+}
+
+#[test]
+fn tool_replay_name_uses_only_known_call_correlation() {
+    let assistant = HarnessMessage::Assistant {
+        content: String::new(),
+        tool_calls: vec![HarnessToolCall {
+            id: "call-correlated".to_owned(),
+            name: "nativeProbe".to_owned(),
+            arguments: "{}".to_owned(),
+        }],
+        reasoning: None,
+        included: None,
+        reasoning_included: None,
+        message_id: None,
+    };
+    let correlated = HarnessMessage::Tool {
+        content: "correlated result".to_owned(),
+        tool_call_id: "call-correlated".to_owned(),
+        name: String::new(),
+        attachments: vec![],
+        outcome: None,
+        included: None,
+        message_id: None,
+    };
+    let unknown = HarnessMessage::Tool {
+        content: "unknown result".to_owned(),
+        tool_call_id: "call-unknown".to_owned(),
+        name: String::new(),
+        attachments: vec![],
+        outcome: None,
+        included: None,
+        message_id: None,
+    };
+
+    let wire = transport::wire_messages(&[assistant, correlated, unknown], false)
+        .expect("known and unknown tool rows project");
+    assert_eq!(
+        wire,
+        vec![
+            json!({
+                "role":"assistant",
+                "content":"",
+                "tool_calls":[{
+                    "id":"call-correlated",
+                    "type":"function",
+                    "function":{"name":"nativeProbe","arguments":"{}"}
+                }]
+            }),
+            json!({
+                "role":"tool",
+                "tool_call_id":"call-correlated",
+                "content":"correlated result",
+                "name":"nativeProbe"
+            }),
+            json!({"role":"tool","tool_call_id":"call-unknown","content":"unknown result"}),
+        ],
+        "an exact call id supplies a missing name; an unknown id never gets a synthesized name"
+    );
+}
+
+#[tokio::test]
 async fn custom_headers_merge_over_the_generated_ones() {
     let mut headers = BTreeMap::new();
 
@@ -1091,7 +1263,7 @@ fn an_assistant_turn_echoes_the_reasoning_the_store_projected() {
                     "function": {"name": "read", "arguments": "{\"path\":\"a.txt\"}"},
                 }],
             }),
-            json!({"role": "tool", "tool_call_id": "call-1", "content": "one\ntwo\n"}),
+            json!({"role": "tool", "tool_call_id": "call-1", "content": "one\ntwo\n", "name": "read"}),
         ],
         "a projected thinking block travels back; every other assistant field does not"
     );
@@ -1171,7 +1343,7 @@ fn tool_media_flushes_after_the_block_with_its_provenance() {
     // The stored tool message's own `attachments` never reach a wire field.
     assert_eq!(
         wire[1],
-        json!({"role": "tool", "tool_call_id": "call [1]", "content": "saved"})
+        json!({"role": "tool", "tool_call_id": "call [1]", "content": "saved", "name": "download [Image 1]"})
     );
 }
 

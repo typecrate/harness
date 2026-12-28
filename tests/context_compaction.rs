@@ -34,8 +34,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::{Json, Router, routing::post};
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
+use tokio::task::JoinHandle;
 
 use typecrate_harness::agents::AgentCatalogue;
 use typecrate_harness::config::HarnessRuntimeSettings;
@@ -168,6 +170,7 @@ impl ToolRuntime for NoToolsRuntime {
     fn execute(&self, ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome> {
         Box::pin(async move {
             ToolExecOutcome {
+                result_ok: None,
                 ok: false,
                 content: ctx.name,
                 panels: None,
@@ -269,6 +272,7 @@ fn idle_thread() -> HarnessThreadRecord {
 /// The run identity `turn.after` / `run.*` carry.
 fn run(thread_id: &str) -> RunLifecycle {
     RunLifecycle {
+        turn_id: "turn-1".to_owned(),
         thread_id: Some(thread_id.to_owned()),
         agent: "general".to_owned(),
         depth: 1,
@@ -524,6 +528,7 @@ fn compaction_host(
 
 fn turn_before_payload(estimate: f64) -> Payload {
     Payload::TurnBefore(TurnBeforePayload {
+        turn_id: "turn-1".to_owned(),
         thread_id: THREAD_ID.to_owned(),
         agent: "general".to_owned(),
         iteration: 1,
@@ -1360,6 +1365,28 @@ async fn wait_turn_settled(store: &Store, turn_id: &str) -> String {
     }
 }
 
+async fn callback_json(Json(body): Json<Value>) -> Json<Value> {
+    if body.get("event").and_then(Value::as_str) == Some("turn.before") {
+        Json(json!({"ok":true,"decision":"continue"}))
+    } else {
+        Json(json!({"ok":true}))
+    }
+}
+
+async fn callback_server() -> (String, JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the loopback callback listener");
+    let address = listener.local_addr().expect("the callback address");
+    let app = Router::new()
+        .route("/callback", post(callback_json))
+        .into_make_service();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{address}/callback"), task)
+}
+
 /// A real summarize pass goes through `Store::submit_queued` -> the lane pump -> the session's
 /// installed `ContextCompactionPlugin` -> `turn.before`. Nothing here calls the bus by hand.
 #[tokio::test]
@@ -1389,6 +1416,7 @@ async fn a_real_submit_through_the_run_loop_raises_the_lane_once_and_keeps_it() 
         .submit_queued(
             SESSION_ID,
             SubmitTaskRequest {
+                run_options: None,
                 input: "continue the port".to_owned(),
                 attachments: Vec::new(),
                 references: Vec::new(),
@@ -1480,6 +1508,91 @@ async fn a_real_submit_through_the_run_loop_raises_the_lane_once_and_keeps_it() 
     );
 }
 
+#[tokio::test]
+async fn real_settled_compaction_carries_terminal_options_to_its_continuation() {
+    let (url, server) = callback_server().await;
+    let root = FixtureRoot::new("real-terminal-continuation").with_document(&lane_free_document());
+    let executor = Arc::new(PumpExecutor::new(false));
+    let store = Arc::new(root.open_with(executor));
+    store
+        .update_plugin_settings(PLUGIN_NAME, &context_limit_patch(1000))
+        .expect("the compaction threshold");
+    {
+        let mut inner = store.lock();
+        inner.host_config.remote_callback = Some(typecrate_harness::config::RemoteCallbackConfig {
+            url,
+            token: Some("loopback-secret".to_owned()),
+            timeout_ms: 1_000,
+        });
+    }
+
+    let options = typecrate_harness::contract::RunOptions {
+        run: Some("terminal-compaction".to_owned()),
+        allow_native_controls: false,
+        remote_tools: vec![typecrate_harness::contract::ToolDecl {
+            name: "story_terminal".to_owned(),
+            description: "terminal continuation declaration".to_owned(),
+            parameters: None,
+        }],
+        ..Default::default()
+    };
+    let first = store
+        .submit_queued(
+            SESSION_ID,
+            SubmitTaskRequest {
+                run_options: Some(options.clone()),
+                input: "continue the port".to_owned(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                thread_id: Some(THREAD_ID.to_owned()),
+            },
+        )
+        .await
+        .expect("the real compaction submit");
+    assert_eq!(wait_turn_settled(&store, &first.turn_id).await, "done");
+
+    // The nudge is fire-and-forget. Wait for its REAL queued turn and inspect the durable carrier;
+    // a newest-terminal-row guess would either lose these options or attach another turn's snapshot.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let continuation = loop {
+        let found = {
+            let inner = store.lock();
+            inner.session(SESSION_ID).and_then(|state| {
+                state.turns.values().find_map(|turn| {
+                    (turn.record.id != first.turn_id
+                        && typecrate_harness::run_options::from_turn(&turn.record)
+                            == Some(options.clone()))
+                    .then(|| turn.record.id.clone())
+                })
+            })
+        };
+        if let Some(turn_id) = found {
+            break turn_id;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the idle continuation was not submitted"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    };
+
+    let record = {
+        let inner = store.lock();
+        inner
+            .session(SESSION_ID)
+            .and_then(|state| state.turn(&continuation))
+            .expect("the continuation record")
+            .record
+            .clone()
+    };
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&record),
+        Some(options)
+    );
+    store.begin_shutdown();
+    server.abort();
+}
+
 /// The abandon half of the same production path: a run that fails after the instruction commit
 /// emits `run.failed`, and the plugin's revert runs without any test-driven bus dispatch.
 #[tokio::test]
@@ -1501,6 +1614,7 @@ async fn a_real_submit_whose_run_fails_reverts_the_raise() {
         .submit_queued(
             SESSION_ID,
             SubmitTaskRequest {
+                run_options: None,
                 input: "continue the port".to_owned(),
                 attachments: Vec::new(),
                 references: Vec::new(),
@@ -1586,6 +1700,45 @@ async fn the_session_installer_registers_the_compaction_policy_and_shares_the_se
     assert_eq!(
         root.checkpoint()["sessions"][0]["core"]["threads"][0]["contextLane"],
         json!(3)
+    );
+}
+
+#[tokio::test]
+async fn remote_bridge_installs_after_context_policies_without_chat_preload() {
+    let root = FixtureRoot::new("remote-installer").with_document(&lane_free_document());
+    let store = Arc::new(root.open());
+    {
+        let mut inner = store.lock();
+        inner.host_config.remote_callback = Some(typecrate_harness::config::RemoteCallbackConfig {
+            url: "http://127.0.0.1:9/callback".to_owned(),
+            token: Some("loopback-secret".to_owned()),
+            timeout_ms: 100,
+        });
+    }
+
+    let installed = typecrate_harness::store::plugin_runtime::install_session_plugins(
+        Arc::clone(&store),
+        SESSION_ID,
+    )
+    .expect("remote policies install");
+    assert_eq!(
+        installed.report.names(),
+        [
+            "async-ping",
+            "context-compaction",
+            "context-trimmer",
+            "remote-callback"
+        ]
+    );
+    assert!(
+        !installed
+            .report
+            .names()
+            .contains(&"chat-preload".to_owned())
+    );
+    assert_eq!(
+        installed.report.subscribed("remote-callback"),
+        vec!["turn.before", "turn.after", "tool.after"]
     );
 }
 

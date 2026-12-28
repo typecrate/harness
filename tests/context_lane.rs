@@ -309,6 +309,7 @@ impl ToolRuntime for NoToolsRuntime {
     fn execute(&self, ctx: ToolExecCtx) -> BoxFuture<'static, ToolExecOutcome> {
         Box::pin(async move {
             ToolExecOutcome {
+                result_ok: None,
                 ok: false,
                 content: ctx.name,
                 panels: None,

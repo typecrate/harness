@@ -56,6 +56,7 @@ use crate::plugin::hooks::{
 use crate::plugin::host::{
     HostError, Plugin, PluginHost, PluginHostReport, ResolvedPlugin, SettingsProviderFactory,
 };
+use crate::plugin::remote_callback::RemoteCallbackPlugin;
 use crate::plugin::settings::{MapSettingsProvider, SettingsProvider};
 use crate::plugins::{PluginSettingDescriptor, SettingValue};
 use crate::store::Store;
@@ -191,12 +192,18 @@ impl PluginRuntime for StorePluginRuntime {
         let session_id = self.session_id.clone();
         let thread_id = thread_id.to_owned();
         let input = input.to_owned();
+        // Compaction's continuation is another native turn of the same host run. Carry its immutable
+        // snapshot and correlation rather than dropping the remote bridge at this boundary.
+        let run_options = store
+            .continuation_remote_run(&session_id, &thread_id)
+            .and_then(|context| context.options);
 
         Box::pin(async move {
             store
                 .submit_queued(
                     &session_id,
                     SubmitTaskRequest {
+                        run_options,
                         input: input.clone(),
                         attachments: Vec::new(),
                         references: Vec::new(),
@@ -215,6 +222,36 @@ impl PluginRuntime for StorePluginRuntime {
                 message_id: None,
             })
         })
+    }
+
+    fn current_remote_run(&self, thread_id: &str) -> Option<crate::contract::RemoteRunContext> {
+        self.store.current_remote_run(&self.session_id, thread_id)
+    }
+
+    fn current_remote_run_for_turn(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<crate::contract::RemoteRunContext> {
+        self.store
+            .remote_run_for_turn(&self.session_id, thread_id, turn_id)
+    }
+
+    fn continuation_remote_run(
+        &self,
+        thread_id: &str,
+    ) -> Option<crate::contract::RemoteRunContext> {
+        self.store
+            .continuation_remote_run(&self.session_id, thread_id)
+    }
+
+    fn current_run_cancellation(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        self.store
+            .current_run_cancellation(&self.session_id, thread_id, turn_id)
     }
 }
 
@@ -308,7 +345,7 @@ impl SettingsProvider for StoreSessionSettingsProvider {
         key: &str,
         value: Option<&serde_json::Value>,
     ) -> Result<Option<serde_json::Value>, String> {
-        let reset = value.map_or(true, serde_json::Value::is_null);
+        let reset = value.is_none_or(serde_json::Value::is_null);
         let patch = serde_json::Map::from_iter([(
             key.to_owned(),
             value.cloned().unwrap_or(serde_json::Value::Null),
@@ -1082,6 +1119,7 @@ impl ModelRoundHook for StoreModelRoundHook {
             ));
             let turn_controls: Arc<dyn TurnControls> = controls.clone();
             let payload = Payload::TurnBefore(TurnBeforePayload {
+                turn_id: round.turn_id.clone(),
                 thread_id: round.thread_id.clone(),
                 agent: round.agent.clone(),
                 iteration: round.iteration,
@@ -1238,12 +1276,14 @@ pub fn install_session_plugins(
     // A fresh bus per session: subscriptions die with the session, so a test harness and a live
     // session never inherit each other's hooks.
     let bus = Arc::new(HookBus::new());
+    let remote_callback = store.lock().host_config.remote_callback.clone();
 
     // A native manifest is an explicit plugin axis: its list is the whole set, in sender order,
     // and no discovered built-in is implicitly added. Without a manifest, retain the historical
     // installer and its discovered-built-in/default behavior exactly.
     let report = if let Some(catalogue) = store.config().plugin_catalogue.clone() {
-        let mut plugins: Vec<Box<dyn Plugin>> = Vec::with_capacity(catalogue.len());
+        let mut plugins: Vec<Box<dyn Plugin>> =
+            Vec::with_capacity(catalogue.len() + usize::from(remote_callback.is_some()));
         for metadata in catalogue.iter() {
             let plugin: Box<dyn Plugin> = match metadata.name {
                 "async-ping" => Box::new(AsyncPingPlugin::new()),
@@ -1260,15 +1300,21 @@ pub fn install_session_plugins(
             };
             plugins.push(plugin);
         }
+        // The remote bridge is appended after every manifest policy, hence after compaction and
+        // trimming whenever those policies are selected. It does not alter the manifest itself.
+        if let Some(config) = remote_callback.clone() {
+            plugins.push(Box::new(RemoteCallbackPlugin::new(config)));
+        }
+
         // `ResolvedPlugin` carries the catalogue provenance alongside the sender's exact order.
-        // The historical resolver would otherwise move every discovered built-in ahead of
-        // chat-preload and report all of these manifest-selected entries as host plugins.
+        // The remote plugin is a host extension, never a chat-preload replacement.
         let resolved: Vec<ResolvedPlugin<'_>> = plugins
             .iter()
-            .zip(catalogue.iter())
-            .map(|(plugin, metadata)| ResolvedPlugin {
+            .enumerate()
+            .map(|(index, plugin)| ResolvedPlugin {
                 plugin: plugin.as_ref() as &dyn Plugin,
-                builtin: metadata.name != CHAT_PRELOAD_PLUGIN_NAME,
+                builtin: index < catalogue.len()
+                    && catalogue[index].name != CHAT_PRELOAD_PLUGIN_NAME,
             })
             .collect();
 
@@ -1287,12 +1333,22 @@ pub fn install_session_plugins(
             Arc::clone(&store),
             session_id,
         )));
+        let remote = remote_callback.map(RemoteCallbackPlugin::new);
+        let mut host_plugins: Vec<&dyn Plugin> = Vec::new();
+        // The remote Storyline bridge is deliberately not a chat deployment: do not install the
+        // chat-preload host policy on this path. The no-remote default retains it unchanged.
+        if remote.is_none() {
+            host_plugins.push(&preload);
+        }
+        if let Some(remote) = remote.as_ref() {
+            host_plugins.push(remote);
+        }
 
         PluginHost::run_with_provider_factory(
             &[&ping, &compaction, &trimmer],
-            // chat-preload is a deployment HOST entry, not a discovered built-in. Its descriptor is
-            // still in the catalogue for global/session settings validation and persistence.
-            &[&preload],
+            // chat-preload keeps its historical host position; the remote Critic bridge follows
+            // compaction and trimming without installing or modifying chat-preload itself.
+            &host_plugins,
             &bus,
             settings,
             reporter,

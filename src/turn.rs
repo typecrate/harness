@@ -128,14 +128,35 @@ pub const PRIMARY_AGENT: &str = "primary";
 const SETTLE_WINDOW_PASSES: u32 = 256;
 
 /// The turn executor the store holds behind `Arc<dyn TurnExecutor>`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AgentExecutor;
+#[derive(Clone, Copy, Debug)]
+pub struct AgentExecutor {
+    max_retries: u32,
+    retry_delay_ms: u64,
+}
+
+impl Default for AgentExecutor {
+    fn default() -> Self {
+        Self {
+            max_retries: MAX_RETRIES as u32,
+            retry_delay_ms: RETRY_BASE_DELAY_MS,
+        }
+    }
+}
 
 impl AgentExecutor {
-    /// A shared executor, the shape `Store::open` wants.
+    /// A shared executor with the historical 10 retries / 1000 ms defaults.
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self)
+        Arc::new(Self::default())
+    }
+
+    /// Builds the production executor from the already-parsed server retry settings.
+    #[must_use]
+    pub fn with_retry_policy(max_retries: u32, retry_delay_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            max_retries,
+            retry_delay_ms,
+        })
     }
 }
 
@@ -143,7 +164,11 @@ impl TurnExecutor for AgentExecutor {
     /// Runs one turn to its terminal outcome, emitting every progress event through
     /// [`TurnInput::emit`] as it happens.
     fn run(&self, input: TurnInput) -> BoxFuture<'static, TurnOutcome> {
-        Box::pin(run_turn(input))
+        Box::pin(run_turn(
+            input,
+            u64::from(self.max_retries),
+            self.retry_delay_ms,
+        ))
     }
 
     fn supports_model_round_hooks(&self) -> bool {
@@ -179,6 +204,26 @@ enum DeliveryKind {
     /// foreign `toolCancel` address); the pre-existing inline parse-error path keeps the
     /// `Result(ok: false)` shape its pins were written against.
     Rejected(String),
+}
+
+/// The completed error payload of a delivery, if it has one. A cancellation-only delivery has no
+/// such payload and therefore remains a genuine cancellation. Empty error strings do not count as
+/// completed failures; every other error text—including host and transport/policy wording—does.
+fn completed_error_message(kind: &DeliveryKind) -> Option<String> {
+    match kind {
+        DeliveryKind::Result(outcome) => {
+            outcome.error.clone().filter(|message| !message.is_empty())
+        }
+        // A launch aborted before its body started is the scheduler's genuine cancellation marker,
+        // not a completed tool error. Do not let its stand-in sentence become a run failure.
+        DeliveryKind::Failed(message) if message == &crate::scheduler::TaskAborted.to_string() => {
+            None
+        }
+        DeliveryKind::Failed(message) | DeliveryKind::Rejected(message) => {
+            (!message.is_empty()).then(|| message.clone())
+        }
+        DeliveryKind::Cancelled => None,
+    }
 }
 
 /// The failure text of a failed delivery: the stored payload when it is a `String`, the
@@ -308,6 +353,8 @@ struct Run<'a> {
     /// frames report.
     last_attempt: u64,
     max_attempts: u64,
+    /// Configured base delay for the doubling provider retry sequence.
+    retry_delay_ms: u64,
     /// Text streamed in a later turn is appended after the prompt, never merged with it.
     iteration: u64,
     /// EVERY steer text this run drained from its channel, in arrival order, whether or not the
@@ -321,6 +368,9 @@ struct Run<'a> {
     /// simply cleared (`run.steering = []`, `harness.ts:12953-12961`). A successful run's list is
     /// dropped with the run.
     delivered: Vec<String>,
+    /// Parallel immutable snapshots for steering side-carrier entries. They are restored only when
+    /// a failed run hands the same guidance back to the next turn.
+    delivered_options: Vec<Option<crate::contract::RunOptions>>,
     /// The scheduler SCOPE of this run: the turn id, rendered. Turn ids are unique, which
     /// is the whole job TS's monotonic `runSequence` counter did (`scheduler.ts:42-44`
     /// leaves the naming to the integrator; this is this wave's answer).
@@ -502,16 +552,17 @@ impl Run<'_> {
     /// Emits the committed assistant boundary at the executor's own model round. The pump still
     /// owns this event for custom executors, but AgentExecutor must emit it here so every tool
     /// round is reported before the next request and before terminal settlement.
-    async fn emit_turn_after(&self, message: &HarnessMessage) {
+    async fn emit_turn_after(&mut self, message: &HarnessMessage) -> Result<(), Failure> {
         let Some(bus) = self.input.plugin_bus.clone() else {
-            return;
+            return Ok(());
         };
 
         if !bus.has(LifecycleEvent::TurnAfter) {
-            return;
+            return Ok(());
         }
 
         let run = RunLifecycle {
+            turn_id: self.input.turn_id.clone(),
             thread_id: (!self.input.thread_id.is_empty()).then(|| self.input.thread_id.clone()),
             agent: self.agent_name.clone(),
             // The store's lifecycle payload is one-based even though the executor's internal
@@ -520,14 +571,27 @@ impl Run<'_> {
             input: self.input.prompt.clone(),
         };
 
-        bus.emit(
-            LifecycleEvent::TurnAfter,
-            Payload::TurnAfter(TurnAfterPayload {
-                run,
-                message: message.clone(),
-            }),
-        )
-        .await;
+        let contribution = bus
+            .emit(
+                LifecycleEvent::TurnAfter,
+                Payload::TurnAfter(TurnAfterPayload {
+                    run,
+                    message: message.clone(),
+                }),
+            )
+            .await;
+
+        if let Some(message) = contribution.error {
+            // The assistant message has already committed; a Critic transport/policy failure is
+            // an API error, not a reason to roll that committed answer back.
+            self.preserve_history_on_stop = true;
+            return Err(Failure {
+                message,
+                cancelled: false,
+                stop_reason: Some("remote-callback"),
+            });
+        }
+        Ok(())
     }
 
     /// Folds one provider report into the running tally.
@@ -544,9 +608,12 @@ impl Run<'_> {
     /// (`HarnessRunLifecycleContext`, `types:4339-4346`).
     fn lifecycle(&self) -> RunLifecycle {
         RunLifecycle {
+            turn_id: self.input.turn_id.clone(),
             thread_id: (!self.input.thread_id.is_empty()).then(|| self.input.thread_id.clone()),
-            agent: PRIMARY_AGENT.to_owned(),
-            depth: 0,
+            agent: self.agent_name.clone(),
+            // Lifecycle depth is one-based for Critic and other host policies; Run::depth is the
+            // zero-based nesting counter used by delegation guards.
+            depth: u64::from(self.depth) + 1,
             input: self.input.prompt.clone(),
         }
     }
@@ -581,7 +648,16 @@ impl Run<'_> {
 }
 
 /// One turn, start to finish.
-async fn run_turn(mut input: TurnInput) -> TurnOutcome {
+async fn run_turn(mut input: TurnInput, max_retries: u64, retry_delay_ms: u64) -> TurnOutcome {
+    // The decorator is per run: its declaration snapshot and correlation cannot leak into another
+    // session or be changed by the session's live CreatedTool registry. Store-created custom
+    // executors are decorated by the pump before this boundary; bare executor tests use this path too.
+    input.tool_runtime = crate::remote_callback::decorate_runtime(
+        input.tool_runtime.clone(),
+        input.remote_callback.clone(),
+        input.run_options.clone(),
+    );
+
     // Everything the run reads after it takes the mutable borrow of its input is taken OUT
     // first: the steering receiver inside `TurnInput` has to be drained, and a `&mut` field
     // cannot coexist with the shared reads below.
@@ -663,9 +739,11 @@ async fn run_turn(mut input: TurnInput) -> TurnOutcome {
         token_anchor: None,
         pending_request_chars: 0.0,
         last_attempt: 1,
-        max_attempts: MAX_RETRIES + 1,
+        max_attempts: max_retries.saturating_add(1),
+        retry_delay_ms,
         iteration: 0,
         delivered: Vec::new(),
+        delivered_options: Vec::new(),
         scope,
         agent_key,
         notify,
@@ -868,7 +946,10 @@ async fn run_turn(mut input: TurnInput) -> TurnOutcome {
     if let Err(failure) = &outcome
         && let Some(ledger) = run.input.agent_ledger.as_ref()
     {
-        ledger.note_stop(&run.input.thread_id, failure.stop_reason);
+        ledger.note_stop(
+            &run.input.thread_id,
+            failure_stop_reason_for_ledger(failure.stop_reason),
+        );
     }
 
     // The run is settled: it no longer parks, so the wake registry stops naming it. A
@@ -923,6 +1004,9 @@ async fn run_turn(mut input: TurnInput) -> TurnOutcome {
                     unused_steering: std::mem::take(&mut run.delivered),
                 }
             } else {
+                // The store will requeue `unused_steering`; put each option-bearing text back on
+                // the same FIFO side carrier so the next run cannot lose its remote snapshot.
+                run.restore_steering_options();
                 run.emit(HarnessEvent::Error {
                     agent: PRIMARY_AGENT.to_owned(),
                     error: HarnessErrorInfo {
@@ -935,6 +1019,7 @@ async fn run_turn(mut input: TurnInput) -> TurnOutcome {
                     usage: run.usage,
                     error: Some(failure.message),
                     cancelled: false,
+                    stop_reason: failure_stop_reason_for_outcome(failure.stop_reason),
                     messages: if run.preserve_history_on_stop {
                         // A stop decision is not a provider rollback: the accepted user prompt and
                         // explicit canonical writes have already landed in this run history.
@@ -942,7 +1027,6 @@ async fn run_turn(mut input: TurnInput) -> TurnOutcome {
                     } else {
                         run.original.clone()
                     },
-                    stop_reason: None,
                     // R5 preservation, HERE ONLY: every steer this run drained is rolled back with the
                     // transcript, so it goes back to the store in arrival order. TypeScript inverted
                     // this on 2026-11-15 (issue 0036): the tail is retained, the drained text
@@ -967,6 +1051,21 @@ struct Failure {
     /// paused -> `plugin-parked`, otherwise `caller-released`, mirroring
     /// `classifyRunStopReason`'s status legs, `harness.ts:9440-9460`).
     stop_reason: Option<&'static str>,
+}
+
+/// Callback failures use an internal sentinel so the legacy `TurnOutcome.stop_reason: None`
+/// behavior for provider/tool-cap failures remains unchanged while callback errors still expose
+/// the native `api-error` cause to the store.
+fn failure_stop_reason_for_ledger(reason: Option<&'static str>) -> Option<&'static str> {
+    if reason == Some("remote-callback") {
+        Some("api-error")
+    } else {
+        reason
+    }
+}
+
+fn failure_stop_reason_for_outcome(reason: Option<&'static str>) -> Option<String> {
+    (reason == Some("remote-callback")).then(|| "api-error".to_owned())
 }
 
 /// W8 vocabulary: the provider-leg classification of a terminal provider death, the three legs
@@ -1000,7 +1099,7 @@ impl Run<'_> {
             // Deliveries that landed before this turn are committed here; the reset AFTER
             // the drain keeps a real outcome visible to `changedDuringRequest`
             // (`harness.ts:18020-18024`).
-            self.drain_deliveries().await;
+            self.drain_deliveries().await?;
             self.dirty = false;
 
             // ABORT BOUNDARY (`harness.ts:12587`): no new model request and no tool
@@ -1113,6 +1212,7 @@ impl Run<'_> {
                         project_request_messages(history, &system_instruction, &pending)
                     });
                 let round = ModelRound {
+                    turn_id: self.input.turn_id.clone(),
                     thread_id: self.input.thread_id.clone(),
                     agent: self.agent_name.clone(),
                     actor_key: self.agent_key.clone(),
@@ -1146,6 +1246,15 @@ impl Run<'_> {
                 }
 
                 round_messages = outcome.request_transcript;
+
+                if let Some(message) = outcome.contribution.error {
+                    self.preserve_history_on_stop = true;
+                    return Err(Failure {
+                        message,
+                        cancelled: false,
+                        stop_reason: Some("remote-callback"),
+                    });
+                }
 
                 if let Some(TurnDecision::Stop { reason }) = outcome.contribution.decision {
                     self.preserve_history_on_stop = true;
@@ -1203,7 +1312,7 @@ impl Run<'_> {
 
             // P1-A (`harness.ts:18033-18040`): a completion may have landed WHILE this
             // request was in flight; drain before deciding anything is final.
-            self.drain_deliveries().await;
+            self.drain_deliveries().await?;
 
             let changed_during_request = self.dirty;
 
@@ -1211,7 +1320,7 @@ impl Run<'_> {
 
             // The assistant is canonical now. Report `turn.after` at this exact commit, before a
             // tool-free answer is parked/continued or a tool round launches the next request.
-            self.emit_turn_after(&assistant).await;
+            self.emit_turn_after(&assistant).await?;
 
             if response.tool_calls.is_empty() {
                 // A tool-free turn that OWNS pending work is paused, not finished
@@ -1258,7 +1367,7 @@ impl Run<'_> {
 
                 // Final guard (`harness.ts:18213-18221`): a delivery that raced this
                 // check re-dirties the run and gets its own turn.
-                self.drain_deliveries().await;
+                self.drain_deliveries().await?;
 
                 if self.dirty {
                     self.emit_commit();
@@ -1381,12 +1490,37 @@ impl Run<'_> {
 
         while let Ok(text) = receiver.try_recv() {
             if !text.trim().is_empty() {
+                let options = crate::run_options::take_steer_options(
+                    &self.input.session_id,
+                    &self.input.thread_id,
+                    &text,
+                );
+                if let Some(options) = options.as_ref() {
+                    // The latest option-bearing steer governs the next model/tool projection; an
+                    // ordinary steer leaves the prior carrier intact.
+                    self.input.run_options = Some(options.clone());
+                }
+                self.delivered_options.push(options);
                 self.delivered.push(text.clone());
                 guidance.push(text);
             }
         }
 
         guidance
+    }
+
+    /// Restores side-carried snapshots when a failed run returns its drained guidance to the store.
+    /// Optionless entries are restored too: they are part of the same FIFO and must not let a later
+    /// identical option-bearing steer become the snapshot for both texts.
+    fn restore_steering_options(&self) {
+        for (text, options) in self.delivered.iter().zip(&self.delivered_options) {
+            crate::run_options::register_steer(
+                &self.input.session_id,
+                &self.input.thread_id,
+                text,
+                options.as_ref(),
+            );
+        }
     }
 
     /// The bounded yield-drain after a round (`settleWindow`, `harness.ts:17433-17438`):
@@ -1417,7 +1551,7 @@ impl Run<'_> {
         &mut self,
         round_messages: Option<Vec<HarnessMessage>>,
     ) -> Result<StreamedResponse, (String, Option<&'static str>)> {
-        let max_attempts = MAX_RETRIES + 1;
+        let max_attempts = self.max_attempts;
         let mut attempt = 0u64;
 
         loop {
@@ -1521,8 +1655,9 @@ impl Run<'_> {
                     }
 
                     // `baseDelayMs * 2^(attempt-1)`: 1s, 2s, 4s ... 512s.
-                    let delay_ms =
-                        RETRY_BASE_DELAY_MS.saturating_mul(1_u64 << (attempt - 1).min(20));
+                    let delay_ms = self
+                        .retry_delay_ms
+                        .saturating_mul(1_u64 << (attempt - 1).min(20));
 
                     // The event precedes the wait, so a UI can show the backoff while it
                     // happens (`agent.ts:651-662`). The frame is also the run's
@@ -1588,30 +1723,37 @@ impl Run<'_> {
     /// The fallback is the turn's seeded list, and it exists for the bare executor tests that have no
     /// session port at all: a real store always supplies [`TurnInput::tool_ledger`].
     fn current_declarations(&self) -> Vec<ToolDecl> {
-        let declarations = self
+        let native = self
             .input
             .tool_ledger
             .as_ref()
             .map_or_else(|| self.input.tools.clone(), |ledger| ledger.declarations());
 
-        // THE CHILD SCOPE FILTER (W7, `harness.ts:4723-4735`'s declaration-side `isToolInScope`):
-        // a delegated child is OFFERED only its allowlist (plus `toolRequest`, the escape hatch),
-        // so a name outside the scope never reaches the model — the launch gate above is the
-        // second half of the same rule.
-        match self
+        // Use the same collision projection as RemoteToolRuntime. The live ledger remains the
+        // native source; the immutable remote snapshot replaces ordinary collisions by name.
+        let declarations = match self.input.run_options.as_ref() {
+            Some(options) => crate::remote_callback::project_declarations(native, options),
+            None => native,
+        };
+
+        // THE CHILD SCOPE FILTER (W7): native control-plane doors survive a delegated child's
+        // remote allowlist just as they do in the host snapshot. `toolRequest` remains the escape
+        // hatch, while every other out-of-scope name is withheld before the provider request.
+        let child_scope = self
             .input
             .run_seed
             .as_ref()
-            .and_then(|seed| seed.tool_scope.as_ref())
-        {
-            Some(scope) => declarations
-                .into_iter()
-                .filter(|decl| {
-                    decl.name == "toolRequest" || scope.iter().any(|name| name == &decl.name)
+            .and_then(|seed| seed.tool_scope.as_ref());
+        declarations
+            .into_iter()
+            .filter(|declaration| {
+                child_scope.is_none_or(|scope| {
+                    declaration.name == "toolRequest"
+                        || crate::contract::RunOptions::is_native_control(&declaration.name)
+                        || scope.iter().any(|name| name == &declaration.name)
                 })
-                .collect(),
-            None => declarations,
-        }
+            })
+            .collect()
     }
 
     /// THE LAUNCH ROUND (W5b-i): the id guard, then one launch per call in the model's
@@ -1719,6 +1861,7 @@ impl Run<'_> {
                     let delivery = Delivery {
                         call: harness_call.clone(),
                         kind: DeliveryKind::Result(Box::new(crate::ports::ToolExecOutcome {
+                            result_ok: None,
                             ok: false,
                             content: message.clone(),
                             panels: None,
@@ -1730,7 +1873,7 @@ impl Run<'_> {
                         duration_ms: 0,
                     };
 
-                    self.settle_delivery(delivery).await;
+                    self.settle_delivery(delivery).await?;
                     continue;
                 }
             };
@@ -1747,6 +1890,7 @@ impl Run<'_> {
                 .as_ref()
                 .and_then(|seed| seed.tool_scope.as_ref())
                 && call.name != "toolRequest"
+                && !crate::contract::RunOptions::is_native_control(&call.name)
                 && !scope.iter().any(|name| name == &call.name)
             {
                 let allowed = if scope.is_empty() {
@@ -1763,6 +1907,7 @@ impl Run<'_> {
                 let delivery = Delivery {
                     call: harness_call.clone(),
                     kind: DeliveryKind::Result(Box::new(crate::ports::ToolExecOutcome {
+                        result_ok: None,
                         ok: false,
                         content: message.clone(),
                         panels: None,
@@ -1774,7 +1919,33 @@ impl Run<'_> {
                     duration_ms: 0,
                 };
 
-                self.settle_delivery(delivery).await;
+                self.settle_delivery(delivery).await?;
+                continue;
+            }
+
+            // THE HOST RUN-SCOPE GATE: applies to declared and guessed calls alike. The remote
+            // decorator repeats this check for direct/manual execution, so a guessed name cannot
+            // bypass scope or toolRequest suppression by falling through to the native registry.
+            if let Some(options) = self.input.run_options.as_ref()
+                && !options.allows(&call.name)
+            {
+                let message = options.scope_refusal(&call.name);
+                let delivery = Delivery {
+                    call: harness_call.clone(),
+                    kind: DeliveryKind::Result(Box::new(crate::ports::ToolExecOutcome {
+                        ok: false,
+                        content: message.clone(),
+                        panels: None,
+                        media: None,
+                        attachments: Vec::new(),
+                        error: Some(message),
+                        duration_ms: 0,
+                        result_ok: None,
+                    })),
+                    duration_ms: 0,
+                };
+
+                self.settle_delivery(delivery).await?;
                 continue;
             }
 
@@ -1789,7 +1960,7 @@ impl Run<'_> {
             // and a malformed payload answers with the parse error inline exactly as the
             // pre-existing path above does).
             if call.name == crate::tools::TOOL_CANCEL_NAME {
-                self.answer_tool_cancel(&harness_call, &parsed).await;
+                self.answer_tool_cancel(&harness_call, &parsed).await?;
                 continue;
             }
 
@@ -1872,6 +2043,7 @@ impl Run<'_> {
             // The run's scheduler scope: the `delegate` door keys its call trace by
             // `(run_scope, call_id)` — the pair the child's ledger row stamps as.
             let run_scope = self.scope.clone();
+            let run_options = self.input.run_options.clone();
             // The run's depth, read OUT so the `'static` schedule closure captures a u32 and
             // not a borrow of the run.
             let depth = self.depth;
@@ -1936,6 +2108,7 @@ impl Run<'_> {
                     let agent_runs = agent_runs.clone();
                     let delegation = delegation.clone();
                     let run_scope = run_scope.clone();
+                    let run_options = run_options.clone();
                     let arguments = parsed.clone();
                     let name = call_name.clone();
                     let call_id = call_id_owned.clone();
@@ -1967,6 +2140,7 @@ impl Run<'_> {
                                 agent_runs,
                                 delegation,
                                 run_scope,
+                                run_options,
                             })
                             .await;
 
@@ -2124,7 +2298,11 @@ impl Run<'_> {
     ///     `{cancelled, callId, name, alreadySettled: true}`.
     ///   * UNKNOWN/FOREIGN (no task under this scope AND no history record — a run can
     ///     never cancel a sibling's work) → the reference's exact refusal sentence.
-    async fn answer_tool_cancel(&mut self, call: &HarnessToolCall, arguments: &Value) {
+    async fn answer_tool_cancel(
+        &mut self,
+        call: &HarnessToolCall,
+        arguments: &Value,
+    ) -> Result<(), Failure> {
         if !self
             .input
             .tool_runtime
@@ -2136,9 +2314,9 @@ impl Run<'_> {
                     crate::tools::TOOL_CANCEL_NAME,
                 )),
             )
-            .await;
+            .await?;
 
-            return;
+            return Ok(());
         }
 
         if let Some(reason) = self
@@ -2148,9 +2326,9 @@ impl Run<'_> {
             .and_then(|discovery| discovery.call_refusal(crate::tools::TOOL_CANCEL_NAME))
         {
             self.settle_inline(call, DeliveryKind::Rejected(reason))
-                .await;
+                .await?;
 
-            return;
+            return Ok(());
         }
 
         // The single-property unwrap (`toolParameterKey`'s rule): the bare string IS the
@@ -2257,9 +2435,9 @@ impl Run<'_> {
                 call,
                 DeliveryKind::Result(Box::new(completed_control_outcome(receipt))),
             )
-            .await;
+            .await?;
 
-            return;
+            return Ok(());
         }
 
         // No pending task under this run's scope: the canonical record of a SETTLED call
@@ -2294,7 +2472,7 @@ impl Run<'_> {
                     call,
                     DeliveryKind::Result(Box::new(completed_control_outcome(receipt))),
                 )
-                .await;
+                .await?;
             }
             None => {
                 // The foreign/unknown refusal, the reference's sentence verbatim
@@ -2308,9 +2486,10 @@ impl Run<'_> {
                          reported."
                     )),
                 )
-                .await;
+                .await?;
             }
         }
+        Ok(())
     }
 
     /// THE `threadFork` CONTROL DISPATCH (W7b, `launchThreadFork`'s port — `harness.ts:14552`
@@ -2349,7 +2528,7 @@ impl Run<'_> {
                     crate::tools::thread_fork::THREAD_FORK_NAME,
                 )),
             )
-            .await;
+            .await?;
 
             return Ok(());
         }
@@ -2358,7 +2537,7 @@ impl Run<'_> {
             discovery.call_refusal(crate::tools::thread_fork::THREAD_FORK_NAME)
         }) {
             self.settle_inline(call, DeliveryKind::Rejected(reason))
-                .await;
+                .await?;
 
             return Ok(());
         }
@@ -2375,14 +2554,14 @@ impl Run<'_> {
                     call.name
                 )),
             )
-            .await;
+            .await?;
 
             return Ok(());
         };
 
         if let Err(message) = crate::tools::validate::against_entry(entry, arguments) {
             self.settle_inline(call, DeliveryKind::Rejected(message))
-                .await;
+                .await?;
 
             return Ok(());
         }
@@ -2396,7 +2575,7 @@ impl Run<'_> {
                 call,
                 DeliveryKind::Rejected("threadFork requires a non-empty input task.".to_owned()),
             )
-            .await;
+            .await?;
 
             return Ok(());
         }
@@ -2421,7 +2600,7 @@ impl Run<'_> {
                     std::time::Instant::now(),
                 ))),
             )
-            .await;
+            .await?;
 
             return Ok(());
         };
@@ -2452,11 +2631,14 @@ impl Run<'_> {
         };
 
         // THE CREATION LEG: every refusal here is `failBranchTool`'s rejected shape.
-        let handle = match host.begin_branch(request).await {
+        let handle = match host
+            .begin_branch_with_options(request, self.input.run_options.clone())
+            .await
+        {
             Ok(handle) => handle,
             Err(message) => {
                 self.settle_inline(call, DeliveryKind::Rejected(message))
-                    .await;
+                    .await?;
 
                 return Ok(());
             }
@@ -2587,13 +2769,17 @@ impl Run<'_> {
     /// ordinary commit path — the transcript insert at the call-order slot, the
     /// `tool_result` frame with the board AFTER the answer, the `tool.after` hook, the
     /// drained check and the dirty flag.
-    async fn settle_inline(&mut self, call: &HarnessToolCall, kind: DeliveryKind) {
+    async fn settle_inline(
+        &mut self,
+        call: &HarnessToolCall,
+        kind: DeliveryKind,
+    ) -> Result<(), Failure> {
         self.settle_delivery(Delivery {
             call: call.clone(),
             kind,
             duration_ms: 0,
         })
-        .await;
+        .await
     }
 
     /// Issue 0019's RECORD DOOR: probe the child record — ONLY a call that started a child
@@ -2761,16 +2947,17 @@ impl Run<'_> {
 
     /// Commits one delivery into the transcript and the event stream (`deliverTask`'s
     /// body, `harness.ts:12517-12872` projected onto this crate's shapes).
-    async fn settle_delivery(&mut self, delivery: Delivery) {
-        // The aborted/inactive door (`harness.ts:12537-12567`): a cancelled run discards
-        // late results — and issue 0019's door 1 records the DEBT where the result used to
-        // die: the caller was promised an account of the child, and the rolled-back
-        // transcript cannot see the message. The register pays it at the conversation's
-        // next turn head.
-        if self.input.signal.is_cancelled() {
+    async fn settle_delivery(&mut self, delivery: Delivery) -> Result<(), Failure> {
+        // A completed non-empty error is data that must survive a concurrent abort. Inspect it
+        // BEFORE the aborted/inactive door: otherwise a late host `{error:"remote refused"}`, a
+        // transport failure, or a policy failure disappears into the expected cancellation. Only
+        // deliveries with no completed error take the historical discard/debt path.
+        let completed_error = completed_error_message(&delivery.kind);
+        if self.input.signal.is_cancelled() && completed_error.is_none() {
+            // The aborted/inactive door (`harness.ts:12537-12567`): a cancelled run discards late
+            // results — and issue 0019's door 1 records the DEBT where the result used to die.
             self.record_owed_delivery(&delivery.call);
-
-            return;
+            return Ok(());
         }
 
         // The `settled` half of the tally (W6): this delivery's outcome is being PROCESSED
@@ -2778,12 +2965,18 @@ impl Run<'_> {
         // guard above returned) never counts.
         self.tool_settled = self.tool_settled.saturating_add(1);
 
+        let mut result_ok = None;
         let (content, outcome_kind, duration_ms, attachments, panels, media) = match delivery.kind {
             DeliveryKind::Result(outcome) => {
+                result_ok = outcome.result_ok;
                 let cancelled = self.input.signal.is_cancelled();
-                let kind = if outcome.ok {
+                // Failure precedence is structural, not a string-prefix special case. Any completed
+                // non-empty error stays FAILED when the run token is cancelled at the same instant;
+                // only a genuinely cancelled delivery (or an errorless failed result) becomes
+                // HarnessToolOutcome::Cancelled.
+                let kind = if outcome.ok && completed_error.is_none() {
                     HarnessToolOutcome::Completed
-                } else if cancelled {
+                } else if cancelled && completed_error.is_none() {
                     HarnessToolOutcome::Cancelled
                 } else {
                     HarnessToolOutcome::Failed
@@ -2940,7 +3133,7 @@ impl Run<'_> {
         if let Some(bus) = self.input.plugin_bus.as_ref()
             && bus.has(LifecycleEvent::ToolAfter)
         {
-            let _ = bus
+            let contribution = bus
                 .emit(
                     LifecycleEvent::ToolAfter,
                     Payload::ToolAfter(ToolAfterPayload {
@@ -2951,9 +3144,21 @@ impl Run<'_> {
                         is_error,
                         outcome: outcome_kind,
                         duration_ms: duration_ms.unwrap_or(0),
+                        result_ok,
                     }),
                 )
                 .await;
+
+            if let Some(message) = contribution.error {
+                // The tool result is already in the transcript; preserve that committed round
+                // while reporting the remote acknowledgement as a non-cancelled API failure.
+                self.preserve_history_on_stop = true;
+                return Err(Failure {
+                    message,
+                    cancelled: false,
+                    stop_reason: Some("remote-callback"),
+                });
+            }
         }
 
         // `async.drained` fires on the transition where THIS agent's board became empty,
@@ -2964,15 +3169,32 @@ impl Run<'_> {
         }
 
         self.dirty = true;
+
+        // The tool result and any already committed assistant history are now in `self.history`.
+        // Preserve that round and return a NON-CANCELLED failure when cancellation raced a completed
+        // error. Without this exit the next loop-head abort check would erase the error and roll the
+        // history back as an ordinary cancellation.
+        if self.input.signal.is_cancelled()
+            && let Some(message) = completed_error
+        {
+            self.preserve_history_on_stop = true;
+            return Err(Failure {
+                message,
+                cancelled: false,
+                stop_reason: Some("remote-callback"),
+            });
+        }
+        Ok(())
     }
 
     /// Drains the delivery channel and commits every settlement (`drainMailbox`'s
     /// coalescing rule: what landed before this turn is ALL of it, so simultaneous
     /// completions cost one turn).
-    async fn drain_deliveries(&mut self) {
+    async fn drain_deliveries(&mut self) -> Result<(), Failure> {
         while let Ok(delivery) = self.deliveries.try_recv() {
-            self.settle_delivery(delivery).await;
+            self.settle_delivery(delivery).await?;
         }
+        Ok(())
     }
 
     /// The `async.drained` announcement, `has`-guarded.
@@ -3556,6 +3778,7 @@ pub fn outcome_document(outcome: &TurnOutcome) -> Value {
 /// rides a control.
 fn completed_control_outcome(receipt: Value) -> crate::ports::ToolExecOutcome {
     crate::ports::ToolExecOutcome {
+        result_ok: None,
         ok: true,
         content: receipt.to_string(),
         panels: None,

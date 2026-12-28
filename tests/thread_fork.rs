@@ -378,6 +378,7 @@ impl Fixture {
             .submit_queued(
                 id,
                 SubmitTaskRequest {
+                    run_options: None,
                     input: prompt.to_owned(),
                     attachments: Vec::new(),
                     references: Vec::new(),
@@ -396,6 +397,7 @@ impl Fixture {
             .submit_task(
                 id,
                 SubmitTaskRequest {
+                    run_options: None,
                     input: prompt.to_owned(),
                     attachments: Vec::new(),
                     references: Vec::new(),
@@ -696,6 +698,68 @@ const SELF_CALL_PLACEHOLDER: &str = "This is the call that started the branch no
 // ---------------------------------------------------------------------------
 // THE CLONE + THE DETACHED LAUNCH + THE ENVELOPE
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_fork_branch_turn_carries_the_parent_run_options() {
+    let _serial = FORK_SERIAL.lock().await;
+    let (base, provider) = provider(vec![
+        (
+            "parent-prompt",
+            vec![
+                tool_turn("call-1", "threadFork", "{\"input\":\"branch task\"}"),
+                answered("waiting"),
+                answered("done"),
+            ],
+        ),
+        ("branch task", vec![answered("branch-answer")]),
+    ])
+    .await;
+    let fixture = Fixture::new("fork-options", base, provider).await;
+    let id = fixture.session("instruct").await;
+    let options = typecrate_harness::contract::RunOptions {
+        run: Some("run-fork-parent".to_owned()),
+        lease: Some("lease-fork-parent".to_owned()),
+        remote_tools: vec![typecrate_harness::contract::ToolDecl {
+            name: "story_tool".to_owned(),
+            description: "remote branch tool".to_owned(),
+            parameters: None,
+        }],
+        ..Default::default()
+    };
+    let receipt = fixture
+        .store
+        .submit_queued(
+            &id,
+            SubmitTaskRequest {
+                run_options: Some(options.clone()),
+                input: "parent-prompt".to_owned(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                thread_id: None,
+            },
+        )
+        .await
+        .expect("the parent submit");
+    fixture
+        .wait_turn(&id, &receipt.turn_id, SessionTurnStatus::Done)
+        .await;
+
+    let branch = {
+        let inner = fixture.store.lock();
+        let state = inner.session(&id).expect("the session");
+        state
+            .turns
+            .values()
+            .find(|turn| turn.record.prompt == "branch task")
+            .expect("the fork branch turn")
+            .record
+            .clone()
+    };
+    assert_eq!(
+        typecrate_harness::run_options::from_turn(&branch),
+        Some(options)
+    );
+}
 
 #[tokio::test]
 async fn the_fork_clones_the_committed_transcript_and_delivers_the_envelope_detached() {

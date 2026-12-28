@@ -27,23 +27,20 @@
 //! THE ENGINE'S OWN SEAMS
 //! ---------------------
 //! The TS engine injects its clock and id source for tests (`KnowledgeEngineOptions`). The Rust
-//! port injects the CLOCK ([`KnowledgeEngine::with_clock`]); ids are always `uuid` v4, pinned by
-//! shape rather than injected (the crate's `uuid` dependency mints the same shape
-//! `randomUUID()` does, and every consumer reads ids out of a result rather than pre-seeding
-//! them). THE OWNER CARRY IS NOT PORTED: TS stamps `KnowledgeArticle.harness` from the host's
-//! `knowledgeOwner` (`ToolContext.harness.knowledgeOwner`, `knowledge.ts:1362-1402`); this crate's
-//! `ToolExecCtx` carries no harness identity, so every article this build writes is UNOWNED — the
-//! strict reader still accepts the optional `harness` key for wire parity with TS-written files.
+//! port injects the CLOCK ([`KnowledgeEngine::with_clock`]); omitted ids are minted as uuid v4, while
+//! direct callers may pin stable article/paragraph uuids. `ToolExecCtx.run_options.knowledge_owner`
+//! stamps `KnowledgeArticle.harness` on native tool creates; direct REST calls use the same trusted
+//! owner through `context.owner`. Modification clones the article, so id + original owner survive
+//! every edit and the strict reader accepts the optional `harness` key.
 //!
 //! STATED DEVIATIONS (all recorded in `knowledge.md`'s W10 section)
 //! ----------------------------------------------------------------
 //! * The TS file layer's INTERVAL GATE, trailing timer, digest+witness incremental skip, repair
-//!   pass (`due`/adoption/diagnostics events) and `flush`/`dispose` barrier are not ported: the
-//!   default window is ZERO (`HARNESS_KNOWLEDGE_INTERVAL_MS = 0`), so the Rust base commits every
-//!   mutation SYNCHRONOUSLY inside the call that made it — the same "durable before the next
-//!   call" property, without a timer a server crate does not own. A failed commit is REPORTED
-//!   (diagnostics) and the pending set is carried to the next pass, exactly like the TS write
-//!   policy; the engine state is never lost.
+//!   pass (`due`/adoption/diagnostics events) has no interval timer: the default window is ZERO
+//!   (`HARNESS_KNOWLEDGE_INTERVAL_MS = 0`), so the Rust base commits every mutation SYNCHRONOUSLY
+//!   inside the call that made it. A failed commit is REPORTED (diagnostics) and the pending set is
+//!   carried to the next call or explicit `flush`/`dispose` barrier; the engine state is never lost.
+//!   Dispose is client-scoped and never disables this shared base or kills its native child.
 //! * `readStoredDate`'s `Date.parse` finiteness is re-derived arithmetically (the crate has no
 //!   date dependency); the ISO-8601 grammar is the TS pattern verbatim.
 //! * Character counts are UTF-16 code units, as TS's `String.length` is (`records.rs`'s rule).
@@ -289,7 +286,7 @@ fn read_item_keys(
 const OPERATION_KEYS_LIST: [&str; 5] = ["verb", "search", "tag", "limit", "offset"];
 const OPERATION_KEYS_SEARCH: [&str; 5] = ["verb", "query", "tag", "limit", "offset"];
 const OPERATION_KEYS_READ: [&str; 6] = ["verb", "id", "paragraphs", "from", "limit", "outline"];
-const OPERATION_KEYS_CREATE: [&str; 4] = ["verb", "title", "tags", "content"];
+const OPERATION_KEYS_CREATE: [&str; 5] = ["verb", "id", "title", "tags", "content"];
 const OPERATION_KEYS_MODIFY: [&str; 10] = [
     "verb",
     "id",
@@ -1981,6 +1978,43 @@ pub struct KnowledgePending {
     pub removed: Vec<String>,
 }
 
+/// One atomic view of the deployment base after a call, snapshot, flush or dispose barrier. The
+/// mutex makes this status describe the SAME state as the accompanying result, even when other
+/// clients are active in the process.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KnowledgeStatus {
+    pub store_rev: u64,
+    pub persistent: bool,
+    pub pending: bool,
+    pub diagnostics: Vec<String>,
+}
+
+impl KnowledgeStatus {
+    fn from_state(state: &BaseState) -> Self {
+        Self {
+            store_rev: state.engine.store_rev(),
+            persistent: state.persistent,
+            pending: state.pending_failure.is_some(),
+            diagnostics: state.diagnostics.clone(),
+        }
+    }
+}
+
+/// A six-verb result plus its atomically captured durability status.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KnowledgeCallOutcome {
+    pub result: Value,
+    pub status: KnowledgeStatus,
+}
+
+/// A complete native snapshot plus its atomically captured durability status. The snapshot keeps
+/// the engine's domain DTO (`storeRev`, `createdAt`, `articleId`) verbatim for mirror/reopen use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KnowledgeSnapshotOutcome {
+    pub snapshot: Value,
+    pub status: KnowledgeStatus,
+}
+
 /// The engine: PURELY IN-MEMORY and synchronous, exactly like TS — it never touches the
 /// filesystem and never learns where its bytes are kept. Persistence is the SUBSCRIBER
 /// ([`KnowledgeBase`] below), for the reason `records` gives: the engine stays the single source
@@ -2142,8 +2176,10 @@ impl KnowledgeEngine {
         } else {
             "assigned"
         };
-        // Both sentences name the ITEM (knowledge.ts:1482-1487).
-        let holder = if taken.contains(&id) {
+        let article_taken = self.article(&id).is_some();
+        // Both sentences name the ITEM (knowledge.ts:1482-1487). Article ids participate in the
+        // same absolute namespace, so a paragraph may not reuse one either.
+        let holder = if taken.contains(&id) || article_taken {
             format!(
                 "{label} {field} item {index} {owner} paragraph id \"{id}\", which the store already uses."
             )
@@ -2159,7 +2195,7 @@ impl KnowledgeEngine {
             "Pass an \"ids\" that returns fresh uuids, or omit it and use crypto.randomUUID()."
         };
 
-        if taken.contains(&id) || fresh.contains(&id) {
+        if taken.contains(&id) || fresh.contains(&id) || article_taken {
             return Err(KnowledgeRejection::new(
                 "EKNOWLEDGE_ID",
                 format!("{holder} {fix}"),
@@ -2569,7 +2605,48 @@ impl KnowledgeEngine {
     /// `execute` (knowledge.ts:2477-2516): the operation is validated at the door — an unknown
     /// `verb` and an unknown field refuse with the accepted list quoted.
     pub fn execute(&mut self, operation: &Value) -> Result<Value, KnowledgeRejection> {
+        self.execute_inner(operation, None, None)
+    }
+
+    /// Executes with trusted host attribution. Only `create` consumes the owner; `modify` clones the
+    /// stored article and therefore preserves its creation-time owner even when another story writes it.
+    /// This legacy run-options path deliberately retains its cross-owner modification behaviour.
+    pub fn execute_with_owner(
+        &mut self,
+        operation: &Value,
+        knowledge_owner: Option<&str>,
+    ) -> Result<Value, KnowledgeRejection> {
+        self.execute_inner(operation, knowledge_owner, None)
+    }
+
+    /// Executes one direct-control call inside the caller's ownership scope. Owned rows from another
+    /// owner are invisible to list/search and refuse read/modify/remove; unowned deployment rows stay
+    /// readable and removable without being reassigned to this caller.
+    pub fn execute_scoped(
+        &mut self,
+        operation: &Value,
+        knowledge_owner: Option<&str>,
+    ) -> Result<Value, KnowledgeRejection> {
+        let owner = knowledge_owner
+            .map(str::trim)
+            .filter(|owner| !owner.is_empty());
+
+        self.execute_inner(operation, owner, owner)
+    }
+
+    /// The shared verb dispatcher. `scope` is present ONLY for the direct REST control API; the
+    /// existing native tool/run-options path passes `None` and keeps its deployment-wide semantics.
+    fn execute_inner(
+        &mut self,
+        operation: &Value,
+        knowledge_owner: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<Value, KnowledgeRejection> {
         let record = read_record(operation, "knowledge")?;
+        // Blank host tokens mean unowned; valid tokens are normalized once before any create write.
+        let owner = knowledge_owner
+            .map(str::trim)
+            .filter(|owner| !owner.is_empty());
 
         let verb = match record.get("verb").and_then(Value::as_str) {
             Some(verb) if VERBS.contains(&verb) => verb,
@@ -2588,14 +2665,14 @@ impl KnowledgeEngine {
         };
 
         match verb {
-            "list" => self.list_articles(record, false),
-            "search" => self.list_articles(record, true),
-            "read" => self.read_article(record),
-            "create" => self.create_article(record),
-            "modify" => self.modify_article(record),
+            "list" => self.list_articles(record, false, scope),
+            "search" => self.list_articles(record, true, scope),
+            "read" => self.read_article(record, scope),
+            "create" => self.create_article(record, owner),
+            "modify" => self.modify_article(record, scope),
             // The dispatch default (knowledge.ts:2532-2536) is unreachable: `execute` matched
             // `verb` against VERBS first.
-            _ => self.remove_article(record),
+            _ => self.remove_article(record, scope),
         }
     }
 
@@ -2604,6 +2681,7 @@ impl KnowledgeEngine {
         &self,
         record: &Map<String, Value>,
         search: bool,
+        scope: Option<&str>,
     ) -> Result<Value, KnowledgeRejection> {
         let label = if search {
             "knowledge \"search\""
@@ -2683,14 +2761,58 @@ impl KnowledgeEngine {
             ));
         }
 
-        let matched = match_articles(&self.articles, term.as_deref(), &tags);
+        let (mut matched, matched_in) = match_articles(&self.articles, term.as_deref(), &tags);
 
-        Ok(build_page(&matched, offset, limit, search))
+        // Direct-control ownership is a read filter as well as a write guard. Unowned deployment
+        // articles remain visible; another owner's articles never leak into this caller's page.
+        if let Some(scope) = scope {
+            matched.retain(|article| {
+                article
+                    .harness
+                    .as_deref()
+                    .is_none_or(|owner| owner == scope)
+            });
+        }
+
+        Ok(build_page(&(matched, matched_in), offset, limit, search))
+    }
+
+    /// Refuses a direct-control write/read aimed at another owner's article. The original owner is
+    /// correlation metadata, never a field the operation may silently overwrite.
+    fn check_owner_scope(
+        &self,
+        label: &str,
+        article: &KnowledgeArticle,
+        scope: Option<&str>,
+    ) -> Result<(), KnowledgeRejection> {
+        if let Some(scope) = scope
+            && let Some(owner) = article.harness.as_deref()
+            && owner != scope
+        {
+            return Err(KnowledgeRejection::new(
+                "EKNOWLEDGE_INPUT",
+                format!(
+                    "{label} refused article \"{}\" owned by \"{owner}\"; the trusted caller owner is \"{scope}\". Use the article's owner or a separate story root; ownership is never reassigned.",
+                    article.id
+                ),
+                Some(json!({
+                    "id": article.id,
+                    "articleOwner": owner,
+                    "callerOwner": scope,
+                })),
+            ));
+        }
+
+        Ok(())
     }
 
     /// `readArticle` (knowledge.ts:1878-1958): the selection-or-window decision is made here,
     /// once, and the projection layer reads it.
-    fn read_article(&self, record: &Map<String, Value>) -> Result<Value, KnowledgeRejection> {
+    fn read_article(
+        &self,
+        record: &Map<String, Value>,
+        scope: Option<&str>,
+    ) -> Result<Value, KnowledgeRejection> {
         let label = "knowledge \"read\"";
 
         read_item_keys(record, &OPERATION_KEYS_READ, label)?;
@@ -2711,6 +2833,7 @@ impl KnowledgeEngine {
                 Some(json!({ "id": id })),
             ));
         };
+        self.check_owner_scope(label, article, scope)?;
 
         let selected = read_id_array(label, "paragraphs", record.get("paragraphs"))?;
         let outline = read_boolean_argument(label, "outline", record.get("outline"))?;
@@ -2777,12 +2900,25 @@ impl KnowledgeEngine {
         Ok(build_read(self, article, &rows, windowed_from, outline))
     }
 
-    /// `createArticle` (knowledge.ts:2017-2109). The owner carry is NOT ported (module header):
-    /// every article this build writes is unowned.
-    fn create_article(&mut self, record: &Map<String, Value>) -> Result<Value, KnowledgeRejection> {
+    /// `createArticle` (knowledge.ts:2017-2109). The trusted owner is validated before the clock
+    /// or an id is minted, then stamped only on the article created by this call.
+    fn create_article(
+        &mut self,
+        record: &Map<String, Value>,
+        owner: Option<&str>,
+    ) -> Result<Value, KnowledgeRejection> {
         let label = "knowledge \"create\"";
 
         read_item_keys(record, &OPERATION_KEYS_CREATE, label)?;
+
+        if let Some(owner) = owner
+            && char_len(owner) > MAX_TAG
+        {
+            return Err(input_rejection(format!(
+                "{label} refused: the trusted harness owner is {} characters, over the {MAX_TAG}-character harness name limit. An article owner is written by the host (HarnessConfiguration.knowledgeOwner), never by an operation; shorten the name or leave it unset.",
+                char_len(owner)
+            )));
+        }
 
         let title = read_title(label, record.get("title"))?;
         let tags = read_tags(label, "tags", record.get("tags"))?;
@@ -2801,6 +2937,28 @@ impl KnowledgeEngine {
         }
 
         let taken = self.used_paragraph_ids();
+        // Storyline supplies stable projection ids. Validate the article id with the same UUID
+        // grammar as every other id, and claim it before any paragraph is allocated.
+        let article_id = match record.get("id") {
+            Some(_) => read_id_argument(
+                label,
+                "\"id\"",
+                record.get("id"),
+                "pin a fresh uuid, or omit \"id\" and let the engine assign one.",
+            )?,
+            None => self.mint_id(label)?,
+        };
+
+        if self.article(&article_id).is_some() || taken.contains(&article_id) {
+            return Err(KnowledgeRejection::new(
+                "EKNOWLEDGE_ID",
+                format!(
+                    "{label} refused article id \"{article_id}\", which the store already uses as an article or paragraph id; choose a fresh uuid."
+                ),
+                Some(json!({ "id": article_id })),
+            ));
+        }
+
         let mut fresh: HashSet<String> = HashSet::new();
         let at = self.stamp();
         let mut content: Vec<KnowledgeParagraph> = Vec::with_capacity(items.len());
@@ -2845,27 +3003,27 @@ impl KnowledgeEngine {
             }
         }
 
-        let id = self.mint_id(label)?;
-
-        if self.article(&id).is_some() {
+        // Article and paragraph ids share one absolute namespace (the strict snapshot reader's
+        // rule), so a stable article id may not collide with a paragraph pinned in this call.
+        if fresh.contains(&article_id) {
             return Err(KnowledgeRejection::new(
                 "EKNOWLEDGE_ID",
                 format!(
-                    "{label} the knowledge id source returned \"{id}\", which the store already uses as an article id; pass an \"ids\" that returns fresh uuids."
+                    "{label} refused article id \"{article_id}\", which this call also uses as a paragraph id; article and paragraph ids must be unique across the whole store."
                 ),
-                Some(json!({ "id": id })),
+                Some(json!({ "id": article_id })),
             ));
         }
 
         let article = KnowledgeArticle {
-            id,
+            id: article_id,
             title,
             created_at: at.clone(),
             updated_at: at,
             tags,
             content,
             rev: 1,
-            harness: None,
+            harness: owner.map(str::to_owned),
         };
 
         // Validate before the store changes; refs may point inside this very article.
@@ -2915,7 +3073,11 @@ impl KnowledgeEngine {
     /// `modifyArticle` (knowledge.ts:2131-2433): the fixed apply order —
     /// title -> addTags/removeTags -> setParagraphs -> addContent -> moveParagraphs ->
     /// removeParagraphs -> ref revalidation — on a CLONE, swapped in only after every step.
-    fn modify_article(&mut self, record: &Map<String, Value>) -> Result<Value, KnowledgeRejection> {
+    fn modify_article(
+        &mut self,
+        record: &Map<String, Value>,
+        scope: Option<&str>,
+    ) -> Result<Value, KnowledgeRejection> {
         let label = "knowledge \"modify\"";
 
         read_item_keys(record, &OPERATION_KEYS_MODIFY, label)?;
@@ -2936,6 +3098,8 @@ impl KnowledgeEngine {
                 Some(json!({ "id": id })),
             ));
         };
+
+        self.check_owner_scope(label, live, scope)?;
 
         // The CAS guard runs BEFORE any parsing of the edit itself (knowledge.ts:2152-2155).
         let expects = read_expects(label, record.get("expects"))?;
@@ -3274,7 +3438,11 @@ impl KnowledgeEngine {
 
     /// `removeArticle` (knowledge.ts:2435-2469): the article's OWN outgoing refs disappear with
     /// it; what OTHER articles wrote into it are reported and never rewritten.
-    fn remove_article(&mut self, record: &Map<String, Value>) -> Result<Value, KnowledgeRejection> {
+    fn remove_article(
+        &mut self,
+        record: &Map<String, Value>,
+        scope: Option<&str>,
+    ) -> Result<Value, KnowledgeRejection> {
         let label = "knowledge \"remove\"";
 
         read_item_keys(record, &OPERATION_KEYS_REMOVE, label)?;
@@ -3295,6 +3463,8 @@ impl KnowledgeEngine {
                 Some(json!({ "id": id })),
             ));
         };
+
+        self.check_owner_scope(label, article, scope)?;
 
         let expects = read_expects(label, record.get("expects"))?;
         self.check_expects(label, article, &expects)?;
@@ -3519,6 +3689,34 @@ impl BaseState {
 
         None
     }
+
+    /// Commits and maintains the CURRENT diagnostic set. Repeated failed barriers deduplicate the
+    /// same native error; a later successful retry removes only commit failures, never boot/load
+    /// diagnostics. This is what makes flush/dispose idempotent without hiding an unresolved write.
+    fn commit_with_diagnostics(&mut self, pending: KnowledgePending, retry: bool) {
+        match self.commit(pending) {
+            Some(failure) => {
+                if !self.diagnostics.contains(&failure) {
+                    self.diagnostics.push(failure);
+                }
+            }
+            None => {
+                self.pending_failure = None;
+                if retry {
+                    self.diagnostics.retain(|diagnostic| {
+                        ![
+                            "Could not write the knowledge article",
+                            "Could not erase the knowledge article",
+                            "Could not write the knowledge index",
+                        ]
+                        .iter()
+                        .any(|kind| diagnostic.contains(kind))
+                    });
+                }
+            }
+        }
+    }
+
     /// THE LOAD: article files are the record; `index.json` is the accelerator, verified against
     /// them and never trusted (knowledge-file-store.ts:52-67). A non-uuid file name is skipped and
     /// reported (a stranger's `notes.json` must not take the whole base down).
@@ -3757,7 +3955,9 @@ impl KnowledgeBase {
 
         state.load();
 
-        let diagnostics = std::mem::take(&mut state.diagnostics);
+        // Keep the boot diagnostics on the base as well as returning them to `StoreInner`: HTTP
+        // flush/snapshot barriers must be able to report native load diagnostics honestly.
+        let diagnostics = state.diagnostics.clone();
 
         (
             Self {
@@ -3767,11 +3967,43 @@ impl KnowledgeBase {
         )
     }
 
-    /// One call against the engine: execute, then commit what it committed (the synchronous
+    /// One legacy call against the engine: execute, then commit what it committed (the synchronous
     /// subscriber at the zero window — the TS `HARNESS_KNOWLEDGE_INTERVAL_MS = 0` posture). A
     /// failed commit is a DIAGNOSTIC, never a caller-visible failure; the carried set retries on
-    /// the next call.
+    /// the next call or explicit flush barrier.
     pub fn call(&self, parameters: &Value) -> Result<Value, String> {
+        self.call_with_owner(parameters, None)
+    }
+
+    /// One call with the trusted owner carrier from the calling run. Its deployment-wide read and
+    /// cross-owner modification behaviour is unchanged for T11/T15 compatibility.
+    pub fn call_with_owner(
+        &self,
+        parameters: &Value,
+        knowledge_owner: Option<&str>,
+    ) -> Result<Value, String> {
+        self.call_inner(parameters, knowledge_owner, false)
+            .map(|outcome| outcome.result)
+            .map_err(|error| error.message)
+    }
+
+    /// One direct REST call with owner-scoped reads/writes and a typed rejection for HTTP mapping.
+    pub fn call_scoped(
+        &self,
+        parameters: &Value,
+        knowledge_owner: Option<&str>,
+    ) -> Result<KnowledgeCallOutcome, KnowledgeRejection> {
+        self.call_inner(parameters, knowledge_owner, true)
+    }
+
+    /// The shared mutex-protected call/commit pass. `scoped` selects the direct REST ownership
+    /// guard; the legacy native tool path always passes `false`.
+    fn call_inner(
+        &self,
+        parameters: &Value,
+        knowledge_owner: Option<&str>,
+        scoped: bool,
+    ) -> Result<KnowledgeCallOutcome, KnowledgeRejection> {
         let mut state = self
             .state
             .lock()
@@ -3781,10 +4013,13 @@ impl KnowledgeBase {
         // articles stay dirty — knowledge-file-store.ts:128-131). A FAILED commit is a
         // diagnostic, never a caller-visible failure; the engine state is never lost.
         if let Some(carried) = state.pending_failure.take() {
-            let result = state.engine.execute(parameters).map_err(|error| {
+            let result = if scoped {
+                state.engine.execute_scoped(parameters, knowledge_owner)
+            } else {
+                state.engine.execute_with_owner(parameters, knowledge_owner)
+            }
+            .inspect_err(|_| {
                 state.pending_failure = Some(carried.clone());
-
-                error.message
             })?;
 
             let mut merged = carried;
@@ -3799,25 +4034,43 @@ impl KnowledgeBase {
                 merged.removed.dedup();
             }
 
-            if let Some(failure) = state.commit(merged) {
-                state.diagnostics.push(failure);
-            }
+            state.commit_with_diagnostics(merged, true);
 
-            return Ok(result);
+            return Ok(KnowledgeCallOutcome {
+                result,
+                status: KnowledgeStatus::from_state(&state),
+            });
         }
 
-        let result = state
-            .engine
-            .execute(parameters)
-            .map_err(|error| error.message)?;
+        let result = if scoped {
+            state.engine.execute_scoped(parameters, knowledge_owner)
+        } else {
+            state.engine.execute_with_owner(parameters, knowledge_owner)
+        }?;
 
-        if let Some(pending) = state.engine.take_pending()
-            && let Some(failure) = state.commit(pending)
-        {
-            state.diagnostics.push(failure);
+        if let Some(pending) = state.engine.take_pending() {
+            state.commit_with_diagnostics(pending, false);
         }
 
-        Ok(result)
+        Ok(KnowledgeCallOutcome {
+            result,
+            status: KnowledgeStatus::from_state(&state),
+        })
+    }
+
+    /// Retries the one carried failed commit under the same mutex as every writer. With no pending
+    /// failure this is a no-op: commits are already synchronous, so flush never simulates async IO.
+    pub fn flush(&self) -> KnowledgeStatus {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Some(pending) = state.pending_failure.take() {
+            state.commit_with_diagnostics(pending, true);
+        }
+
+        KnowledgeStatus::from_state(&state)
     }
 
     /// The engine's whole state, detached (the test/API read of "what is in the base").
@@ -3828,6 +4081,51 @@ impl KnowledgeBase {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .engine
             .snapshot()
+    }
+
+    /// A complete native snapshot with optional exact-owner and case-insensitive-tag filters.
+    /// Filtering changes only the article array; `storeRev` remains the deployment watermark.
+    #[must_use]
+    pub fn snapshot_scoped(
+        &self,
+        owner: Option<&str>,
+        tag: Option<&str>,
+    ) -> KnowledgeSnapshotOutcome {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut snapshot = state.engine.snapshot();
+
+        if owner.is_some() || tag.is_some() {
+            let wanted_tag = tag.map(str::to_lowercase);
+            let articles = snapshot["articles"]
+                .as_array_mut()
+                .expect("a native snapshot always carries an article array");
+
+            articles.retain(|article| {
+                let owner_matches = owner.is_none_or(|wanted| {
+                    article.get("harness").and_then(Value::as_str) == Some(wanted)
+                });
+                let tag_matches = wanted_tag.as_deref().is_none_or(|wanted| {
+                    article
+                        .get("tags")
+                        .and_then(Value::as_array)
+                        .is_some_and(|tags| {
+                            tags.iter()
+                                .filter_map(Value::as_str)
+                                .any(|candidate| candidate.to_lowercase() == wanted)
+                        })
+                });
+
+                owner_matches && tag_matches
+            });
+        }
+
+        KnowledgeSnapshotOutcome {
+            snapshot,
+            status: KnowledgeStatus::from_state(&state),
+        }
     }
 
     /// The boot diagnostics the last pass produced (empty when nothing was owed).
@@ -3862,5 +4160,14 @@ impl crate::store::Store {
     /// delete/reset cannot reach it (the mount's whole point).
     pub fn knowledge_call(&self, parameters: &Value) -> Result<Value, String> {
         self.knowledge.call(parameters)
+    }
+
+    /// Option-aware knowledge entry point used by `SessionAgentRuns` and the tool door.
+    pub fn knowledge_call_with_owner(
+        &self,
+        parameters: &Value,
+        knowledge_owner: Option<&str>,
+    ) -> Result<Value, String> {
+        self.knowledge.call_with_owner(parameters, knowledge_owner)
     }
 }

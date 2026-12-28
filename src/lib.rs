@@ -133,6 +133,10 @@ pub mod ports;
 pub mod projector;
 pub mod read;
 pub mod registry;
+/// Native loopback HTTP transport and per-run remote ToolRuntime decorator.
+pub mod remote_callback;
+/// Optional per-run Storyline correlation, remote declaration snapshots and persistence helpers.
+pub mod run_options;
 pub mod runtime;
 pub mod scheduler;
 pub mod server;

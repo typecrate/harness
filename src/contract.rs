@@ -1984,7 +1984,7 @@ pub struct ServiceInfo {
     pub capabilities: ServiceCapabilities,
     pub limits: ServiceLimits,
     /// Route links, keyed by route id (`api.ts:1293-1303`): `self`, `health`, `config`,
-    /// `harnesses`, `agents`, `tools`, `models`, `sessions`, `stream`.
+    /// `harnesses`, `agents`, `tools`, `models`, the four `knowledge_*` controls, `sessions`, `stream`.
     pub links: BTreeMap<String, String>,
 }
 
@@ -2772,6 +2772,12 @@ pub struct SessionResource {
     pub pending_action_count: u64,
     pub created_tool_count: u64,
     pub created_tool_limit: u64,
+    /// Ids of the conversations this session SOFT-DELETED and RETAINED. The durable
+    /// `inactiveThreads` ledger and the retained rows' `inactive` marks are unioned here, sorted by
+    /// id, so a fresh session read can carry the deletion evidence even though the roster hides the
+    /// rows. ABSENT when there are no retired ids (`api-reads.ts::retiredThreadIdsOf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_thread_ids: Option<Vec<String>>,
     /// T1.5's last mile (ADDITIVE, and ABSENT when empty): the plugin diagnostics this session reported,
     /// each naming its OWNING plugin (`api-reads.ts:242-256`). This is the surface that makes "the
     /// compactor is broken" answerable from the identified session read instead of only from stderr.
@@ -3202,6 +3208,185 @@ pub struct SessionToolSourceResponse {
 // Tasks, queue, owner actions, commands, usage
 // ---------------------------------------------------------------------------
 
+/// The Storyline correlation carried by one native run. These fields are deliberately optional:
+/// ordinary harness tasks have no Storyline identity and retain their historical wire shape.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct RunCorrelation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub story: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_lease: Option<String>,
+}
+
+/// Optional, per-task host extensions. The declaration vector is a complete immutable snapshot for
+/// this run, not a request to mutate the session's CreatedTool catalogue. `None` for `allowed_tools`
+/// means unrestricted; `Some([])` means that no named tool is in scope. `toolRequest` remains the
+/// discovery escape hatch unless `suppress_tool_request` is explicitly true.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", default)]
+pub struct RunOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub story: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_lease: Option<String>,
+    #[serde(
+        alias = "tools",
+        alias = "declarations",
+        alias = "remote_tool_declarations",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub remote_tools: Vec<ToolDecl>,
+    #[serde(
+        alias = "tool_scope",
+        alias = "scope",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_tools: Option<Vec<String>>,
+    /// Native control-plane doors are opt-out, not opt-in: an omitted/true value preserves the
+    /// historical unrestricted native bridge, while `false` removes them from a restricted run.
+    /// The wire default is omitted when true so legacy run-option documents keep their shape.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub allow_native_controls: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub suppress_tool_request: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub knowledge_owner: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            run: None,
+            lease: None,
+            story: None,
+            phase: None,
+            brief: None,
+            role: None,
+            parent_lease: None,
+            remote_tools: Vec::new(),
+            allowed_tools: None,
+            // Native controls remain enabled unless a host explicitly opts out. This manual
+            // default is also serde's container fallback for legacy run_options documents.
+            allow_native_controls: true,
+            suppress_tool_request: false,
+            knowledge_owner: None,
+        }
+    }
+}
+
+impl RunOptions {
+    /// Projects the correlation half without serializing the declaration snapshot into callback
+    /// envelopes. The flat REST representation and this nested callback representation share the
+    /// same source of truth.
+    #[must_use]
+    pub fn correlation(&self) -> RunCorrelation {
+        RunCorrelation {
+            run: self.run.clone(),
+            lease: self.lease.clone(),
+            story: self.story.clone(),
+            phase: self.phase.clone(),
+            brief: self.brief.clone(),
+            role: self.role.clone(),
+            parent_lease: self.parent_lease.clone(),
+        }
+    }
+
+    /// Native control-plane doors stay available even when a Storyline run names a narrow remote
+    /// tool scope unless the host explicitly opts out. They are executed by the owning native run,
+    /// not by the remote declaration snapshot.
+    #[must_use]
+    pub fn is_native_control(name: &str) -> bool {
+        matches!(name, "toolCancel" | "threadFork" | "threadSend")
+    }
+
+    /// Whether a declared or guessed call may execute in this run. `toolRequest` is the one scope
+    /// escape hatch, matching the existing delegated-run gate; explicit suppression wins over both.
+    /// A rank delegate is a native control only when no host-remote declaration replaces it.
+    #[must_use]
+    pub fn allows(&self, name: &str) -> bool {
+        if Self::is_native_control(name) {
+            return self.allow_native_controls;
+        }
+        if name == "delegate"
+            && !self.allow_native_controls
+            && !self
+                .remote_tools
+                .iter()
+                .any(|declaration| declaration.name == name)
+        {
+            return false;
+        }
+        if name == "toolRequest" {
+            return !self.suppress_tool_request;
+        }
+
+        self.allowed_tools
+            .as_ref()
+            .is_none_or(|scope| scope.iter().any(|allowed| allowed == name))
+    }
+
+    /// The inline refusal used by both the model launch gate and the remote runtime decorator.
+    #[must_use]
+    pub fn scope_refusal(&self, name: &str) -> String {
+        if name == "toolRequest" && self.suppress_tool_request {
+            return "Tool \"toolRequest\" is suppressed for this run.".to_owned();
+        }
+
+        let allowed = self
+            .allowed_tools
+            .as_ref()
+            .map(|scope| {
+                if scope.is_empty() {
+                    "none".to_owned()
+                } else {
+                    scope.join(", ")
+                }
+            })
+            .unwrap_or_default();
+
+        format!("Tool \"{name}\" is outside this run's scope. Allowed: {allowed}.")
+    }
+}
+
+/// The native identity needed to correlate a remote tool or plugin callback with its owning turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteRunContext {
+    pub session_id: String,
+    pub turn_id: String,
+    pub thread_id: String,
+    pub run_scope: String,
+    pub options: Option<RunOptions>,
+}
+
 /// The durable submit body (`harness-api.ts:1187`): `input` is trimmed and bounded
 /// server-side, empty input is accepted only with at least one attachment, and every field
 /// is re-validated BEFORE a turn exists.
@@ -3215,6 +3400,9 @@ pub struct SubmitTaskRequest {
     pub references: Vec<AgentResultReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    /// Optional native host extensions; absent on every pre-extension submit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_options: Option<RunOptions>,
 }
 
 /// The 202 answer (`harness-api.ts:1200`): what the server accepted, where it put it, and
@@ -3415,6 +3603,13 @@ pub struct ThreadSummary {
     pub agent: String,
     pub origin: ThreadOrigin,
     pub status: ThreadLifecycle,
+    /// Soft-delete marker retained on an identified/read-back row. Normal roster pages filter the
+    /// row out before this projection; a false/absent marker means live (`HarnessThreadRecord.inactive`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive: Option<bool>,
+    /// Epoch milliseconds when the row was soft-deleted, retained beside the marker for raw snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_at: Option<u64>,
     /// W8 vocabulary on the wire (`SessionThread.stopReason`, `protocol.ts:645`): WHY this
     /// conversation's LAST run ended short of its conclusion — the record's `stopReason` mirrored
     /// verbatim, ABSENT means "never ran" or "its last run concluded". Additive: a row whose
@@ -4237,7 +4432,7 @@ pub struct TranscriptSignal {
 
 /// A tool DECLARATION handed to a model (`types/index.ts:272`): definitions, not
 /// implementations - a transport never executes. `parameters` is the tool's own JSON Schema.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolDecl {
     pub name: String,
     pub description: String,
@@ -4818,6 +5013,85 @@ pub enum SampleStreamFrame {
     },
     /// Terminal: no answer was produced.
     Error { error: StreamErrorPayload },
+}
+
+// ---------------------------------------------------------------------------
+// Native knowledge control plane (Typecrate extension for Storyline)
+// ---------------------------------------------------------------------------
+
+/// Trusted caller metadata, kept OUTSIDE the six-verb operation payload. `owner` becomes the
+/// article's `harness` value on create and scopes direct reads/writes; it is never operation data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct KnowledgeCallContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// `POST /v1/harness/knowledge/call`: one native operation plus optional trusted caller context.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct KnowledgeCallRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<KnowledgeCallContext>,
+    /// The native six-verb DTO keeps its established camelCase operation fields verbatim.
+    pub operation: Value,
+}
+
+/// `POST .../knowledge/flush` and `POST .../knowledge/dispose` accept context only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct KnowledgeLifecycleRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<KnowledgeCallContext>,
+}
+
+/// Atomic durability diagnostics shared by every knowledge control response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct KnowledgeControlStatus {
+    pub store_rev: u64,
+    pub persistent: bool,
+    pub pending: bool,
+    pub diagnostics: Vec<String>,
+}
+
+/// The full native six-verb result and the status captured under the same base mutex.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct KnowledgeCallResponse {
+    pub result: Value,
+    #[serde(flatten)]
+    pub status: KnowledgeControlStatus,
+}
+
+/// A complete native snapshot DTO (`storeRev` and every article/paragraph body) plus status.
+/// Owner/tag filters narrow only `articles`; the watermark remains deployment-wide.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct KnowledgeSnapshotResponse {
+    pub snapshot: Value,
+    #[serde(flatten)]
+    pub status: KnowledgeControlStatus,
+}
+
+/// Successful idempotent durability barrier. A pending native failure is an HTTP 500 ErrorBody.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct KnowledgeFlushResponse {
+    pub ok: bool,
+    #[serde(flatten)]
+    pub status: KnowledgeControlStatus,
+}
+
+/// Successful client lifecycle barrier. Dispose never disables the shared in-process base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct KnowledgeDisposeResponse {
+    pub ok: bool,
+    pub disposed: bool,
+    #[serde(flatten)]
+    pub status: KnowledgeControlStatus,
 }
 
 #[cfg(test)]

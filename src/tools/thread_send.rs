@@ -73,12 +73,13 @@ pub fn run(ctx: &ToolExecCtx, arguments: &Value) -> Result<Value, ToolFailure> {
         return Err(ToolFailure::Failed(NO_HARNESS_THROW.to_owned()));
     };
 
-    runs.thread_send(
+    runs.thread_send_with_options(
         &ctx.thread_id,
         &ctx.agent.name,
         ctx.agent.branch.as_ref(),
         target,
         message,
+        ctx.run_options.as_ref(),
     )
     .map_err(ToolFailure::Failed)
 }

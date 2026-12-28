@@ -72,6 +72,7 @@ fn user(content: &str) -> HarnessMessage {
 /// carries only what TS carries in the payload.
 fn turn_payload() -> Payload {
     Payload::TurnBefore(TurnBeforePayload {
+        turn_id: "turn-1".to_owned(),
         thread_id: "t-1".to_owned(),
         agent: "noob".to_owned(),
         iteration: 1,
@@ -781,6 +782,7 @@ async fn merges_the_round_last_non_empty_wins_per_channel() {
     assert_eq!(
         round,
         Contribution {
+            error: None,
             transcript: Some(vec![user("replaced")]),
             decision: Some(TurnDecision::Replace {
                 transcript: vec![user("replaced")]
@@ -827,6 +829,7 @@ async fn lets_the_last_dispatched_policy_speak_last_for_the_round() {
     assert_eq!(
         round,
         Contribution {
+            error: None,
             transcript: None,
             decision: Some(TurnDecision::Pause {
                 reason: Some("cheap".to_owned())
@@ -864,6 +867,7 @@ async fn composes_a_park_with_another_handlers_transcript() {
     assert_eq!(
         bus.emit(LifecycleEvent::TurnBefore, turn_payload()).await,
         Contribution {
+            error: None,
             transcript: Some(vec![user("trimmed")]),
             decision: Some(TurnDecision::Pause { reason: None }),
             invalid_decision: None,

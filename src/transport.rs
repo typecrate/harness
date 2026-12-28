@@ -1248,6 +1248,18 @@ pub fn wire_messages(
     let mut wire: Vec<Value> = Vec::with_capacity(messages.len());
     let mut pending: Vec<PendingMedia<'_>> = Vec::new();
 
+    // A replayed tool row normally carries its own name. Older/native rows can have an empty name;
+    // correlate only that case with the assistant call already present in the transcript. If no
+    // call supplies a name, leave the provider field absent rather than inventing one.
+    let mut call_names: BTreeMap<String, String> = BTreeMap::new();
+    for message in messages {
+        if let HarnessMessage::Assistant { tool_calls, .. } = message {
+            for call in tool_calls {
+                call_names.insert(call.id.clone(), call.name.clone());
+            }
+        }
+    }
+
     // The flush is ALL-AFTER-BLOCK: the groups are consecutive user messages, so no synthetic
     // user is ever interleaved between two tool responses.
     let flush = |pending: &mut Vec<PendingMedia<'_>>,
@@ -1297,12 +1309,21 @@ pub fn wire_messages(
                 ..
             } => {
                 // The attachment key never reaches a wire field; the bytes are flushed
-                // after the block.
-                wire.push(json!({
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "content": content,
-                }));
+                // after the block. Preserve the known tool name in OpenAI's role=tool grammar;
+                // an empty stored name uses only an exact call-id correlation, never a guess.
+                let replay_name = if name.is_empty() {
+                    call_names.get(tool_call_id)
+                } else {
+                    Some(name)
+                };
+                let mut entry = Map::new();
+                entry.insert("role".to_owned(), json!("tool"));
+                entry.insert("tool_call_id".to_owned(), json!(tool_call_id));
+                entry.insert("content".to_owned(), json!(content));
+                if let Some(name) = replay_name.filter(|name| !name.is_empty()) {
+                    entry.insert("name".to_owned(), json!(name));
+                }
+                wire.push(Value::Object(entry));
 
                 for attachment in attachments {
                     pending.push(PendingMedia {

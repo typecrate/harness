@@ -556,11 +556,15 @@ async fn the_boot_document_advertises_the_contract() {
             // pane that never loads, which is exactly the failure this uplift is about.
             "plugins": "/v1/harness/plugins",
             "models": "/v1/harness/models",
+            "knowledge_call": "/v1/harness/knowledge/call",
+            "knowledge_snapshot": "/v1/harness/knowledge/snapshot",
+            "knowledge_flush": "/v1/harness/knowledge/flush",
+            "knowledge_dispose": "/v1/harness/knowledge/dispose",
             "sessions": "/v1/harness/sessions",
             "stream": "/v1/harness/stream",
         })
     );
-    assert_eq!(reply.body["links"].as_object().expect("links").len(), 10);
+    assert_eq!(reply.body["links"].as_object().expect("links").len(), 14);
 
     // A verb the route does not declare is a 405 naming the allowed list (`api.ts:4010-4013`).
     let wrong = Reply::send(client().post(server.url("/v1/harness"))).await;

@@ -44,8 +44,10 @@ impl Drop for Scratch {
 /// Writes a valid durable document with one disabled tool at a memory root's naming hint. The
 /// memory runtime must not restore or rewrite this fixture.
 fn write_durable_settings_fixture(root: &Path) {
-    let mut database = persistence::HarnessDatabase::default();
-    database.version = persistence::HARNESS_DATABASE_VERSION;
+    let mut database = persistence::HarnessDatabase {
+        version: persistence::HARNESS_DATABASE_VERSION,
+        ..Default::default()
+    };
     database.extra.insert(
         persistence::TOOL_SETTINGS_MEMBER.to_owned(),
         persistence::tool_settings_member_value(&["fetch".to_owned()])
@@ -60,6 +62,7 @@ fn write_durable_settings_fixture(root: &Path) {
 async fn download_without_destination(registry: &ToolRegistry) -> ToolExecOutcome {
     registry
         .execute(ToolExecCtx {
+            run_options: None,
             agent: Default::default(),
             thread_id: String::new(),
             run_depth: 0,
