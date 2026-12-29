@@ -46,6 +46,7 @@
 pub mod agent_manage;
 pub mod agent_result;
 pub mod browser;
+pub mod browser_gap_fixes;
 pub mod browser_tool;
 pub mod canvas;
 pub mod catalogue;

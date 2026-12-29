@@ -60,8 +60,7 @@ fn live_options() -> BrowserOptions {
 
 fn fixture() -> PathBuf {
     std::fs::canonicalize(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../tasks/fixtures/browser/double-click.html"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/browser/double-click.html"),
     )
     .expect("double-click browser fixture")
 }
@@ -94,6 +93,7 @@ async fn public_double_click_emits_the_normal_browser_ledger() {
                 selector: "#double-click-target".to_string(),
                 button: MouseButton::Left,
                 double_click: true,
+                modifiers: Default::default(),
                 timeout_ms: 5_000,
             },
         )

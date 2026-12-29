@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<!-- A synchronous parser-block keeps `load` pending long enough to pin `navigating: true`. -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Slow Probe</title>
+<script>
+  const until = Date.now() + 1200;
+  while (Date.now() < until) { /* deliberate delayed load */ }
+</script>
+</head>
+<body><h1>Slow Probe reached</h1></body>
+</html>

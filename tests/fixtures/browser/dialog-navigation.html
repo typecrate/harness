@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Dialog keys</title>
+<body onbeforeunload="return 'leave?'">
+  <input id="selected">
+  <input id="focused">
+  <input id="upload" type="file">
+  <pre id="results">{}</pre>
+  <script>
+    const results = { selected: false, focused: false, key: false, attach: false, files: 0 };
+    function writeResults() {
+      document.querySelector('#results').textContent = JSON.stringify(results);
+    }
+    document.querySelector('#selected').addEventListener('input', () => {
+      results.selected = confirm('selected?');
+      writeResults();
+    });
+    document.querySelector('#focused').addEventListener('input', () => {
+      results.focused = confirm('focused?');
+      writeResults();
+    });
+    document.querySelector('#focused').addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        results.key = confirm('key?');
+        writeResults();
+      }
+    });
+    document.querySelector('#upload').addEventListener('change', () => {
+      results.attach = confirm('attach?');
+      results.files = document.querySelector('#upload').files.length;
+      writeResults();
+    });
+  </script>
+</body>

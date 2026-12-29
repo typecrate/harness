@@ -45,6 +45,29 @@ impl Default for ViewportSpec {
     }
 }
 
+/// A partial live-resize request. The global [`ViewportSpec`] and all start/screenshot defaults
+/// remain full-valued; only `browser resize` merges this patch with the selected page's geometry.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ViewportPatch {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub device_scale_factor: Option<f64>,
+}
+
+impl ViewportPatch {
+    /// Preserve every omitted component while holding the caller's entry operation lock.
+    #[must_use]
+    pub fn merged_with(self, current: ViewportSpec) -> ViewportSpec {
+        ViewportSpec {
+            width: self.width.unwrap_or(current.width),
+            height: self.height.unwrap_or(current.height),
+            device_scale_factor: self
+                .device_scale_factor
+                .unwrap_or(current.device_scale_factor),
+        }
+    }
+}
+
 /// Width floor/default (the tool schema's minimum is the same number).
 pub const VIEWPORT_WIDTH_MIN: u32 = 320;
 /// Width ceiling.
@@ -198,6 +221,309 @@ pub struct Clip {
     pub width: f64,
     /// Height.
     pub height: f64,
+}
+
+/// The bounded element-capture request. This is deliberately separate from [`CaptureSpec`]:
+/// adding a selector to the old literal would force every third-party capture implementation to
+/// change, while this additive request makes the element intent explicit at every fit rung.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementCaptureSpec {
+    /// Strict CSS selector, optionally followed by same-origin `>>` iframe segments.
+    pub selector: String,
+    /// PNG or JPEG.
+    pub kind: CaptureSpecKind,
+    /// Device or CSS pixel encoding rung.
+    pub scale: CaptureScale,
+    /// JPEG quality; ignored for PNG.
+    pub quality: Option<u8>,
+}
+
+impl ElementCaptureSpec {
+    /// Validate the selector before any browser work. The door performs the same checks for its
+    /// direct-body path; engine callers get the same honest refusal instead of a browser parse
+    /// error or an unbounded selector.
+    pub fn validate(&self) -> Result<(), crate::tools::browser::EngineError> {
+        if self.selector.trim().is_empty() {
+            return Err(crate::tools::browser::EngineError::new(
+                "screenshot \"selector\" must be a non-empty CSS selector.",
+            ));
+        }
+        if self.selector.chars().count() > crate::tools::surface::MAX_SELECTOR_CHARS {
+            return Err(crate::tools::browser::EngineError::new(format!(
+                "screenshot \"selector\" must be at most {} characters.",
+                crate::tools::surface::MAX_SELECTOR_CHARS
+            )));
+        }
+        if !frame_selector_is_well_formed(self.selector.trim()) {
+            return Err(crate::tools::browser::EngineError::new(
+                "screenshot \"selector\" must contain non-empty, balanced CSS segments separated by \">>\".",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The first bounded element capture uses the same component envelope as a public region. The
+/// document origin is included in this check, so a far-offscreen element cannot allocate an
+/// unbounded clip merely because its width and height are small.
+pub const CAPTURE_REGION_MAX_CSS_PIXELS: f64 = 4_096.0;
+
+/// Check the lexical `>>` grammar without trying to reimplement CSS parsing. Chromium remains
+/// the authority for CSS syntax; this catches empty frame segments and unterminated CSS strings
+/// or attribute brackets before evaluation.
+#[must_use]
+pub fn frame_selector_is_well_formed(selector: &str) -> bool {
+    let segments = super::actionability::frame_selector_segments(selector);
+    if segments.iter().any(|segment| {
+        let segment = segment.trim();
+        segment.is_empty() || segment.starts_with('>') || segment.ends_with('>')
+    }) {
+        return false;
+    }
+
+    let mut quote = None;
+    let mut bracket_depth = 0_usize;
+    let mut escaped = false;
+    for character in selector.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(active_quote) = quote {
+            if character == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' => quote = Some(character),
+            '[' => bracket_depth += 1,
+            ']' => {
+                let Some(depth) = bracket_depth.checked_sub(1) else {
+                    return false;
+                };
+                bracket_depth = depth;
+            }
+            _ => {}
+        }
+    }
+
+    !escaped && quote.is_none() && bracket_depth == 0
+}
+
+/// Build the strict element measurement script. The first resolve validates the target and all
+/// same-origin iframe ancestors, then every scroll uses `behavior: 'instant'`. A second resolve
+/// after scrolling recomputes both viewport and document offsets. One animation-frame stability
+/// check makes a moving or detached target an error rather than a clip from a different layout.
+#[must_use]
+pub fn element_capture_script(selector: &str) -> String {
+    let mut script = super::actionability::selector_resolver_prefix(selector);
+    // The shared resolver prefix is synchronous for actionability; this measurement awaits one
+    // renderer frame to detect moving targets, so make only this wrapper async.
+    script = script.replacen("(() => {", "(async () => {", 1);
+    script.push_str(
+        r#"    const initial = resolve();
+    if (initial.status !== 'ready') return initial;
+    const targetElement = initial.el;
+
+    const validate = (resolved) => {
+        if (!resolved.el.isConnected) return { status: 'waiting', reason: 'detached' };
+        for (const ancestor of resolved.ancestors) {
+            if (!ancestor.frame.isConnected) return { status: 'waiting', reason: 'detached' };
+            const frameStyle = ancestor.win.getComputedStyle(ancestor.frame);
+            if (frameStyle.display === 'none' || frameStyle.visibility === 'hidden') {
+                return { status: 'waiting', reason: 'not-visible' };
+            }
+            const frameRect = ancestor.frame.getBoundingClientRect();
+            if (![frameRect.left, frameRect.top, frameRect.width, frameRect.height].every(Number.isFinite)) {
+                return { status: 'waiting', reason: 'invalid-geometry' };
+            }
+            if (frameRect.width <= 0 || frameRect.height <= 0) {
+                return { status: 'waiting', reason: 'empty-box' };
+            }
+        }
+        const style = resolved.win.getComputedStyle(resolved.el);
+        if (style.display === 'none' || style.visibility === 'hidden') {
+            return { status: 'waiting', reason: 'not-visible' };
+        }
+        const rect = resolved.el.getBoundingClientRect();
+        if (![rect.left, rect.top, rect.width, rect.height].every(Number.isFinite)) {
+            return { status: 'waiting', reason: 'invalid-geometry' };
+        }
+        if (rect.width <= 0 || rect.height <= 0) {
+            return { status: 'waiting', reason: 'empty-box' };
+        }
+        return { status: 'ready' };
+    };
+
+    const measure = (resolved) => {
+        if (resolved.el !== targetElement) return { status: 'waiting', reason: 'detached' };
+        const valid = validate(resolved);
+        if (valid.status !== 'ready') return valid;
+        const rect = resolved.el.getBoundingClientRect();
+        // documentOffsetX/Y are accumulated by selector_resolver_prefix. Add this window's
+        // scroll as well: the result is CDP's main-document/page-relative clip origin.
+        return {
+            status: 'ready',
+            x: resolved.documentOffsetX + rect.left + resolved.win.scrollX,
+            y: resolved.documentOffsetY + rect.top + resolved.win.scrollY,
+            width: rect.width,
+            height: rect.height
+        };
+    };
+
+    const resolveTarget = () => {
+        const next = resolve();
+        if (next.status === 'absent') return { status: 'waiting', reason: 'detached' };
+        if (next.status !== 'ready') return next;
+        if (next.el !== targetElement) return { status: 'waiting', reason: 'detached' };
+        return next;
+    };
+
+    let resolved = initial;
+    let valid = validate(resolved);
+    if (valid.status !== 'ready') return valid;
+
+    // Scroll outer frames first, then the target. nearest avoids moving an already-visible
+    // camera; instant prevents a page's smooth-scroll CSS from leaking into the measurement.
+    for (const ancestor of resolved.ancestors) {
+        ancestor.frame.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    }
+    resolved.el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+
+    resolved = resolveTarget();
+    if (resolved.status !== 'ready') return resolved;
+    let first = measure(resolved);
+    if (first.status !== 'ready') return first;
+
+    // Let one renderer frame deliver scroll/layout work and synchronous scroll handlers. If the
+    // element moved or was replaced, refuse instead of capturing a viewport-sized guess.
+    await new Promise((resolveFrame) => requestAnimationFrame(resolveFrame));
+    resolved = resolveTarget();
+    if (resolved.status !== 'ready') return resolved;
+    const second = measure(resolved);
+    if (second.status !== 'ready') return second;
+    if (first.x !== second.x || first.y !== second.y || first.width !== second.width || first.height !== second.height) {
+        return { status: 'waiting', reason: 'moving-target' };
+    }
+    return second;
+})()"#,
+    );
+    script
+}
+
+/// Decode and validate one element measurement. All geometry is finite and positive where it
+/// must be; the final document clip is checked against the bounded region envelope before CDP
+/// receives it.
+pub fn element_clip_result(
+    value: &serde_json::Value,
+    selector: &str,
+) -> Result<Clip, crate::tools::browser::EngineError> {
+    let quoted = serde_json::json!(selector);
+    let invalid = || {
+        crate::tools::browser::EngineError::new(format!(
+            "screenshot selector {quoted} returned an invalid element capture response."
+        ))
+    };
+    let status = value
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+
+    match status {
+        "absent" => Err(crate::tools::browser::EngineError::new(format!(
+            "screenshot selector {quoted} did not match an element."
+        ))),
+        "multiple" => {
+            let count = value.get("count").and_then(serde_json::Value::as_u64);
+            match count {
+                Some(count) => Err(crate::tools::browser::EngineError::new(format!(
+                    "screenshot selector {quoted} matched {count} elements; expected exactly one."
+                ))),
+                None => Err(invalid()),
+            }
+        }
+        "waiting" => {
+            let reason = value
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let message = match reason {
+                "cross-origin-frame-not-supported" => {
+                    if let Some(raw_url) = value.get("frameUrl").and_then(serde_json::Value::as_str)
+                    {
+                        let frame_url = super::actionability::redact_frame_url(raw_url);
+                        format!(
+                            "screenshot selector {quoted} crosses a cross-origin iframe at {}; navigate directly to the frame when appropriate, or use a same-origin iframe.",
+                            serde_json::json!(frame_url)
+                        )
+                    } else {
+                        format!(
+                            "screenshot selector {quoted} crosses a cross-origin iframe; only same-origin frames are supported."
+                        )
+                    }
+                }
+                "not-visible" => format!(
+                    "screenshot selector {quoted} is not visible (display:none or visibility:hidden)."
+                ),
+                "empty-box" => {
+                    format!("screenshot selector {quoted} has a zero-sized bounding box.")
+                }
+                "detached" => format!(
+                    "screenshot selector {quoted} was detached while its clip was being measured."
+                ),
+                "moving-target" => format!(
+                    "screenshot selector {quoted} moved while its clip was being measured; retry the screenshot."
+                ),
+                "invalid-geometry" => {
+                    format!("screenshot selector {quoted} returned non-finite element geometry.")
+                }
+                _ => return Err(invalid()),
+            };
+            Err(crate::tools::browser::EngineError::new(message))
+        }
+        "ready" => {
+            let number = |key: &str| {
+                value
+                    .get(key)
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|number| number.is_finite())
+                    .ok_or_else(|| {
+                        crate::tools::browser::EngineError::new(format!(
+                            "screenshot selector {quoted} returned non-finite {key} geometry."
+                        ))
+                    })
+            };
+            let clip = Clip {
+                x: number("x")?,
+                y: number("y")?,
+                width: number("width")?,
+                height: number("height")?,
+            };
+            if clip.width <= 0.0 || clip.height <= 0.0 {
+                return Err(crate::tools::browser::EngineError::new(format!(
+                    "screenshot selector {quoted} has a zero-sized bounding box."
+                )));
+            }
+            if clip.x < 0.0
+                || clip.y < 0.0
+                || clip.x > CAPTURE_REGION_MAX_CSS_PIXELS
+                || clip.y > CAPTURE_REGION_MAX_CSS_PIXELS
+                || clip.width > CAPTURE_REGION_MAX_CSS_PIXELS
+                || clip.height > CAPTURE_REGION_MAX_CSS_PIXELS
+            {
+                return Err(crate::tools::browser::EngineError::new(format!(
+                    "screenshot selector {quoted} resolved to a clip outside the 4096 CSS-pixel region envelope; choose a smaller or nearer element."
+                )));
+            }
+            Ok(clip)
+        }
+        _ => Err(invalid()),
+    }
 }
 
 /// True when the document already declares its own `<base>` (TS `hasBaseHref`,

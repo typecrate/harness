@@ -395,6 +395,7 @@ fn click_spec(selector: &str) -> ClickSpec {
         selector: selector.to_string(),
         button: MouseButton::Left,
         double_click: false,
+        modifiers: Default::default(),
         timeout_ms: 1_000,
     }
 }
@@ -423,6 +424,7 @@ fn expected_report(
         dialog_dismissed: events.dialog_dismissed.clone(),
         dialog_accepted: events.dialog_accepted.clone(),
         popup_closed: events.popup_closed.clone(),
+        download_attempts: events.download_attempts.clone(),
         navigating: false,
         previous_url: previous_url.to_string(),
         url_changed: Some(true),
@@ -444,6 +446,7 @@ async fn same_entry_serializes_accept_and_dismiss_click_windows() {
             "accept A",
             Some("accept".to_string()),
         )],
+        download_attempts: Vec::new(),
         popup_closed: vec!["https://example.test/popup-a".to_string()],
     };
     let dismiss_events = OperationEvents {
@@ -453,6 +456,7 @@ async fn same_entry_serializes_accept_and_dismiss_click_windows() {
             Some("dismiss".to_string()),
         )],
         dialog_accepted: Vec::new(),
+        download_attempts: Vec::new(),
         popup_closed: vec!["https://example.test/popup-b".to_string()],
     };
     install_script(
@@ -552,6 +556,7 @@ async fn independent_entries_overlap_without_sharing_receipts() {
             "first",
             Some("accept".to_string()),
         )],
+        download_attempts: Vec::new(),
         popup_closed: vec!["https://example.test/first-popup".to_string()],
     };
     let second_events = OperationEvents {
@@ -561,6 +566,7 @@ async fn independent_entries_overlap_without_sharing_receipts() {
             Some("dismiss".to_string()),
         )],
         dialog_accepted: Vec::new(),
+        download_attempts: Vec::new(),
         popup_closed: vec!["https://example.test/second-popup".to_string()],
     };
     install_script(
@@ -653,6 +659,7 @@ async fn click_errors_release_the_operation_guard() {
             Some("dismiss".to_string()),
         )],
         dialog_accepted: Vec::new(),
+        download_attempts: Vec::new(),
         popup_closed: vec!["https://example.test/after-popup".to_string()],
     };
     install_script(
@@ -731,6 +738,7 @@ async fn timeout_releases_the_operation_guard_without_a_new_deadline() {
             "after timeout",
             Some("accept".to_string()),
         )],
+        download_attempts: Vec::new(),
         popup_closed: vec!["https://example.test/timeout-popup".to_string()],
     };
     install_script(
@@ -813,6 +821,7 @@ async fn public_selected_page_press_uses_the_entry_guard() {
             "key A",
             Some("accept".to_string()),
         )],
+        download_attempts: Vec::new(),
         popup_closed: vec!["https://example.test/key-popup-a".to_string()],
     };
     let second_events = OperationEvents {
@@ -822,6 +831,7 @@ async fn public_selected_page_press_uses_the_entry_guard() {
             Some("dismiss".to_string()),
         )],
         dialog_accepted: Vec::new(),
+        download_attempts: Vec::new(),
         popup_closed: vec!["https://example.test/key-popup-b".to_string()],
     };
     install_script(

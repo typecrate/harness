@@ -193,8 +193,27 @@ fn r9_catalogue_declares_the_public_schemas_and_bounds() {
     assert_eq!(
         browser["properties"]["action"]["enum"],
         json!([
-            "start", "navigate", "list", "kill", "killAll", "snapshot", "scroll", "hover", "drag",
-            "pages", "back", "forward", "reload", "resize", "logs", "state"
+            "start",
+            "navigate",
+            "list",
+            "kill",
+            "killAll",
+            "snapshot",
+            "scroll",
+            "hover",
+            "drag",
+            "pages",
+            "back",
+            "forward",
+            "reload",
+            "resize",
+            "logs",
+            "state",
+            "openPage",
+            "wait",
+            "selectPage",
+            "selectOption",
+            "clickAt"
         ])
     );
     assert_eq!(browser["properties"]["maxBytes"]["minimum"], json!(1));
@@ -229,8 +248,14 @@ fn r9_catalogue_declares_the_public_schemas_and_bounds() {
     assert_eq!(press["properties"]["timeoutMs"]["default"], json!(10000));
 
     let attach = schema("userAttach");
-    assert_eq!(attach["required"], json!(["selector", "path"]));
+    assert_eq!(attach["required"], json!(["selector"]));
     assert_eq!(attach["properties"]["path"]["maxLength"], json!(4096));
+    assert_eq!(attach["properties"]["paths"]["minItems"], json!(1));
+    assert_eq!(attach["properties"]["paths"]["maxItems"], json!(16));
+    assert_eq!(
+        click["properties"]["modifiers"]["items"]["enum"],
+        json!(["ctrl", "shift", "alt", "meta"])
+    );
     assert!(
         attach["properties"]["path"]["description"]
             .as_str()

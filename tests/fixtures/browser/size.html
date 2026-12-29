@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Encoding-size browser capture fixture</title>
+  </head>
+  <body>
+    <script>
+      // Deterministic high-entropy marks make the encoded size sensitive to the rung.
+      let seed = 0x5eed;
+      for (let index = 0; index < 1200; index += 1) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        const mark = document.createElement('i');
+        mark.style.cssText = `position:absolute;left:${seed % 1280}px;top:${(seed >>> 8) % 720}px;width:3px;height:3px;background:hsl(${seed % 360} 90% 50%)`;
+        document.body.append(mark);
+      }
+    </script>
+  </body>
+</html>

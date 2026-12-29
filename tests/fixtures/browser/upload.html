@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Upload core</title></head>
+<body>
+  <input id="upload" name="upload" type="file">
+  <div id="upload-state">none</div>
+  <script>
+    document.getElementById('upload').addEventListener('change', (event) => {
+      const files = Array.from(event.currentTarget.files || []);
+      document.getElementById('upload-state').textContent = files.map((file) => `${file.name}:${file.size}`).join(',');
+    });
+  </script>
+</body>
+</html>

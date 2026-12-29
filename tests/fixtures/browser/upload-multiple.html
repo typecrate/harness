@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Multiple upload</title>
+<input id="upload" type="file" multiple>
+<input id="single-file" type="file">
+<pre id="upload-state">unchanged</pre>
+<script>
+  const input = document.querySelector('#upload');
+  input.addEventListener('change', () => {
+    document.querySelector('#upload-state').textContent = JSON.stringify(
+      Array.from(input.files).map(file => [file.name, file.size])
+    );
+  });
+</script>

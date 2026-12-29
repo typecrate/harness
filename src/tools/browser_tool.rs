@@ -1,6 +1,7 @@
 //! The `browser` tool door (W4): the lifecycle table over the instance registry —
 //! `start`/`navigate`/`list`/`kill`/`killAll`, the S1/S2/S9 `snapshot`/`scroll`/`hover`/`drag`
-//! actions, the S5/S6 `pages`/history/`resize` doors, and the S8/S10 `logs`/`state` doors. The
+//! actions, the S5/S6 `pages`/history/`resize` doors, the S8/S10 `logs`/`state` doors, and the
+//! T1 `openPage`/`wait`/`selectPage` and T2 `selectOption`/`clickAt` additions. The
 //! per-action argument tables retain their named-drop refusal sentences, and the result projections
 //! include stable page receipts, bounded log drains, and credential-free storage-state receipts.
 //!
@@ -33,22 +34,50 @@ use crate::tools::browser::capture::{
     TIMEOUT_MS_MIN, percent_decode_path,
 };
 use crate::tools::browser::gate::normalize_page_url;
-use crate::tools::browser::instances::{InstanceRequest, InstanceStartOptions};
+use crate::tools::browser::instances::InstanceRequest;
 use crate::tools::browser::{
-    BrowserLogReceipt, BrowserStateLoadReceipt, BrowserStateSaveReceipt, DEFAULT_DRAG_STEPS,
-    DEFAULT_LOG_MAX_BYTES, DEFAULT_SNAPSHOT_MAX_BYTES, DragSpec, HistoryAction, HistoryReport,
-    HoverSpec, InstanceLauncher, InstanceSummary, InteractionReport, LogKind, MAX_DRAG_STEPS,
-    MAX_LOG_MAX_BYTES, PageInfo, PageReceipt, PopupOpened, PopupPosture, ResizeReport,
-    STATE_PATH_MAX_BYTES, ScrollSpec, ScrollTarget, SnapshotMode, SnapshotSpec,
+    BrowserLogReceipt, BrowserStateLoadReceipt, BrowserStateSaveReceipt, CLICK_COORDINATE_MAX,
+    ClickAtSpec, DEFAULT_DRAG_STEPS, DEFAULT_LOG_MAX_BYTES, DEFAULT_SNAPSHOT_MAX_BYTES, DragSpec,
+    HistoryAction, HistoryReport, HoverSpec, InstanceLauncher, InstanceSummary, InteractionReport,
+    LogKind, MAX_DRAG_STEPS, MAX_LOG_MAX_BYTES, MouseButton, NavigationOptions, PageInfo,
+    PageReceipt, PageSource, PopupOpened, PopupPosture, ResizeReport,
+    SELECT_OPTION_VALUE_CHARS_MAX, SELECT_OPTION_VALUES_MAX, STATE_PATH_MAX_BYTES, ScrollSpec,
+    ScrollTarget, SelectOptionSpec, SettleRequest, SnapshotMode, SnapshotSpec, ViewportPatch,
+    WaitUntil,
 };
-use crate::tools::surface::{self, read_number, read_selector, read_url, read_viewport};
+use crate::tools::browser_gap_fixes::read_modifiers;
+use crate::tools::surface::{
+    self, read_number, read_selector, read_url, read_viewport, read_viewport_patch,
+};
 
-// The original lifecycle actions keep their order; S1/S2/S9 append their public doors, S5/S6
-// append page listing/history/resize, and S8/S10 append logs/state without renumbering any action.
-const ACTIONS: [&str; 16] = [
-    "start", "navigate", "list", "kill", "killAll", "snapshot", "scroll", "hover", "drag", "pages",
-    "back", "forward", "reload", "resize", "logs", "state",
+// The original lifecycle actions keep their order; every later capability is appended. T1 adds
+// openPage/wait/selectPage after `state`; resize keeps its index and only gains patch semantics.
+// T2 appends selectOption/clickAt without renumbering any existing action.
+const ACTIONS: [&str; 21] = [
+    "start",
+    "navigate",
+    "list",
+    "kill",
+    "killAll",
+    "snapshot",
+    "scroll",
+    "hover",
+    "drag",
+    "pages",
+    "back",
+    "forward",
+    "reload",
+    "resize",
+    "logs",
+    "state",
+    "openPage",
+    "wait",
+    "selectPage",
+    "selectOption",
+    "clickAt",
 ];
+
+const WAIT_DELAY_MS_MAX: u64 = 10_000;
 
 // Public snapshot pages are deliberately capped below the harness result-delivery ceiling.
 const SNAPSHOT_MAX_BYTES: u64 = 262_144;
@@ -196,6 +225,54 @@ fn source_count(object: &serde_json::Map<String, Value>) -> usize {
         .count()
 }
 
+/// Resolve openPage's zero-or-one source with the same readers and file/URL gates as start and
+/// navigate. No source is the explicit about:blank target; `baseUrl` remains HTML-only. Every
+/// openPage source inherits the opener's current width, height and DPR; there is deliberately no
+/// per-call `viewport` override (that option belongs to start/resize only).
+fn read_open_page_source(
+    object: &serde_json::Map<String, Value>,
+    cwd: &Path,
+) -> Result<PageSource, String> {
+    if source_count(object) > 1 {
+        return Err(
+            "browser action \"openPage\" accepts only one page source: pass at most one of \"url\", \"html\", or \"file\"."
+                .to_string(),
+        );
+    }
+    if object.contains_key("baseUrl") && !object.contains_key("html") {
+        return Err("browser \"baseUrl\" is only accepted with \"html\"; a url or file is already its own base.".to_string());
+    }
+
+    let html = read_html_source(object)?;
+    let file = match object.get("file") {
+        None => None,
+        Some(value) => Some(read_local_file_source(
+            value.as_str().ok_or(
+                "browser \"file\" must be a path to a local .html, .htm, .xhtml, or .svg file.",
+            )?,
+            cwd,
+        )?),
+    };
+    let (url, url_file) = read_url_or_file(object.get("url"), cwd)?;
+    let file = url_file.or(file);
+
+    if let Some((html, base_url)) = html {
+        return Ok(PageSource::Html { html, base_url });
+    }
+    if let Some(file) = file {
+        return Ok(PageSource::File(file));
+    }
+    if let Some(url) = url {
+        return Ok(PageSource::Url(url));
+    }
+    // Empty HTML is the internal blank sentinel; the public html reader rejects an explicitly
+    // supplied empty string, so this sentinel is reachable only when no source was provided.
+    Ok(PageSource::Html {
+        html: String::new(),
+        base_url: None,
+    })
+}
+
 /// The start/navigate projection (TS `:1576-1581`, `:1628-1633`): the id is the whole
 /// point, `url`/`title` ride along, and operation news appears only when the core recorded
 /// it. The shared projector keeps the URL-aware refusal note and dialog/popup/navigation
@@ -240,6 +317,18 @@ fn page_receipt_json(report: &PageReceipt) -> Value {
     surface::insert_page_receipt_extras(&mut object, report);
 
     Value::Object(object)
+}
+
+/// Project the stable identity shared by openPage, wait and selectPage. These actions do not
+/// invent navigation bookkeeping; `pageId` names the stable page while `id` names its instance.
+fn page_info_receipt_json(browser_id: &str, page: &PageInfo) -> Value {
+    json!({
+        "id": browser_id,
+        "pageId": page.id.clone(),
+        "url": page.url.clone(),
+        "title": page.title.clone(),
+        "primary": page.primary,
+    })
 }
 
 fn history_json(report: &HistoryReport) -> Value {
@@ -371,6 +460,46 @@ fn read_coordinate(value: Option<&Value>, name: &str) -> Result<Option<f64>, Str
     }
 }
 
+/// clickAt requires both viewport axes. Scroll keeps its optional/negative coordinate grammar;
+/// this separate reader applies clickAt's non-negative viewport bound without changing scroll.
+fn read_click_coordinate(
+    object: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<f64, String> {
+    let coordinate = read_coordinate(object.get(name), name)?.ok_or_else(|| {
+        format!("browser action \"clickAt\" needs a finite \"{name}\" coordinate.")
+    })?;
+    if !(0.0..=CLICK_COORDINATE_MAX).contains(&coordinate) {
+        return Err(format!(
+            "browser \"{name}\" must be between 0 and {CLICK_COORDINATE_MAX} CSS pixels; received {coordinate}."
+        ));
+    }
+    Ok(coordinate)
+}
+
+/// Read selectOption's values-only array. Empty option values are legal; count, per-value length,
+/// and duplicate requests are validated by SelectOptionSpec before any page mutation.
+fn read_select_values(object: &serde_json::Map<String, Value>) -> Result<Vec<String>, String> {
+    let entries = object
+        .get("values")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            format!(
+                "browser \"values\" must be an array of 1 to {SELECT_OPTION_VALUES_MAX} option value strings."
+            )
+        })?;
+    entries
+        .iter()
+        .map(|entry| {
+            entry.as_str().map(str::to_string).ok_or_else(|| {
+                format!(
+                    "browser selectOption values must contain only strings of at most {SELECT_OPTION_VALUE_CHARS_MAX} characters."
+                )
+            })
+        })
+        .collect()
+}
+
 /// The schema is shared by every action, so each new branch closes its own argument table. This
 /// prevents a property intended for another action from being silently ignored by direct callers.
 fn ensure_action_arguments(
@@ -410,6 +539,37 @@ fn read_state_op(object: &serde_json::Map<String, Value>) -> Result<&str, String
         "save" | "load" => Ok(op),
         _ => Err("browser state \"op\" must be \"save\" or \"load\".".to_string()),
     }
+}
+
+/// Read start/navigate lifecycle options. Omission is load plus exactly zero delay—not the
+/// screenshot door's 300 ms capture default—and the dialog policy is one operation only.
+fn read_navigation_options(
+    object: &serde_json::Map<String, Value>,
+) -> Result<NavigationOptions, String> {
+    let wait_until = surface::read_enum(
+        "browser",
+        object.get("waitUntil"),
+        "waitUntil",
+        &["load", "domcontentloaded", "networkidle"],
+        "load",
+    )?;
+    let wait_until = WaitUntil::parse(&wait_until).ok_or_else(|| {
+        "browser \"waitUntil\" must be one of: load, domcontentloaded, networkidle.".to_string()
+    })?;
+    let delay_ms = read_number(
+        "browser",
+        object.get("delayMs"),
+        "delayMs",
+        0,
+        WAIT_DELAY_MS_MAX,
+        0,
+    )?;
+    let dialog = surface::read_dialog_policy("browser", object.get("dialog"))?;
+    Ok(NavigationOptions {
+        wait_until,
+        delay_ms,
+        dialog,
+    })
 }
 
 /// Resolve one explicit local state path against the call's working directory. The raw path is
@@ -516,7 +676,10 @@ pub async fn run<L: InstanceLauncher>(
         .to_string();
     // Hover/drag are interactions (10 s default); every pre-existing action keeps the 30 s
     // launch/list timeout read, including its former argument-error ordering.
-    let timeout_default = if matches!(action.as_str(), "hover" | "drag") {
+    let timeout_default = if matches!(
+        action.as_str(),
+        "hover" | "drag" | "selectOption" | "clickAt"
+    ) {
         DEFAULT_INTERACTION_TIMEOUT_MS
     } else {
         DEFAULT_TIMEOUT_MS
@@ -544,8 +707,24 @@ pub async fn run<L: InstanceLauncher>(
             if rejects_extras(
                 object,
                 &[
-                    "selector", "mode", "offset", "to", "x", "y", "source", "target", "steps",
-                    "page", "kind", "op", "path",
+                    "selector",
+                    "container",
+                    "mode",
+                    "offset",
+                    "to",
+                    "x",
+                    "y",
+                    "source",
+                    "target",
+                    "steps",
+                    "page",
+                    "kind",
+                    "op",
+                    "path",
+                    "values",
+                    "modifiers",
+                    "button",
+                    "doubleClick",
                 ],
             ) {
                 return Err("browser action \"start\" does not accept snapshot, scroll, hover, or drag arguments.".to_string());
@@ -584,6 +763,12 @@ pub async fn run<L: InstanceLauncher>(
                 "close",
             )?;
             let popup_posture = PopupPosture::parse(&popup_posture).map_err(|error| error.0)?;
+            let navigation = read_navigation_options(object)?;
+            if navigation.wait_until != WaitUntil::Load
+                && (source.is_some() || (url.is_none() && file.is_none()))
+            {
+                return Err("browser start supports only waitUntil \"load\" with an \"html\" or blank source; use \"load\" or omit it.".to_string());
+            }
 
             let request = InstanceRequest {
                 url,
@@ -596,9 +781,10 @@ pub async fn run<L: InstanceLauncher>(
             let outcome = tokio::select! {
                 biased;
                 () = signal.cancelled() => Err("browser start was cancelled.".to_string()),
-                outcome = registry.start_with_options(
+                outcome = registry.start_with_navigation_options(
                     request,
-                    InstanceStartOptions::with_popup_posture(popup_posture),
+                    popup_posture,
+                    navigation,
                 ) => outcome.map_err(|error| error.0),
             }?;
             let opened = registry
@@ -631,8 +817,25 @@ pub async fn run<L: InstanceLauncher>(
             if rejects_extras(
                 object,
                 &[
-                    "selector", "mode", "maxBytes", "offset", "to", "x", "y", "source", "target",
-                    "steps", "popups", "kind", "op", "path",
+                    "selector",
+                    "container",
+                    "mode",
+                    "maxBytes",
+                    "offset",
+                    "to",
+                    "x",
+                    "y",
+                    "source",
+                    "target",
+                    "steps",
+                    "popups",
+                    "kind",
+                    "op",
+                    "path",
+                    "values",
+                    "modifiers",
+                    "button",
+                    "doubleClick",
                 ],
             ) {
                 return Err("browser action \"navigate\" does not accept snapshot, scroll, hover, or drag arguments.".to_string());
@@ -654,6 +857,10 @@ pub async fn run<L: InstanceLauncher>(
             // A file URL is normalized into the local source so the registry retains its
             // directory grant; HTTP(S) URLs continue through the unchanged URL-only gate.
             let file = url_file.or(file);
+            let navigation = read_navigation_options(object)?;
+            if navigation.wait_until != WaitUntil::Load && source.is_some() {
+                return Err("browser navigate supports only waitUntil \"load\" with an \"html\" source; use \"load\" or omit it.".to_string());
+            }
 
             let request = InstanceRequest {
                 url,
@@ -666,8 +873,16 @@ pub async fn run<L: InstanceLauncher>(
             let cancelled = format!("browser navigate in {id} was cancelled.");
             let operation = async {
                 match page_id.as_deref() {
-                    Some(page_id) => registry.navigate_page(&id, page_id, request).await,
-                    None => registry.navigate(&id, request).await,
+                    Some(page_id) => {
+                        registry
+                            .navigate_page_with_options(&id, page_id, request, navigation)
+                            .await
+                    }
+                    None => {
+                        registry
+                            .navigate_with_options(&id, request, navigation)
+                            .await
+                    }
                 }
             };
             let summary = tokio::select! {
@@ -705,7 +920,7 @@ pub async fn run<L: InstanceLauncher>(
                 "browser",
                 object.get("mode"),
                 "mode",
-                &["text", "aria"],
+                &["text", "aria", "html"],
                 "text",
             )?;
             let mode = SnapshotMode::parse(&mode).map_err(|error| error.0)?;
@@ -774,11 +989,30 @@ pub async fn run<L: InstanceLauncher>(
             ensure_action_arguments(
                 object,
                 "scroll",
-                &["id", "page", "to", "x", "y", "selector", "timeoutMs"],
+                &[
+                    "id",
+                    "page",
+                    "to",
+                    "x",
+                    "y",
+                    "selector",
+                    "container",
+                    "timeoutMs",
+                ],
             )?;
             let id = surface::read_instance_id("browser", object.get("id"), "id")?;
             let page_id = surface::read_page_id("browser", object.get("page"))?;
             let selector = optional_selector(object)?;
+            let container = match object.get("container") {
+                None => None,
+                Some(value) => Some(read_selector("browser", Some(value), "container")?),
+            };
+            if selector.is_some() && container.is_some() {
+                return Err(
+                    "browser action \"scroll\" selector and container are mutually exclusive; centre selector or scroll container, not both."
+                        .to_string(),
+                );
+            }
 
             // Core centres a selector and THEN performs its destination scroll. Selector-only is
             // therefore By(0, 0): a default Top destination would undo the centre. Any explicit
@@ -828,6 +1062,7 @@ pub async fn run<L: InstanceLauncher>(
                 x: if selector.is_some() { Some(0.0) } else { x },
                 y: if selector.is_some() { Some(0.0) } else { y },
                 selector,
+                container,
             };
             spec.validate().map_err(|error| error.0)?;
             let cancelled = format!("browser scroll in {id} was cancelled.");
@@ -836,8 +1071,12 @@ pub async fn run<L: InstanceLauncher>(
                 () = signal.cancelled() => return Err(cancelled),
                 outcome = async {
                     match page_id.as_deref() {
-                        Some(page_id) => registry.scroll_page(&id, page_id, &spec).await,
-                        None => registry.scroll(&id, &spec).await,
+                        Some(page_id) => {
+                            registry
+                                .scroll_page_with_timeout(&id, page_id, &spec, timeout_ms)
+                                .await
+                        }
+                        None => registry.scroll_with_timeout(&id, &spec, timeout_ms).await,
                     }
                 } => outcome.map_err(|error| error.0)?,
             };
@@ -862,6 +1101,24 @@ pub async fn run<L: InstanceLauncher>(
                 json!(report.scroll.viewport_height),
             );
             object.insert("atBottom".to_owned(), json!(report.scroll.at_bottom));
+            // Container geometry is additive and namespaced; legacy scrollY/scrollHeight/etc.
+            // remain DOCUMENT values and their no-container receipt shape is byte-compatible.
+            if let Some(container) = report.scroll.container.as_ref() {
+                object.insert(
+                    "containerScroll".to_owned(),
+                    json!({
+                        "selector": container.selector,
+                        "scrollLeft": container.scroll_left,
+                        "scrollTop": container.scroll_top,
+                        "scrollWidth": container.scroll_width,
+                        "scrollHeight": container.scroll_height,
+                        "clientWidth": container.client_width,
+                        "clientHeight": container.client_height,
+                        "atBottom": container.at_bottom,
+                        "atRight": container.at_right,
+                    }),
+                );
+            }
             Ok(result)
         }
 
@@ -1003,16 +1260,18 @@ pub async fn run<L: InstanceLauncher>(
             let page_id = surface::read_page_id("browser", object.get("page"))?;
             if !object.contains_key("viewport") {
                 return Err(
-                    "browser action \"resize\" needs a \"viewport\" object with \"width\" and \"height\"."
+                    "browser action \"resize\" needs a \"viewport\" object; omitted width, height, and deviceScaleFactor preserve the selected page."
                         .to_string(),
                 );
             }
-            let viewport = read_viewport("browser", object.get("viewport"))?;
+            // Only this action parses a patch. Start keeps read_viewport's global defaults and
+            // screenshot keeps its own full ViewportSpec implementation untouched.
+            let viewport: ViewportPatch = read_viewport_patch("browser", object.get("viewport"))?;
             let cancelled = format!("browser resize in {id} was cancelled.");
             let report = tokio::select! {
                 biased;
                 () = signal.cancelled() => return Err(cancelled),
-                outcome = registry.resize_action(&id, page_id.as_deref(), viewport) => outcome.map_err(|error| error.0)?,
+                outcome = registry.resize_patch_action_with_timeout(&id, page_id.as_deref(), viewport, timeout_ms) => outcome.map_err(|error| error.0)?,
             };
 
             Ok(resize_json(&report))
@@ -1092,13 +1351,231 @@ pub async fn run<L: InstanceLauncher>(
             }
         }
 
+        // T1 #1 — explicit page creation. This branch must precede the killAll fallback: an
+        // appended action can never be mistaken for a request to close every instance.
+        "openPage" => {
+            ensure_action_arguments(
+                object,
+                "openPage",
+                &["id", "url", "html", "file", "baseUrl", "timeoutMs"],
+            )?;
+            let id = surface::read_instance_id("browser", object.get("id"), "id")?;
+            let source = read_open_page_source(object, cwd)?;
+            let cancelled = format!("browser openPage in {id} was cancelled.");
+            let page = tokio::select! {
+                biased;
+                () = signal.cancelled() => return Err(cancelled),
+                outcome = registry.open_page(&id, source, timeout_ms) => outcome.map_err(|error| error.0)?,
+            };
+            Ok(page_info_receipt_json(&id, &page))
+        }
+
+        // T1 #8 — real attached-selector wait through the existing SettleRequest/handle path.
+        "wait" => {
+            ensure_action_arguments(
+                object,
+                "wait",
+                &["id", "page", "selector", "delayMs", "timeoutMs"],
+            )?;
+            let id = surface::read_instance_id("browser", object.get("id"), "id")?;
+            let page_id = surface::read_page_id("browser", object.get("page"))?;
+            let selector = read_selector("browser", object.get("selector"), "selector")?;
+            // Unlike screenshot's 300 ms capture default, wait's omitted delay is exactly zero.
+            let delay_ms = read_number(
+                "browser",
+                object.get("delayMs"),
+                "delayMs",
+                0,
+                WAIT_DELAY_MS_MAX,
+                0,
+            )?;
+            let request = SettleRequest {
+                wait_for_selector: Some(selector),
+                delay_ms,
+            };
+            let cancelled = format!("browser wait in {id} was cancelled.");
+            let page = tokio::select! {
+                biased;
+                () = signal.cancelled() => return Err(cancelled),
+                outcome = registry.wait_action(&id, page_id.as_deref(), request, timeout_ms) => outcome.map_err(|error| error.0)?,
+            };
+            let mut receipt = page_info_receipt_json(&id, &page);
+            receipt
+                .as_object_mut()
+                .expect("wait receipt object")
+                .insert("waited".to_owned(), json!(true));
+            Ok(receipt)
+        }
+
+        // T1 #12 — change default routing, not the visible OS/browser tab activation.
+        "selectPage" => {
+            ensure_action_arguments(object, "selectPage", &["id", "page", "timeoutMs"])?;
+            let id = surface::read_instance_id("browser", object.get("id"), "id")?;
+            let page_id = surface::read_page_id("browser", object.get("page"))?
+                .ok_or_else(|| "browser action \"selectPage\" needs a \"page\" id.".to_string())?;
+            let cancelled = format!("browser selectPage in {id} was cancelled.");
+            let page = tokio::select! {
+                biased;
+                () = signal.cancelled() => return Err(cancelled),
+                outcome = registry.select_primary_page_with_timeout(&id, &page_id, timeout_ms) => outcome.map_err(|error| error.0)?,
+            };
+            Ok(page_info_receipt_json(&id, &page))
+        }
+
+        // T2 #2 — values-only native select mutation through the strict frame-aware script seam.
+        "selectOption" => {
+            ensure_action_arguments(
+                object,
+                "selectOption",
+                &["id", "page", "selector", "values", "dialog", "timeoutMs"],
+            )?;
+            let id = surface::read_instance_id("browser", object.get("id"), "id")?;
+            let page_id = surface::read_page_id("browser", object.get("page"))?;
+            let selector = read_selector("browser", object.get("selector"), "selector")?;
+            let spec = SelectOptionSpec {
+                selector,
+                values: read_select_values(object)?,
+            };
+            spec.validate().map_err(|error| error.0)?;
+            let dialog = surface::read_dialog_policy("browser", object.get("dialog"))?;
+            let cancelled = format!("browser selectOption in {id} was cancelled.");
+            let operation = async {
+                match page_id.as_deref() {
+                    Some(page_id) => {
+                        registry
+                            .select_option_page(&id, page_id, &spec, timeout_ms, dialog)
+                            .await
+                    }
+                    None => registry.select_option(&id, &spec, timeout_ms, dialog).await,
+                }
+            };
+            let report = tokio::select! {
+                biased;
+                () = signal.cancelled() => return Err(cancelled),
+                outcome = operation => outcome.map_err(|error| error.0)?,
+            };
+            let page = match page_id.as_deref() {
+                Some(page_id) => Some(current_page(registry, &id, Some(page_id)).await?),
+                None => None,
+            };
+            let opened = current_popup_opened(registry, &id, page_id.as_deref()).await?;
+            Ok(page_interaction_receipt(
+                &report,
+                "id",
+                Some("selected"),
+                page.as_ref(),
+                &opened,
+            ))
+        }
+
+        // T2 #3/#4 — direct viewport click with the same modifier vocabulary as userClick.
+        "clickAt" => {
+            ensure_action_arguments(
+                object,
+                "clickAt",
+                &[
+                    "id",
+                    "page",
+                    "x",
+                    "y",
+                    "button",
+                    "doubleClick",
+                    "dialog",
+                    "modifiers",
+                    "timeoutMs",
+                ],
+            )?;
+            let id = surface::read_instance_id("browser", object.get("id"), "id")?;
+            let page_id = surface::read_page_id("browser", object.get("page"))?;
+            let x = read_click_coordinate(object, "x")?;
+            let y = read_click_coordinate(object, "y")?;
+            let button = surface::read_enum(
+                "browser",
+                object.get("button"),
+                "button",
+                &["left", "right", "middle"],
+                "left",
+            )?;
+            let button = match button.as_str() {
+                "right" => MouseButton::Right,
+                "middle" => MouseButton::Middle,
+                _ => MouseButton::Left,
+            };
+            let double_click =
+                surface::read_boolean("browser", object.get("doubleClick"), "doubleClick", false)?;
+            let modifiers = read_modifiers("browser", object.get("modifiers"))?;
+            let dialog = surface::read_dialog_policy("browser", object.get("dialog"))?;
+            let spec = ClickAtSpec {
+                x,
+                y,
+                button,
+                double_click,
+                modifiers,
+            };
+            spec.validate().map_err(|error| error.0)?;
+            let cancelled = format!("browser clickAt in {id} was cancelled.");
+            let operation = async {
+                match page_id.as_deref() {
+                    Some(page_id) => {
+                        registry
+                            .click_at_page(&id, page_id, &spec, timeout_ms, dialog)
+                            .await
+                    }
+                    None => registry.click_at(&id, &spec, timeout_ms, dialog).await,
+                }
+            };
+            let report = tokio::select! {
+                biased;
+                () = signal.cancelled() => return Err(cancelled),
+                outcome = operation => outcome.map_err(|error| error.0)?,
+            };
+            let page = match page_id.as_deref() {
+                Some(page_id) => Some(current_page(registry, &id, Some(page_id)).await?),
+                None => None,
+            };
+            let opened = current_popup_opened(registry, &id, page_id.as_deref()).await?;
+            Ok(page_interaction_receipt(
+                &report,
+                "id",
+                Some("clicked"),
+                page.as_ref(),
+                &opened,
+            ))
+        }
+
         "list" => {
             if rejects_extras(
                 object,
                 &[
-                    "id", "url", "html", "file", "baseUrl", "viewport", "selector", "mode",
-                    "maxBytes", "offset", "to", "x", "y", "source", "target", "steps", "page",
-                    "kind", "op", "path", "popups",
+                    "id",
+                    "url",
+                    "html",
+                    "file",
+                    "baseUrl",
+                    "viewport",
+                    "selector",
+                    "container",
+                    "mode",
+                    "maxBytes",
+                    "offset",
+                    "to",
+                    "x",
+                    "y",
+                    "source",
+                    "target",
+                    "steps",
+                    "page",
+                    "kind",
+                    "op",
+                    "path",
+                    "popups",
+                    "waitUntil",
+                    "delayMs",
+                    "values",
+                    "modifiers",
+                    "dialog",
+                    "button",
+                    "doubleClick",
                 ],
             ) {
                 return Err("browser action \"list\" reports every live instance and takes no other argument.".to_string());
@@ -1128,9 +1605,33 @@ pub async fn run<L: InstanceLauncher>(
             if rejects_extras(
                 object,
                 &[
-                    "url", "html", "file", "baseUrl", "viewport", "selector", "mode", "maxBytes",
-                    "offset", "to", "x", "y", "source", "target", "steps", "popups", "kind", "op",
+                    "url",
+                    "html",
+                    "file",
+                    "baseUrl",
+                    "viewport",
+                    "selector",
+                    "container",
+                    "mode",
+                    "maxBytes",
+                    "offset",
+                    "to",
+                    "x",
+                    "y",
+                    "source",
+                    "target",
+                    "steps",
+                    "popups",
+                    "kind",
+                    "op",
                     "path",
+                    "waitUntil",
+                    "delayMs",
+                    "values",
+                    "modifiers",
+                    "dialog",
+                    "button",
+                    "doubleClick",
                 ],
             ) {
                 return Err("browser action \"kill\" closes one instance by \"id\" and takes no other argument.".to_string());
@@ -1166,9 +1667,35 @@ pub async fn run<L: InstanceLauncher>(
             if rejects_extras(
                 object,
                 &[
-                    "id", "url", "html", "file", "baseUrl", "viewport", "selector", "mode",
-                    "maxBytes", "offset", "to", "x", "y", "source", "target", "steps", "page",
-                    "kind", "op", "path", "popups",
+                    "id",
+                    "url",
+                    "html",
+                    "file",
+                    "baseUrl",
+                    "viewport",
+                    "selector",
+                    "container",
+                    "mode",
+                    "maxBytes",
+                    "offset",
+                    "to",
+                    "x",
+                    "y",
+                    "source",
+                    "target",
+                    "steps",
+                    "page",
+                    "kind",
+                    "op",
+                    "path",
+                    "popups",
+                    "waitUntil",
+                    "delayMs",
+                    "values",
+                    "modifiers",
+                    "dialog",
+                    "button",
+                    "doubleClick",
                 ],
             ) {
                 return Err("browser action \"killAll\" closes every live instance and takes no other argument.".to_string());

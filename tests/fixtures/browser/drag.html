@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Drag core</title></head>
+<body>
+  <ul id="list">
+    <li id="item-a" draggable="true">item-a</li>
+    <li id="item-b" draggable="true">item-b</li>
+    <li id="item-c" draggable="true">item-c</li>
+  </ul>
+  <script>
+    const list = document.getElementById('list');
+    let source = null;
+    list.addEventListener('dragstart', (event) => {
+      source = event.target.closest('li');
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', source.id);
+    });
+    list.addEventListener('dragover', (event) => {
+      if (event.target.closest('li')) event.preventDefault();
+    });
+    list.addEventListener('drop', (event) => {
+      event.preventDefault();
+      const target = event.target.closest('li');
+      if (source && target && source !== target) list.appendChild(source);
+      source = null;
+    });
+  </script>
+</body>
+</html>

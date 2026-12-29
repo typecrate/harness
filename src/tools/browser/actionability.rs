@@ -21,8 +21,12 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use super::logs::{redact_request_url, truncate_utf8};
+
 /// The JavaScript reason returned when a `>>` segment crosses an origin boundary.
 pub const CROSS_ORIGIN_FRAME_REASON: &str = "cross-origin-frame-not-supported";
+/// Bound untrusted frame diagnostics before they become model-facing error text.
+pub const CROSS_ORIGIN_FRAME_URL_MAX_BYTES: usize = 2_048;
 
 /// One monotonic budget shared by every stage of an interaction. Tokio's clock is used deliberately:
 /// paused-clock stub tests can advance it deterministically without changing production timeout APIs.
@@ -173,6 +177,31 @@ pub fn classify_actionability(value: &Value) -> ActionabilityStatus {
     }
 }
 
+/// Redact and bound one untrusted frame URL at the model-facing receipt boundary.
+pub(crate) fn redact_frame_url(raw: &str) -> String {
+    truncate_utf8(&redact_request_url(raw), CROSS_ORIGIN_FRAME_URL_MAX_BYTES)
+}
+
+/// Redact and bound the optional frame URL carried beside the stable reason marker. Missing or
+/// malformed diagnostics retain the original unit `CrossOriginFrame` failure for compatibility.
+fn cross_origin_frame_url(value: &Value) -> Option<String> {
+    Some(redact_frame_url(value.get("frameUrl")?.as_str()?))
+}
+
+fn cross_origin_actionability_failure(value: &Value) -> ActionabilityFailure {
+    match cross_origin_frame_url(value) {
+        Some(frame_url) => ActionabilityFailure::CrossOriginFrameWithUrl { frame_url },
+        None => ActionabilityFailure::CrossOriginFrame,
+    }
+}
+
+pub(crate) fn cross_origin_interaction_failure(value: &Value) -> InteractionFailure {
+    match cross_origin_frame_url(value) {
+        Some(frame_url) => InteractionFailure::CrossOriginFrameWithUrl { frame_url },
+        None => InteractionFailure::CrossOriginFrame,
+    }
+}
+
 /// Convert a non-actionability selector evaluator answer into the shared strict-mode grammar.
 /// `ready` (including a ready answer without coordinates) and malformed success payloads are left
 /// to the caller, which owns the operation-specific success field.
@@ -196,7 +225,7 @@ pub(crate) fn selector_status_failure(
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             if reason == CROSS_ORIGIN_FRAME_REASON {
-                Some(InteractionFailure::CrossOriginFrame)
+                Some(cross_origin_interaction_failure(value))
             } else {
                 Some(InteractionFailure::Other(super::EngineError::new(format!(
                     "{operation} {quoted} could not resolve its selector: {reason}."
@@ -277,7 +306,20 @@ pub(crate) fn selector_resolver_prefix(selector: &str) -> String {
         let win = window;
         let offsetX = 0;
         let offsetY = 0;
+        // Document-relative origins are kept separately from the viewport offsets used by
+        // actionability. Each iframe contributes its parent viewport rect plus the parent
+        // window's scroll, so nested same-origin frames accumulate in main-document space.
+        let documentOffsetX = 0;
+        let documentOffsetY = 0;
         const ancestors = [];
+        // Cap the untrusted CDP payload here. The Rust receipt boundary then strips credentials,
+        // query, and fragment before any model-facing sentence is built.
+        const crossOriginFrame = (frameUrl) => ({
+            status: 'waiting',
+            reason: 'cross-origin-frame-not-supported',
+            frameUrl: frameUrl ? frameUrl.slice(0, 4096) : '<redacted>'
+        });
+        let frameDiagnosticUrl = null;
         for (let index = 0; index < segments.length; index += 1) {
             const els = index === 0
                 ? document.querySelectorAll("#,
@@ -290,7 +332,7 @@ pub(crate) fn selector_resolver_prefix(selector: &str) -> String {
             if (els.length > 1) return { status: 'multiple', count: els.length };
             const el = els[0];
             if (index === segments.length - 1) {
-                return { status: 'ready', el, doc, win, ancestors, offsetX, offsetY };
+                return { status: 'ready', el, doc, win, ancestors, offsetX, offsetY, documentOffsetX, documentOffsetY };
             }
             if (el.tagName !== 'IFRAME') return { status: 'absent' };
 
@@ -302,8 +344,9 @@ pub(crate) fn selector_resolver_prefix(selector: &str) -> String {
             if (!el.hasAttribute('srcdoc') && el.getAttribute('src')) {
                 try {
                     const frameUrl = new URL(el.src, doc.baseURI);
+                    frameDiagnosticUrl = frameUrl.href;
                     if ((frameUrl.protocol === 'http:' || frameUrl.protocol === 'https:') && frameUrl.origin !== win.location.origin) {
-                        return { status: 'waiting', reason: 'cross-origin-frame-not-supported' };
+                        return crossOriginFrame(frameDiagnosticUrl);
                     }
                 } catch (_originError) {
                     // A malformed or relative URL is left to querySelector/contentDocument;
@@ -320,7 +363,7 @@ pub(crate) fn selector_resolver_prefix(selector: &str) -> String {
                 // frame. A null document with an accessible location is still loading.
                 if (!child && childWindow) void childWindow.location.href;
             } catch (_error) {
-                return { status: 'waiting', reason: 'cross-origin-frame-not-supported' };
+                return crossOriginFrame(frameDiagnosticUrl);
             }
             if (!child || !childWindow) return { status: 'absent' };
 
@@ -328,6 +371,11 @@ pub(crate) fn selector_resolver_prefix(selector: &str) -> String {
             // the padding box, while getBoundingClientRect describes the border box.
             offsetX += frameRect.left + el.clientLeft;
             offsetY += frameRect.top + el.clientTop;
+            // A frame rect is viewport-relative. Add the CURRENT document's scroll to obtain
+            // the child document's origin in the main document; the final target measurement
+            // adds its own window scroll in the same way.
+            documentOffsetX += frameRect.left + win.scrollX + el.clientLeft;
+            documentOffsetY += frameRect.top + win.scrollY + el.clientTop;
             doc = child;
             win = childWindow;
         }
@@ -543,7 +591,7 @@ pub(crate) async fn poll_actionability_with_deadline(
                     absent = false;
 
                     if reason == CROSS_ORIGIN_FRAME_REASON {
-                        return Err(ActionabilityFailure::CrossOriginFrame);
+                        return Err(cross_origin_actionability_failure(&value));
                     }
 
                     last = Some(reason.into_boxed_str());
@@ -576,6 +624,12 @@ pub enum ActionabilityFailure {
     /// A `>>` boundary crossed origins; same-origin contentDocument access cannot help.
     #[error("cross-origin frame not supported")]
     CrossOriginFrame,
+    /// The same stable failure kind with a redacted, bounded frame diagnostic.
+    #[error("cross-origin frame not supported at {frame_url}")]
+    CrossOriginFrameWithUrl {
+        /// Origin + pathname; credentials, query, and fragment are removed.
+        frame_url: String,
+    },
     /// The effective deadline passed.
     #[error("timed out after {timeout_ms} ms")]
     TimedOut {
@@ -607,6 +661,12 @@ pub enum InteractionFailure {
     /// A `>>` boundary crossed origins; no isolated CDP world is created in this wave.
     #[error("cross-origin frame not supported")]
     CrossOriginFrame,
+    /// The same stable failure kind with a redacted, bounded frame diagnostic.
+    #[error("cross-origin frame not supported at {frame_url}")]
+    CrossOriginFrameWithUrl {
+        /// Origin + pathname; credentials, query, and fragment are removed.
+        frame_url: String,
+    },
     /// The effective deadline passed.
     #[error("timed out after {timeout_ms} ms")]
     TimedOut {
@@ -628,6 +688,9 @@ impl From<ActionabilityFailure> for InteractionFailure {
         match failure {
             ActionabilityFailure::Multiple { count } => Self::Multiple { count },
             ActionabilityFailure::CrossOriginFrame => Self::CrossOriginFrame,
+            ActionabilityFailure::CrossOriginFrameWithUrl { frame_url } => {
+                Self::CrossOriginFrameWithUrl { frame_url }
+            }
             ActionabilityFailure::TimedOut {
                 timeout_ms,
                 last,
@@ -670,6 +733,23 @@ pub fn cross_origin_frame_sentence(tool: &str, selector: &str, browser_id: &str)
 
     format!(
         "{tool} {quoted} in {browser_id}: cross-origin frame not supported; use a same-origin iframe."
+    )
+}
+
+/// Include a safe frame destination when Chromium supplied one. The URL is redacted again at this
+/// final boundary so direct callers cannot accidentally reintroduce userinfo, query, or fragment.
+#[must_use]
+pub fn cross_origin_frame_diagnostic_sentence(
+    tool: &str,
+    selector: &str,
+    browser_id: &str,
+    frame_url: &str,
+) -> String {
+    let quoted = json!(selector).to_string();
+    let frame_url = json!(redact_frame_url(frame_url)).to_string();
+
+    format!(
+        "{tool} {quoted} in {browser_id}: cross-origin frame not supported at {frame_url}; navigate directly to the frame when appropriate, or use a same-origin iframe."
     )
 }
 

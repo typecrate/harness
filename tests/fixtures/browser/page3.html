@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<!-- D3 (iframe), D4 (dialogs), D5 (popup), S9 (hover). -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Probe Three</title>
+<style>
+  body { font-family: sans-serif; margin: 20px; }
+  #spacer { height: 3000px; background: #f4f4ff; }
+  #hidden { display: none; }
+  #hoverbox:hover #revealed { display: block; }
+  #revealed { display: none; color: #a00; }
+  iframe { width: 400px; height: 150px; border: 1px solid #888; }
+</style>
+</head>
+<body>
+<h1>Probe Three</h1>
+<div id="status">status: idle</div>
+
+<button id="alertbtn" onclick="alert('I am a modal dialog'); markDialog('alert-returned')">Fire alert()</button>
+<button id="confbtn" onclick="const result=confirm('ok?'); document.getElementById('status').textContent='confirm returned '+result; markDialog('confirm-'+result)">Fire confirm()</button>
+<button id="promptbtn" onclick="const answer=prompt('Name?',''); document.getElementById('status').textContent='prompt returned '+answer; markDialog('prompt-'+answer)">Fire prompt()</button>
+<a id="pop" href="page2.html" target="_blank">opens new tab (target=_blank)</a>
+
+<div id="hoverbox" style="padding:10px;border:1px solid #ccc">hover over me<div id="revealed">REVEALED BY HOVER</div></div>
+
+<div id="hidden">I am display:none until JS shows me</div>
+<button id="showhidden" onclick="document.getElementById('hidden').style.display='block'">show hidden div</button>
+
+<iframe id="fr" src="frame.html"></iframe>
+
+<div id="spacer">spacer 3000px</div>
+<button id="deep" onclick="document.getElementById('status').textContent='status: DEEP BUTTON CLICKED'">I am 3000px below the fold</button>
+<script>
+  // Top-level markers let the opt-in live tests verify that each dialog handler resumed.
+  function markDialog(id) {
+    const marker = document.createElement('div');
+    marker.hidden = true;
+    marker.id = id;
+    document.body.appendChild(marker);
+  }
+</script>
+</body>
+</html>

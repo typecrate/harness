@@ -17,16 +17,16 @@
 //!   `sessionsBySessionIdSampleStream`: the SSE arm of the same sample (`SampleStreamFrame`).
 //!
 //! The held-back set is now EMPTY: every template and operation of the contract is mounted in
-//! `ROUTES`, and the last test below re-reads both TypeScript files and pins exactly that - a new
+//! `ROUTES`, and the last test below re-reads the TypeScript contract and pins exactly that - a new
 //! contract route (or a gap that reopens) still fails it.
 //!
 //! Every number and every path below is copied from the TypeScript source of record
-//! (`packages/underload/harness/src/engine/shared/harness-api.ts:54`, the `HARNESS_PATH_TEMPLATES`
-//! table, and the `routes` object of `server/api.ts`), NOT observed from this Rust build, and the list
-//! is deliberately duplicated here: a table that silently loses a route, gains one, or REORDERS one
+//! (`packages/loadscript/harness/src/shared/harness-api.ts`, the marked `HARNESS_PATH_TEMPLATES`
+//! and `HARNESS_OPERATIONS` generated blocks), NOT observed from this Rust build, and the list is
+//! deliberately duplicated here: a table that silently loses a route, gains one, or REORDERS one
 //! changes which handler answers an ambiguous path (`api.ts` `matchRoute` returns the FIRST fit in
-//! template-table order), and nothing else in the suite notices. The last test re-reads both
-//! TypeScript files and pins the exact gap, so it is a checked fact rather than a comment.
+//! template-table order), and nothing else in the suite notices. The last test re-reads the marked
+//! generated blocks and pins the exact gap, so it is a checked fact rather than a comment.
 //!
 //! This file is also the answer to the verification finding "no test references `ROUTES`": the boot
 //! document's link map, the 405 sentences and the playground listing all read this table, and until
@@ -583,6 +583,9 @@ fn the_eighty_one_operation_names_are_the_ones_the_native_surface_describes() {
 // The gap, pinned against the contract source instead of remembered
 // ---------------------------------------------------------------------------
 
+/// The current TypeScript authority for both generated route blocks.
+const CONTRACT_AUTHORITY: &str = "packages/loadscript/harness/src/shared/harness-api.ts";
+
 /// Reads one file out of the TypeScript source of record. The path is repo-root relative, and the
 /// pin fails loudly (rather than skipping) when the file is missing: a silent skip is how a contract
 /// pin becomes a comment.
@@ -592,106 +595,199 @@ fn reference_text(relative: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
             "`{relative}` is the authority for this pin: {error} \
-             (check out the reference repository at `packages/underload/harness`)"
+             (check out the reference repository at `packages/loadscript/harness`)"
         )
     })
 }
 
-/// The `(route id, template)` pairs of `HARNESS_PATH_TEMPLATES`
-/// (`packages/underload/harness/src/engine/shared/harness-api.ts:54`), in table order. Parsed, not
-/// copied, so this file's own list cannot drift from the contract unnoticed.
-fn contract_templates() -> Vec<(String, String)> {
-    let text = reference_text("packages/underload/harness/src/engine/shared/harness-api.ts");
-    let start = text
-        .find("export const HARNESS_PATH_TEMPLATES = {")
-        .expect("the contract declares HARNESS_PATH_TEMPLATES");
-    let body = &text[start..];
-    let end = body.find("\n};").expect("the template table is closed");
+/// Returns the body between a generated contract block's START and END markers.
+///
+/// The markers, rather than TypeScript declaration syntax, delimit the authority. This keeps the
+/// parser independent of the `as const`/`satisfies` suffixes emitted by the generator.
+fn generated_block<'a>(text: &'a str, name: &str) -> &'a str {
+    let start_marker = format!("/* RUST-CONTRACT:{name}:START */");
+    let end_marker = format!("/* RUST-CONTRACT:{name}:END */");
+    let start = text.find(&start_marker).unwrap_or_else(|| {
+        panic!("the contract is missing the `{name}` generated block start marker")
+    });
+    let body = &text[start + start_marker.len()..];
+    let end = body
+        .find(&end_marker)
+        .unwrap_or_else(|| panic!("the contract's `{name}` generated block has no end marker"));
 
-    let mut rows = Vec::new();
-
-    for line in body[..end].lines() {
-        let line = line.trim();
-
-        if line.is_empty() || line.starts_with("//") {
-            continue;
-        }
-
-        // The one shape inside that block: `routeId: '/v1/harness/...',`.
-        let Some((key, rest)) = line.split_once(':') else {
-            continue;
-        };
-
-        let value = rest.trim().trim_end_matches(',').trim();
-
-        if value.len() < 3 || !value.starts_with('\'') || !value.ends_with('\'') {
-            continue;
-        }
-
-        rows.push((key.trim().to_owned(), value[1..value.len() - 1].to_owned()));
-    }
-
-    rows
+    &body[..end]
 }
 
-/// The `(route id, verb)` pairs the TypeScript `routes` object declares
-/// (`packages/underload/harness/src/server/api.ts`, `const routes: Partial<Record<keyof typeof
-/// HARNESS_PATH_TEMPLATES, MethodTable>>`). One row per operation, in table order, which is what the
-/// contract's own 405 sentence enumerates per path.
-fn contract_operations() -> Vec<(String, String)> {
-    let text = reference_text("packages/underload/harness/src/server/api.ts");
-    let start = text
-        .find("const routes: Partial<Record<keyof typeof HARNESS_PATH_TEMPLATES, MethodTable>> = {")
-        .expect("api.ts declares the routes table");
+/// Finds the closing delimiter of a generated JSON-style literal.
+///
+/// Delimiters inside quoted strings are ignored, and nested delimiters of the same kind are counted.
+/// The returned index is a byte offset suitable for slicing the original TypeScript text.
+fn matching_delimiter(literal: &str, open: char, close: char) -> usize {
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
 
-    let mut rows = Vec::new();
-    let mut depth = 0_isize;
-    let mut opened = false;
-
-    for line in text[start..].lines() {
-        depth += line.matches('{').count() as isize - line.matches('}').count() as isize;
-
-        if !opened {
-            // The marker line itself opens the object; its tail is the `{`.
-            opened = true;
-            continue;
-        }
-
-        if depth <= 0 {
-            break;
-        }
-
-        let line = line.trim();
-
-        if line.is_empty() || line.starts_with("//") {
-            continue;
-        }
-
-        let Some((id, table)) = line.split_once(':') else {
-            continue;
-        };
-
-        let table = table.trim().trim_end_matches(',').trim();
-
-        if table.len() < 3 || !table.starts_with('{') || !table.ends_with('}') {
-            continue;
-        }
-
-        for entry in table[1..table.len() - 1].split(',') {
-            let Some((verb, _)) = entry.split_once(':') else {
-                continue;
-            };
-
-            let verb = verb.trim();
-
-            // Only the five verbs the contract's `MethodTable` allows count as an operation.
-            if matches!(verb, "GET" | "POST" | "PATCH" | "PUT" | "DELETE") {
-                rows.push((id.trim().to_owned(), verb.to_owned()));
+    for (index, ch) in literal.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
             }
+
+            continue;
+        }
+
+        match ch {
+            '"' => in_string = true,
+            ch if ch == open => depth += 1,
+            ch if ch == close => {
+                depth = depth
+                    .checked_sub(1)
+                    .expect("the generated literal closes before it opens");
+
+                if depth == 0 {
+                    return index;
+                }
+            }
+            _ => {}
         }
     }
 
-    rows
+    panic!("the generated literal is missing its closing `{close}` delimiter")
+}
+
+/// Extracts only the object or array literal from a marked generated block.
+///
+/// The assignment's suffix (`as const`, optionally followed by `satisfies`) is deliberately excluded
+/// by stopping at the matching closing delimiter.
+fn generated_literal<'a>(block: &'a str, open: char, close: char, name: &str) -> &'a str {
+    let assignment = block
+        .find('=')
+        .unwrap_or_else(|| panic!("the `{name}` generated block has no assignment"));
+    let expression = &block[assignment + 1..];
+    let start = expression.find(open).unwrap_or_else(|| {
+        panic!("the `{name}` generated block has no opening `{open}` delimiter")
+    });
+    let literal = &expression[start..];
+    let end = matching_delimiter(literal, open, close);
+
+    &literal[..end + close.len_utf8()]
+}
+
+/// Converts the generator's trailing-comma TypeScript literals to JSON without touching strings.
+///
+/// `serde_json` accepts the quoted keys and values emitted by the generator, but not the trailing
+/// commas before `}` or `]`. Looking ahead past whitespace also handles nested operation objects.
+fn strip_trailing_commas(literal: &str) -> String {
+    let mut output = String::with_capacity(literal.len());
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (index, ch) in literal.char_indices() {
+        if in_string {
+            output.push(ch);
+
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+
+            continue;
+        }
+
+        match ch {
+            '"' => {
+                in_string = true;
+                output.push(ch);
+            }
+            ',' => {
+                let tail = &literal[index + ch.len_utf8()..];
+                let next = tail.chars().find(|ch| !ch.is_whitespace());
+
+                // A comma immediately before either closing delimiter is TypeScript-only syntax.
+                if !matches!(next, Some('}') | Some(']')) {
+                    output.push(ch);
+                }
+            }
+            _ => output.push(ch),
+        }
+    }
+
+    output
+}
+
+/// Parses one marked generated block as JSON, preserving its declaration order through serde_json's
+/// `preserve_order` feature.
+fn parse_generated_json(block: &str, open: char, close: char, name: &str) -> serde_json::Value {
+    let literal = generated_literal(block, open, close, name);
+    let json = strip_trailing_commas(literal);
+
+    serde_json::from_str(&json).unwrap_or_else(|error| {
+        panic!(
+            "the `{name}` generated block is not valid JSON after TypeScript cleanup: {error}\n{json}"
+        )
+    })
+}
+
+/// The `(route id, template)` pairs of `HARNESS_PATH_TEMPLATES`, in generated declaration order.
+///
+/// `serde_json` with `preserve_order` retains object insertion order, so the resulting `Vec` remains
+/// positional rather than being sorted by a map.
+fn contract_templates(text: &str) -> Vec<(String, String)> {
+    let block = generated_block(text, "PATH-TEMPLATES");
+    let value = parse_generated_json(block, '{', '}', "PATH-TEMPLATES");
+    let templates = value
+        .as_object()
+        .expect("HARNESS_PATH_TEMPLATES must be a JSON object");
+
+    templates
+        .iter()
+        .map(|(id, template)| {
+            let template = template
+                .as_str()
+                .unwrap_or_else(|| panic!("the path template `{id}` must be a JSON string"));
+
+            (id.clone(), template.to_owned())
+        })
+        .collect()
+}
+
+/// The `(route id, verb)` pairs in `HARNESS_OPERATIONS`, in generated declaration order.
+///
+/// Every array row is retained: an unknown method must reach the exact verb-split assertion below,
+/// rather than being silently discarded by the parser.
+fn contract_operations(text: &str) -> Vec<(String, String)> {
+    let block = generated_block(text, "OPERATIONS");
+    let value = parse_generated_json(block, '[', ']', "OPERATIONS");
+    let operations = value
+        .as_array()
+        .expect("HARNESS_OPERATIONS must be a JSON array");
+
+    operations
+        .iter()
+        .enumerate()
+        .map(|(index, operation)| {
+            let object = operation
+                .as_object()
+                .unwrap_or_else(|| panic!("operation #{index} must be a JSON object"));
+            let route = object
+                .get("route")
+                .and_then(|value| value.as_str())
+                .unwrap_or_else(|| panic!("operation #{index} has no string `route`"));
+            let method = object
+                .get("method")
+                .and_then(|value| value.as_str())
+                .unwrap_or_else(|| panic!("operation #{index} has no string `method`"));
+
+            (route.to_owned(), method.to_owned())
+        })
+        .collect()
 }
 
 /// 7. The contract, re-read: this build mounts EVERY contract template under the contract's id.
@@ -702,8 +798,9 @@ fn contract_operations() -> Vec<(String, String)> {
 ///    a NEW contract route (or a gap that reopens) still fails here.
 #[test]
 fn this_build_mounts_every_contract_operation() {
-    let templates = contract_templates();
-    let operations = contract_operations();
+    let text = reference_text(CONTRACT_AUTHORITY);
+    let templates = contract_templates(&text);
+    let operations = contract_operations(&text);
 
     // The contract's own totals, measured from the source of record: W1 moved 52/74 to 53/75,
     // R4's sample route moved it to 54/76, and R4's sample/stream route (`harness-api.ts:101`,

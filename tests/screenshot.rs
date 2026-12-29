@@ -34,7 +34,8 @@ use typecrate_harness::ports::{BrowserHost, ToolCallOrigin, ToolExecCtx, ToolPol
 use typecrate_harness::tools::browser::stub::StubSession;
 use typecrate_harness::tools::browser::{
     BrowserSession, CaptureScale, CaptureSpec, CaptureSpecKind, CapturedImage, Clip, ColorScheme,
-    DocumentSize, EngineError, OpenRequest, PageSource, SettleRequest, ViewportSpec, WaitUntil,
+    DocumentSize, ElementCaptureSpec, EngineError, OpenRequest, PageSource, SettleRequest,
+    ViewportSpec, WaitUntil,
 };
 use typecrate_harness::tools::fit::CaptureSink as _;
 use typecrate_harness::tools::{Options, ToolRegistry, fit, result};
@@ -234,6 +235,9 @@ struct RecState {
     measures: AtomicUsize,
     captures: AtomicUsize,
     capture_specs: Mutex<Vec<CaptureSpec>>,
+    element_captures: Mutex<Vec<ElementCaptureSpec>>,
+    element_error: Mutex<Option<EngineError>>,
+    element_delay_ms: AtomicUsize,
     viewports: Mutex<Vec<(u32, u32)>>,
     scrolls: Mutex<Vec<(f64, f64)>>,
     scroll_offset: Mutex<(f64, f64)>,
@@ -273,6 +277,24 @@ impl RecordingSession {
 
     fn capture_specs(&self) -> Vec<CaptureSpec> {
         self.0.capture_specs.lock().expect("capture specs").clone()
+    }
+
+    fn element_captures(&self) -> Vec<ElementCaptureSpec> {
+        self.0
+            .element_captures
+            .lock()
+            .expect("element captures")
+            .clone()
+    }
+
+    fn script_element_error(&self, message: &str) {
+        if let Ok(mut error) = self.0.element_error.lock() {
+            *error = Some(EngineError::new(message));
+        }
+    }
+
+    fn script_element_delay(&self, delay_ms: usize) {
+        self.0.element_delay_ms.store(delay_ms, Ordering::SeqCst);
     }
 
     fn viewports(&self) -> Vec<(u32, u32)> {
@@ -326,6 +348,42 @@ impl BrowserSession for RecordingSession {
                 "image/jpeg"
             },
         }))
+        .boxed()
+    }
+
+    fn capture_element(
+        &self,
+        spec: &ElementCaptureSpec,
+    ) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
+        self.0
+            .element_captures
+            .lock()
+            .expect("element captures")
+            .push(spec.clone());
+        if let Some(error) = self.0.element_error.lock().expect("element error").clone() {
+            return ready(Err(error)).boxed();
+        }
+
+        let capture = self.capture(&CaptureSpec {
+            kind: spec.kind,
+            scale: spec.scale,
+            quality: spec.quality,
+            clip: Some(Clip {
+                x: 40.0,
+                y: 60.0,
+                width: 320.0,
+                height: 180.0,
+            }),
+            full_page: false,
+        });
+        let delay_ms = self.0.element_delay_ms.load(Ordering::SeqCst);
+        if delay_ms == 0 {
+            return capture;
+        }
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms as u64)).await;
+            capture.await
+        }
         .boxed()
     }
 
@@ -2397,4 +2455,290 @@ async fn an_untiled_rung_carries_the_request_full_page_and_no_clip() {
     assert_eq!(captures[0].clip, None);
     assert!(captures[0].full_page);
     assert_eq!(captures[0].scale, CaptureScale::Css);
+}
+
+// ---------------------------------------------------------------------------
+// T5 element screenshots (gap #9)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn element_schema_conflicts_and_extras_are_rejected_before_open() {
+    let host = StubHost::new();
+    let runtime = registry(Some(browser_options(0)));
+    let region = json!({ "x": 0, "y": 0, "width": 100, "height": 100 });
+
+    for arguments in [
+        json!({ "url": "https://example.com/", "selector": "#target", "region": region }),
+        json!({ "url": "https://example.com/", "selector": "#target", "fullPage": true }),
+        json!({ "url": "https://example.com/", "selector": "#target", "unknown": true }),
+        json!({ "url": "https://example.com/", "selector": "" }),
+        json!({ "url": "https://example.com/", "selector": "a".repeat(513) }),
+    ] {
+        let outcome = call(
+            &runtime,
+            Some(host.clone() as Arc<dyn BrowserHost>),
+            arguments,
+            Path::new("."),
+        )
+        .await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.duration_ms, 0);
+        assert!(
+            outcome.content.starts_with(
+                "Tool \"screenshot\" received arguments that do not match its schema:"
+            ),
+            "{}",
+            outcome.content
+        );
+    }
+    assert_eq!(host.opens(), 0);
+}
+
+#[tokio::test]
+async fn direct_body_enforces_element_conflicts_and_frame_grammar() {
+    let host = StubHost::new();
+    let host_trait: Arc<dyn BrowserHost> = host.clone();
+    let options = browser_options(0);
+    let signal = CancellationToken::new();
+    let region = json!({ "x": 0, "y": 0, "width": 100, "height": 100 });
+
+    let error = typecrate_harness::tools::screenshot::capture(
+        Some(&host_trait),
+        &options,
+        &json!({ "url": "https://example.com/", "selector": "#target", "region": region }),
+        Path::new("."),
+        &signal,
+    )
+    .await
+    .expect_err("direct body must reject selector plus region");
+    assert_eq!(
+        error,
+        "screenshot \"selector\" and \"region\" are mutually exclusive; capture either an element or the current viewport region."
+    );
+
+    let error = typecrate_harness::tools::screenshot::capture(
+        Some(&host_trait),
+        &options,
+        &json!({ "url": "https://example.com/", "selector": "#target", "fullPage": true }),
+        Path::new("."),
+        &signal,
+    )
+    .await
+    .expect_err("direct body must reject selector plus fullPage true");
+    assert_eq!(
+        error,
+        "screenshot \"selector\" and \"fullPage\": true are mutually exclusive; capture either an element or the full document."
+    );
+
+    let error = typecrate_harness::tools::screenshot::capture(
+        Some(&host_trait),
+        &options,
+        &json!({ "url": "https://example.com/", "selector": "#target >> " }),
+        Path::new("."),
+        &signal,
+    )
+    .await
+    .expect_err("an empty frame segment is not a CSS selector");
+    assert_eq!(
+        error,
+        "screenshot \"selector\" must contain non-empty, balanced CSS segments separated by \">>\"."
+    );
+
+    for (selector, expected) in [
+        (
+            json!(""),
+            "screenshot \"selector\" must be a non-empty CSS selector.",
+        ),
+        (
+            json!("   "),
+            "screenshot \"selector\" must be a non-empty CSS selector.",
+        ),
+        (
+            json!(42),
+            "screenshot \"selector\" must be a non-empty CSS selector.",
+        ),
+        (
+            json!("a".repeat(513)),
+            "screenshot \"selector\" must be at most 512 characters.",
+        ),
+        (
+            json!("["),
+            "screenshot \"selector\" must contain non-empty, balanced CSS segments separated by \">>\".",
+        ),
+    ] {
+        let error = typecrate_harness::tools::screenshot::capture(
+            Some(&host_trait),
+            &options,
+            &json!({ "url": "https://example.com/", "selector": selector }),
+            Path::new("."),
+            &signal,
+        )
+        .await
+        .expect_err("direct selector validation");
+        assert_eq!(error, expected);
+    }
+    assert_eq!(host.opens(), 0);
+}
+
+#[tokio::test]
+async fn one_shot_element_capture_preserves_selector_through_every_encoding_rung() {
+    let session = RecordingSession::new();
+    let host = StubHost::new();
+    host.script_session(session.clone());
+    let runtime = registry(Some(browser_options(0)));
+
+    let outcome = call(
+        &runtime,
+        Some(host.clone() as Arc<dyn BrowserHost>),
+        json!({
+            "url": "https://example.com/",
+            "selector": "  #target  ",
+            "fullPage": false,
+            "maxBytes": 8,
+            "colorScheme": "dark",
+            "delayMs": 17
+        }),
+        Path::new("."),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.content);
+    assert_eq!(outcome.attachments.len(), 1);
+    assert_eq!(session.measures(), 0);
+    assert_eq!(
+        host.last_request().expect("the one-shot open").color_scheme,
+        ColorScheme::Dark
+    );
+    assert_eq!(
+        session.settles(),
+        vec![SettleRequest {
+            wait_for_selector: None,
+            delay_ms: 17,
+        }]
+    );
+    assert_eq!(session.viewports(), Vec::<(u32, u32)>::new());
+    assert_eq!(session.scrolls(), Vec::<(f64, f64)>::new());
+
+    let element_specs = session.element_captures();
+    assert_eq!(element_specs.len(), 10);
+    assert!(element_specs.iter().all(|spec| spec.selector == "#target"));
+    let actual_rungs = element_specs
+        .iter()
+        .map(|spec| (spec.kind, spec.scale, spec.quality))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual_rungs,
+        vec![
+            (CaptureSpecKind::Png, CaptureScale::Device, None),
+            (CaptureSpecKind::Png, CaptureScale::Css, None),
+            (CaptureSpecKind::Jpeg, CaptureScale::Device, Some(90)),
+            (CaptureSpecKind::Jpeg, CaptureScale::Css, Some(90)),
+            (CaptureSpecKind::Jpeg, CaptureScale::Device, Some(80)),
+            (CaptureSpecKind::Jpeg, CaptureScale::Css, Some(80)),
+            (CaptureSpecKind::Jpeg, CaptureScale::Device, Some(70)),
+            (CaptureSpecKind::Jpeg, CaptureScale::Css, Some(70)),
+            (CaptureSpecKind::Jpeg, CaptureScale::Device, Some(60)),
+            (CaptureSpecKind::Jpeg, CaptureScale::Css, Some(60)),
+        ]
+    );
+
+    let expected_clip = Clip {
+        x: 40.0,
+        y: 60.0,
+        width: 320.0,
+        height: 180.0,
+    };
+    let ordinary_specs = session.capture_specs();
+    assert_eq!(ordinary_specs.len(), 10);
+    assert!(
+        ordinary_specs
+            .iter()
+            .all(|spec| spec.clip == Some(expected_clip) && !spec.full_page)
+    );
+}
+
+#[tokio::test]
+async fn live_element_capture_uses_the_selected_page_and_settle_path() {
+    let session = RecordingSession::new();
+    let host = StubHost::new();
+    host.with_instance("browser-1", session.clone());
+    let runtime = registry(Some(browser_options(0)));
+
+    let outcome = call(
+        &runtime,
+        Some(host as Arc<dyn BrowserHost>),
+        json!({
+            "browserId": "browser-1",
+            "selector": "#target",
+            "waitForSelector": "#ready",
+            "maxBytes": 8,
+            "delayMs": 0
+        }),
+        Path::new("."),
+    )
+    .await;
+    assert!(outcome.ok, "{}", outcome.content);
+    assert_eq!(
+        session.settles(),
+        vec![SettleRequest {
+            wait_for_selector: Some("#ready".to_owned()),
+            delay_ms: 0,
+        }]
+    );
+    let element_specs = session.element_captures();
+    assert_eq!(element_specs.len(), 10);
+    assert!(element_specs.iter().all(|spec| spec.selector == "#target"));
+    assert!(session.capture_specs().iter().all(|spec| !spec.full_page));
+    assert_eq!(session.measures(), 0);
+}
+
+#[tokio::test]
+async fn element_failures_are_not_replaced_by_viewport_success() {
+    let session = RecordingSession::new();
+    session.script_element_error("screenshot selector \"#missing\" did not match an element.");
+    let host = StubHost::new();
+    host.script_session(session.clone());
+    let runtime = registry(Some(browser_options(0)));
+
+    let outcome = call(
+        &runtime,
+        Some(host as Arc<dyn BrowserHost>),
+        json!({ "url": "https://example.com/", "selector": "#missing", "delayMs": 0 }),
+        Path::new("."),
+    )
+    .await;
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.content,
+        "Tool \"screenshot\" failed: screenshot selector \"#missing\" did not match an element."
+    );
+    assert_eq!(session.captures(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_shot_element_timeout_covers_the_whole_encoding_ladder() {
+    let session = RecordingSession::new();
+    session.script_element_delay(5_000);
+    let host = StubHost::new();
+    host.script_session(session.clone());
+    let runtime = registry(Some(browser_options(0)));
+
+    let outcome = call(
+        &runtime,
+        Some(host as Arc<dyn BrowserHost>),
+        json!({
+            "url": "https://example.com/",
+            "selector": "#target",
+            "timeoutMs": 1_000,
+            "delayMs": 0
+        }),
+        Path::new("."),
+    )
+    .await;
+    assert!(!outcome.ok);
+    assert_eq!(
+        outcome.content,
+        "Tool \"screenshot\" failed: screenshot element capture for \"#target\" timed out after 1000 ms."
+    );
+    assert_eq!(session.element_captures().len(), 1);
+    assert_eq!(session.captures(), 1);
 }

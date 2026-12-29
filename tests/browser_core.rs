@@ -27,10 +27,13 @@ use typecrate_harness::tools::browser::pointer::{
     DragEvent, DragEventKind, DragSpec, HoverSpec, drag_event_plan, hover_event,
 };
 use typecrate_harness::tools::browser::scroll::{
-    ScrollReport, ScrollSpec, ScrollState, ScrollTarget, scroll_destination,
+    ScrollContainerReport, ScrollReport, ScrollSpec, ScrollState, ScrollTarget,
+    container_metrics_script, parse_container_scroll_state, perform_container_scroll_script,
+    scroll_destination,
 };
 use typecrate_harness::tools::browser::snapshot::{
-    AxSelectorHint, AxSnapshotNode, SnapshotMode, SnapshotSpec, format_aria_snapshot, page_utf8,
+    AxSelectorHint, AxSnapshotNode, SnapshotMode, SnapshotSpec, format_aria_snapshot,
+    html_snapshot_script, page_utf8, parse_html_snapshot,
 };
 use typecrate_harness::tools::browser::stub::{StubHandle, StubLauncher, StubSession};
 use typecrate_harness::tools::browser::upload::{
@@ -152,6 +155,84 @@ fn snapshot_pages_are_exact_utf8_byte_windows() {
     assert!(page_utf8(content, 1, 3).is_err(), "a scalar cannot fit");
     assert!(page_utf8(content, 0, 0).is_err());
     assert!(page_utf8(content, 1, 9).is_err());
+}
+
+#[test]
+fn html_snapshot_mode_scripts_and_utf8_pages_are_exact() {
+    assert_eq!(
+        SnapshotMode::parse("text").expect("text"),
+        SnapshotMode::Text
+    );
+    assert_eq!(
+        SnapshotMode::parse("aria").expect("aria"),
+        SnapshotMode::Aria
+    );
+    assert_eq!(
+        SnapshotMode::parse("html").expect("html"),
+        SnapshotMode::Html
+    );
+    assert_eq!(SnapshotMode::Html.as_str(), "html");
+    assert_eq!(
+        SnapshotMode::parse("markdown").expect_err("unknown mode").0,
+        "browser snapshot mode must be \"text\", \"aria\", or \"html\"; received \"markdown\"."
+    );
+
+    let document_script = html_snapshot_script(None);
+    assert!(document_script.contains("document.documentElement"));
+    assert!(document_script.contains("root.outerHTML"));
+    assert!(!document_script.contains("innerText"));
+    let selected_script = html_snapshot_script(Some("#observe >> #raw"));
+    assert!(selected_script.contains("const segments ="));
+    assert!(selected_script.contains("resolved.el.outerHTML"));
+    assert!(!selected_script.contains("scrollIntoView"));
+
+    let markup = "<div>Aé😀B</div>";
+    let decoded = parse_html_snapshot(
+        &json!({"status":"ready","content":markup}),
+        Some("#observe"),
+    )
+    .expect("HTML evaluator response");
+    assert_eq!(decoded, markup);
+    assert_eq!(decoded.len(), 19);
+
+    // <div> is 5 bytes and Aé is 3, so the emoji starts at byte 8 and ends at 12.
+    let first = page_utf8(&decoded, 11, 0).expect("first HTML page");
+    assert_eq!(
+        first,
+        typecrate_harness::tools::browser::SnapshotPage {
+            content: "<div>Aé".to_string(),
+            truncated: true,
+            next_offset: 8,
+        }
+    );
+    let emoji = page_utf8(&decoded, 4, first.next_offset).expect("emoji HTML page");
+    assert_eq!(
+        emoji,
+        typecrate_harness::tools::browser::SnapshotPage {
+            content: "😀".to_string(),
+            truncated: true,
+            next_offset: 12,
+        }
+    );
+    let tail = page_utf8(&decoded, 7, emoji.next_offset).expect("HTML tail");
+    assert_eq!(
+        tail,
+        typecrate_harness::tools::browser::SnapshotPage {
+            content: "B</div>".to_string(),
+            truncated: false,
+            next_offset: 19,
+        }
+    );
+
+    let too_large = parse_html_snapshot(
+        &json!({"status":"ready","contentTooLarge":true,"serializationChars":4194305}),
+        None,
+    )
+    .expect_err("oversized serialization");
+    assert_eq!(
+        too_large.to_string(),
+        "browser snapshot HTML serialization exceeded 4194304 UTF-16 code units (4194305 reported); use a narrower selector or a smaller document."
+    );
 }
 
 fn ax_node(
@@ -401,7 +482,8 @@ fn scroll_destinations_and_reports_are_exact() {
                 to: ScrollTarget::By,
                 x: Some(5.0),
                 y: Some(-50.0),
-                selector: None
+                selector: None,
+                container: None,
             },
             initial,
         )
@@ -414,7 +496,8 @@ fn scroll_destinations_and_reports_are_exact() {
                 to: ScrollTarget::To,
                 x: Some(20.0),
                 y: None,
-                selector: None
+                selector: None,
+                container: None,
             },
             initial,
         )
@@ -427,7 +510,8 @@ fn scroll_destinations_and_reports_are_exact() {
                 to: ScrollTarget::By,
                 x: Some(f64::NAN),
                 y: None,
-                selector: None
+                selector: None,
+                container: None,
             },
             initial,
         )
@@ -442,10 +526,158 @@ fn scroll_destinations_and_reports_are_exact() {
             scroll_height: 1_000.0,
             viewport_height: 200.0,
             at_bottom: true,
+            container: None,
         }
     );
     assert!(state(0.0, 799.0).report().at_bottom);
     assert!(!state(0.0, 798.0).report().at_bottom);
+}
+
+#[test]
+fn container_scroll_reuses_destination_clamping_and_element_scripts() {
+    let initial = ScrollState {
+        x: 100.0,
+        y: 120.0,
+        scroll_width: 600.0,
+        scroll_height: 500.0,
+        viewport_width: 200.0,
+        viewport_height: 100.0,
+    };
+    let spec = |to, x, y| ScrollSpec {
+        to,
+        x,
+        y,
+        container: Some("#pane".to_string()),
+        ..ScrollSpec::default()
+    };
+
+    // Bottom preserves the current horizontal axis exactly like the existing document model;
+    // By/To address both element axes and Top resets both to the element origin.
+    for (request, expected) in [
+        (spec(ScrollTarget::Top, None, None), (0.0, 0.0)),
+        (spec(ScrollTarget::Bottom, None, None), (100.0, 500.0)),
+        (
+            spec(ScrollTarget::By, Some(50.0), Some(-20.0)),
+            (150.0, 100.0),
+        ),
+        (spec(ScrollTarget::To, Some(20.0), None), (20.0, 120.0)),
+        (spec(ScrollTarget::To, None, Some(80.0)), (100.0, 80.0)),
+    ] {
+        assert_eq!(
+            scroll_destination(&request, initial).expect("container destination"),
+            expected
+        );
+    }
+
+    let clamp = |request: ScrollSpec, state: ScrollState| {
+        let (x, y) = scroll_destination(&request, state).expect("finite destination");
+        ScrollState { x, y, ..state }
+            .clamped()
+            .validate_container()
+            .expect("valid clamped element geometry")
+    };
+    let maximum = clamp(
+        spec(ScrollTarget::To, Some(9_999.0), Some(9_999.0)),
+        initial,
+    );
+    assert_eq!((maximum.x, maximum.y), (400.0, 400.0));
+    assert_eq!(
+        maximum.container_report("#pane"),
+        ScrollContainerReport {
+            selector: "#pane".to_string(),
+            scroll_left: 400.0,
+            scroll_top: 400.0,
+            scroll_width: 600.0,
+            scroll_height: 500.0,
+            client_width: 200.0,
+            client_height: 100.0,
+            at_bottom: true,
+            at_right: true,
+        }
+    );
+
+    // A request beyond an already-clamped edge is a successful no-op, not a false failure.
+    let at_maximum = ScrollState {
+        x: 400.0,
+        y: 400.0,
+        ..initial
+    };
+    let still_maximum = clamp(spec(ScrollTarget::By, Some(100.0), Some(100.0)), at_maximum);
+    assert_eq!((still_maximum.x, still_maximum.y), (400.0, 400.0));
+    let bottom = clamp(spec(ScrollTarget::Bottom, None, None), initial);
+    assert_eq!((bottom.x, bottom.y), (100.0, 400.0));
+    let origin = clamp(spec(ScrollTarget::By, Some(-200.0), Some(-200.0)), initial);
+    assert_eq!((origin.x, origin.y), (0.0, 0.0));
+
+    let metrics = container_metrics_script("#pane");
+    assert!(metrics.contains("el.scrollLeft"));
+    assert!(metrics.contains("el.scrollTop"));
+    assert!(metrics.contains("el.clientWidth"));
+    assert!(metrics.contains("el.clientHeight"));
+    assert!(!metrics.contains("scrollIntoView"));
+    assert!(!metrics.contains("window.scrollTo"));
+    let perform = perform_container_scroll_script("#pane", 40.0, 80.0);
+    assert!(perform.contains("const segments ="));
+    assert!(perform.contains("el.scrollTo({ left: 40, top: 80, behavior: 'instant' });"));
+    assert!(!perform.contains("scrollIntoView"));
+    assert!(!perform.contains("window.scrollTo"));
+
+    let geometry = json!({
+        "status":"ready","x":100,"y":120,"scrollWidth":600,"scrollHeight":500,
+        "clientWidth":200,"clientHeight":100,"scrollable":true,"canScroll":true
+    });
+    assert_eq!(
+        parse_container_scroll_state(&geometry, "#pane").expect("element geometry"),
+        initial
+    );
+    let plain = json!({
+        "status":"ready","x":0,"y":0,"scrollWidth":200,"scrollHeight":100,
+        "clientWidth":200,"clientHeight":100,"scrollable":false,"canScroll":true
+    });
+    assert_eq!(
+        parse_container_scroll_state(&plain, "#plain")
+            .expect_err("non-scrollable element")
+            .0,
+        "browser scroll container \"#plain\" is not scrollable; scrollWidth/scrollHeight must exceed clientWidth/clientHeight on at least one axis."
+    );
+    let wrong = json!({
+        "status":"ready","x":0,"y":0,"scrollWidth":600,"scrollHeight":500,
+        "clientWidth":200,"clientHeight":100,"scrollable":true,"canScroll":false
+    });
+    assert_eq!(
+        parse_container_scroll_state(&wrong, "#wrong")
+            .expect_err("unsupported element")
+            .0,
+        "browser scroll container \"#wrong\" does not support element.scrollTo."
+    );
+    let mut invalid = geometry.clone();
+    invalid["clientWidth"] = json!(-1);
+    assert_eq!(
+        parse_container_scroll_state(&invalid, "#pane")
+            .expect_err("negative client width")
+            .0,
+        "browser scroll container geometry has a negative scroll extent or client size."
+    );
+    invalid["x"] = Value::Null;
+    assert_eq!(
+        parse_container_scroll_state(&invalid, "#pane")
+            .expect_err("missing x")
+            .0,
+        "browser scroll container geometry is missing x."
+    );
+
+    let conflict = ScrollSpec {
+        selector: Some("#target".to_string()),
+        container: Some("#pane".to_string()),
+        ..ScrollSpec::default()
+    };
+    assert_eq!(
+        conflict
+            .validate()
+            .expect_err("selector/container conflict")
+            .0,
+        "browser scroll selector and container are mutually exclusive; centre selector or scroll container, not both."
+    );
 }
 
 #[test]
@@ -600,12 +832,45 @@ fn double_click_command_plan_has_two_complete_zero_release_pairs() {
         ]
     );
 
+    assert!(plan.iter().all(|params| params.modifiers.is_none()));
     let single = click_command_plan(10.0, 20.0, MouseButton::Left, 3).expect("single plan");
     assert_eq!(single.len(), 2);
     assert_eq!(single[0].click_count, Some(3));
     assert_eq!(single[0].buttons, Some(1));
     assert_eq!(single[1].click_count, Some(3));
     assert_eq!(single[1].buttons, Some(0));
+}
+
+#[test]
+fn coordinate_click_plan_keeps_modifier_bits_separate_from_button_masks() {
+    use typecrate_harness::tools::browser::KeyModifiers;
+    use typecrate_harness::tools::browser::chromium::{
+        click_command_plan_with_modifiers, mouse_move_command,
+    };
+
+    let modifiers = KeyModifiers {
+        ctrl: true,
+        shift: true,
+        alt: true,
+        meta: true,
+    };
+    let plan = click_command_plan_with_modifiers(7.0, 9.0, MouseButton::Left, 2, modifiers)
+        .expect("modified double-click plan");
+    assert_eq!(plan.len(), 4);
+    assert_eq!(
+        plan.iter()
+            .map(|params| (params.buttons, params.click_count, params.modifiers))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some(1), Some(1), Some(15)),
+            (Some(0), Some(1), Some(15)),
+            (Some(1), Some(2), Some(15)),
+            (Some(0), Some(2), Some(15))
+        ]
+    );
+    let movement = mouse_move_command(7.0, 9.0, modifiers).expect("modified movement");
+    assert_eq!(movement.buttons, Some(0));
+    assert_eq!(movement.modifiers, Some(15));
 }
 
 #[test]
@@ -618,6 +883,19 @@ fn upload_validation_enforces_local_regular_file_and_symlink_containment() {
         vec![std::fs::canonicalize(file).expect("canonical")]
     );
     assert!(validate_file_input_paths(&[]).is_err());
+    let many = (0..16)
+        .map(|index| fixture.write(&format!("page/many-{index}.txt"), b"many"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        validate_file_input_paths(&many)
+            .expect("sixteen files")
+            .len(),
+        16
+    );
+    let seventeen = (0..17)
+        .map(|index| fixture.write(&format!("page/seventeen-{index}.txt"), b"many"))
+        .collect::<Vec<_>>();
+    assert!(validate_file_input_paths(&seventeen).is_err());
     assert!(validate_file_input_paths(&[fixture.root.join("a"), fixture.root.join("b")]).is_err());
     assert!(
         validate_file_input_paths(&[fixture.root.clone()]).is_err(),
@@ -670,6 +948,19 @@ async fn stub_session_and_handle_expose_snapshot_scroll_keyboard_and_upload_cont
         .expect("stub session scroll");
     assert_eq!(report.scroll_y, 800.0);
     assert!(report.at_bottom);
+    assert_eq!(session.scroll_offset().await.expect("offset"), (0.0, 800.0));
+    let unsupported = session
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::Bottom,
+            container: Some("#pane".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect_err("pooled stub cannot invent element geometry");
+    assert_eq!(
+        unsupported.0,
+        "browser stub does not support container scrolling; no element scroll offset was changed."
+    );
     assert_eq!(session.scroll_offset().await.expect("offset"), (0.0, 800.0));
 
     let handle = StubHandle::new("stub-core");
@@ -1092,6 +1383,7 @@ async fn registry_scroll_preserves_pending_report_shape() {
             scroll_height: 1_000.0,
             viewport_height: 200.0,
             at_bottom: true,
+            container: None,
         }
     );
     assert_eq!(outcome.interaction.id, "browser-1");

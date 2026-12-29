@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Viewport region browser capture fixture</title>
+    <style>
+      html, body { margin: 0; width: 1280px; height: 4000px; }
+      body { background: #102030; color: white; font: 24px sans-serif; }
+      .band { position: absolute; left: 0; width: 1280px; height: 720px; }
+      #band-0 { top: 0; background: #204060; }
+      #band-1 { top: 720px; background: #406020; }
+      #band-2 { top: 1440px; background: #602040; }
+      #band-3 { top: 2160px; background: #604020; }
+      #band-4 { top: 2880px; background: #204060; }
+      #band-5 { top: 3600px; background: #406020; }
+      #crop { position: absolute; left: 40px; top: 60px; width: 320px; height: 180px; background: #e04020; }
+      #label { position: absolute; left: 400px; top: 60px; }
+    </style>
+  </head>
+  <body>
+    <!-- The crop has a distinct solid colour; the remaining bands make the full view larger. -->
+    <div id="band-0" class="band"></div>
+    <div id="band-1" class="band"></div>
+    <div id="band-2" class="band"></div>
+    <div id="band-3" class="band"></div>
+    <div id="band-4" class="band"></div>
+    <div id="band-5" class="band"></div>
+    <div id="crop"></div>
+    <div id="label">CURRENT VIEWPORT REGION</div>
+  </body>
+</html>

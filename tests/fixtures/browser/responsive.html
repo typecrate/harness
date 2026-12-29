@@ -1,0 +1,15 @@
+<!doctype html>
+<html><head><title>Responsive</title><style>
+  #layout::after { content: 'desktop'; }
+  @media (max-width: 900px) { #layout::after { content: 'mobile'; } }
+</style></head><body>
+<div id="layout"></div><output id="geometry"></output>
+<script>
+  const output = document.getElementById('geometry');
+  const update = () => {
+    output.textContent = `${innerWidth}x${innerHeight}@${devicePixelRatio} ${getComputedStyle(document.getElementById('layout'), '::after').content}`;
+  };
+  window.addEventListener('resize', update);
+  update();
+</script>
+</body></html>

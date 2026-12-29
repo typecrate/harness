@@ -2634,8 +2634,7 @@ async fn soft_deleted_threads_leave_the_canonical_roster_before_paging() {
     )
     .await;
     assert_eq!(first_page.body["items"][0]["id"], json!(first));
-    let cursor = first_page
-        .body["next_cursor"]
+    let cursor = first_page.body["next_cursor"]
         .as_str()
         .expect("two visible rows need a second page")
         .to_owned();
@@ -2665,11 +2664,7 @@ async fn soft_deleted_threads_leave_the_canonical_roster_before_paging() {
 
     // A process reopen restores the retained row and its marker, but the canonical roster still
     // excludes it and the session header still carries the deletion evidence.
-    let restored_roster = get(
-        &restarted,
-        &format!("/v1/harness/sessions/{id}/threads"),
-    )
-    .await;
+    let restored_roster = get(&restarted, &format!("/v1/harness/sessions/{id}/threads")).await;
     assert_eq!(
         restored_roster.body["items"]
             .as_array()
@@ -2690,7 +2685,10 @@ async fn soft_deleted_threads_leave_the_canonical_roster_before_paging() {
     )
     .await;
     assert_eq!(restored_transcript.status, StatusCode::OK);
-    assert_eq!(restored_transcript.body["items"][0]["content"], json!("retained"));
+    assert_eq!(
+        restored_transcript.body["items"][0]["content"],
+        json!("retained")
+    );
 
     restarted.stop().await;
 }

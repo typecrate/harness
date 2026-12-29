@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Scroll core</title>
+<style>
+  html,body{margin:0}
+  #spacer{height:1800px}
+  #deep{height:80px}
+  #container{position:absolute;left:0;top:0;width:200px;height:100px;padding:0;border:0;overflow:auto}
+  #container-content{width:600px;height:500px}
+  #plain{position:absolute;left:0;top:120px;width:200px;height:100px;overflow:hidden}
+  .dual-container{position:absolute;top:240px;width:200px;height:100px;overflow:auto}
+  .dual-container:first-of-type{left:0}
+  .dual-container:last-of-type{left:240px}
+  .dual-content{width:600px;height:500px}
+</style>
+</head>
+<body>
+  <div id="spacer">scroll fixture</div>
+  <div id="deep">deep target</div>
+  <div id="after">after</div>
+  <div id="container"><div id="container-content">two-axis scroll content</div></div>
+  <div id="plain">not scrollable</div>
+  <div class="dual-container"><div class="dual-content">first</div></div>
+  <div class="dual-container"><div class="dual-content">second</div></div>
+  <iframe id="scroll-frame" style="position:absolute;left:300px;top:0;width:200px;height:100px;border:0" srcdoc="<!doctype html><style>html,body{margin:0}#frame-container{width:200px;height:100px;overflow:auto}#frame-content{width:600px;height:500px}</style><div id='frame-container'><div id='frame-content'>frame scroll</div></div>"></iframe>
+</body>
+</html>

@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gap fixes</title>
+<select id="single" class="choice">
+  <option value="a" selected>A</option>
+  <option value="b">B</option>
+  <option value="c" disabled>C</option>
+</select>
+<select id="multi" class="choice" multiple>
+  <option value="a" selected>A</option>
+  <option value="b">B</option>
+  <option value="c" disabled>C</option>
+</select>
+<select id="disabled" disabled><option value="a" selected>A</option></select>
+<select id="ambiguous"><option value="a">A1</option><option value="a">A2</option></select>
+<input id="wrong" value="not-a-select">
+<div id="point" style="position:absolute;left:0;top:300px;width:100px;height:100px"></div>
+<pre id="click-ledger">[]</pre>
+<pre id="state"></pre>
+<script>
+  const state = document.querySelector('#state');
+  const single = document.querySelector('#single');
+  const multi = document.querySelector('#multi');
+  let inputCount = 0;
+  let changeCount = 0;
+  function writeState() {
+    state.textContent = JSON.stringify({
+      single: Array.from(single.selectedOptions).map(option => option.value),
+      multi: Array.from(multi.selectedOptions).map(option => option.value),
+      input: inputCount,
+      change: changeCount,
+    });
+  }
+  for (const select of [single, multi]) {
+    select.addEventListener('input', () => { inputCount += 1; writeState(); });
+    select.addEventListener('change', () => { changeCount += 1; writeState(); });
+  }
+  writeState();
+  const point = document.querySelector('#point');
+  const clickEvents = [];
+  for (const type of ['mousedown', 'mouseup', 'click', 'dblclick']) {
+    point.addEventListener(type, event => {
+      clickEvents.push({
+        type: event.type,
+        detail: event.detail,
+        buttons: event.buttons,
+        ctrl: event.ctrlKey,
+        shift: event.shiftKey,
+        alt: event.altKey,
+        meta: event.metaKey,
+      });
+      document.querySelector('#click-ledger').textContent = JSON.stringify(clickEvents);
+    });
+  }
+</script>

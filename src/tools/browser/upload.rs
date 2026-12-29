@@ -1,36 +1,54 @@
 //! File-input attachment validation (S9).
 //!
-//! The future public shape is exactly `{selector, path}` for ONE local file. Validation resolves a
-//! real path, confines final-symlink targets to the file's own canonical parent directory, rejects
-//! directories/non-regular files, and enforces explicit size/count/path ceilings. A remote CDP
-//! endpoint is refused rather than silently treating the client's path as the remote host's path.
+//! The legacy public shape is `{selector, path}` for one local file. The additive
+//! `FileInputBatchSpec` carries `{selector, paths}` for 1..=16 local files. Validation resolves
+//! every real path before dispatch, confines final-symlink targets to each file's own canonical
+//! parent directory, rejects directories/non-regular files, and enforces explicit per-file size
+//! and path ceilings. A remote CDP endpoint is refused rather than silently treating the client's
+//! paths as the remote host's paths.
 
 use std::path::{Path, PathBuf};
 
 use super::EngineError;
 
-/// The public attachment shape carries one file, and the core enforces that count explicitly.
-pub const FILE_INPUT_MAX_FILES: usize = 1;
-/// Maximum bytes accepted from one file input (16 MiB).
+/// The public attachment shape carries a bounded vector of files, enforced before CDP dispatch.
+pub const FILE_INPUT_MAX_FILES: usize = 16;
+/// Maximum bytes accepted from each file in an attachment vector (16 MiB).
 pub const FILE_INPUT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum local path length in bytes, including non-UTF-8 Unix paths (4096 bytes).
 pub const FILE_INPUT_MAX_PATH_BYTES: usize = 4096;
 
-/// Public-ready S9 attachment arguments.
+/// Legacy singular attachment arguments. The field and `validate()` return type intentionally
+/// remain source-compatible with the original one-file Rust API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileInputSpec {
     /// Strict file-input selector, including optional same-origin `>>` frame segments.
     pub selector: String,
-    /// Existing local regular file to attach.
+    /// One existing local regular file to attach.
     pub path: PathBuf,
 }
 
 impl FileInputSpec {
-    /// Validate count, path containment, file type, readability and size.
+    /// Validate and canonicalize the singular path before returning it to an adapter.
     pub fn validate(&self) -> Result<PathBuf, EngineError> {
-        let mut paths = validate_file_input_paths(std::slice::from_ref(&self.path))?;
-        // The count contract is exactly one; this indexing cannot fail after validation.
-        Ok(paths.remove(0))
+        validate_file_input_paths(std::slice::from_ref(&self.path)).map(|mut paths| paths.remove(0))
+    }
+}
+
+/// Additive multi-file attachment arguments. Singular callers keep `FileInputSpec`; the browser
+/// door uses this vector form so 1..=16 files never get collapsed into one silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInputBatchSpec {
+    /// Strict file-input selector, including optional same-origin `>>` frame segments.
+    pub selector: String,
+    /// Existing local regular files to attach, in caller order.
+    pub paths: Vec<PathBuf>,
+}
+
+impl FileInputBatchSpec {
+    /// Validate the complete vector before returning any canonical path to an adapter.
+    pub fn validate(&self) -> Result<Vec<PathBuf>, EngineError> {
+        validate_file_input_paths(&self.paths)
     }
 }
 
@@ -46,16 +64,16 @@ fn path_bytes(path: &Path) -> &[u8] {
     path.to_str().unwrap_or("").as_bytes()
 }
 
-/// Validate and canonicalize one-file attachment paths. The returned paths are absolute and safe
-/// to pass to a LOCALLY launched Chromium's `DOM.setFileInputFiles` command.
+/// Validate and canonicalize the complete attachment vector. The returned paths are absolute and
+/// safe to pass together to a LOCALLY launched Chromium's `DOM.setFileInputFiles` command.
 ///
 /// A symlink is allowed only when its canonical target remains inside the symlink's canonical
 /// parent directory. This mirrors the browser file gate's per-directory grant and rejects escapes
 /// without banning harmless links to sibling files.
 pub fn validate_file_input_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, EngineError> {
-    if paths.len() != FILE_INPUT_MAX_FILES {
+    if paths.is_empty() || paths.len() > FILE_INPUT_MAX_FILES {
         return Err(EngineError::new(format!(
-            "browser file input accepts exactly {FILE_INPUT_MAX_FILES} local file; received {}.",
+            "browser file input accepts between 1 and {FILE_INPUT_MAX_FILES} local files; received {}.",
             paths.len()
         )));
     }

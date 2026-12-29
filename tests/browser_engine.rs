@@ -7,7 +7,8 @@
 //! `HARNESS_LIVE_BROWSER=1` is set, and fails explicitly if that opt-in has no browser.
 //!
 //! Temporary gate fixtures live in `Temp/typecrate-harness/browser-engine/<pid>-<test>/`
-//! and are removed on `Drop`; live actionability tests use `tasks/fixtures/browser/`.
+//! and are removed on `Drop`; live actionability tests use
+//! `packages/typecrate/harness/tests/fixtures/browser/`.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -23,9 +24,10 @@ use typecrate_harness::config::{
     DEFAULT_BROWSER_MAX_TILES, DEFAULT_BROWSER_TIMEOUT_MS, load_browser_config,
 };
 use typecrate_harness::tools::browser::actionability::{
-    ActionabilityFailure, ActionabilityStatus, CROSS_ORIGIN_FRAME_REASON, InteractionFailure,
-    actionability_focus_script, actionability_script, actionability_timeout_sentence,
-    classify_actionability, cross_origin_frame_sentence, frame_selector_segments,
+    ActionabilityFailure, ActionabilityStatus, CROSS_ORIGIN_FRAME_REASON,
+    CROSS_ORIGIN_FRAME_URL_MAX_BYTES, InteractionFailure, actionability_focus_script,
+    actionability_script, actionability_timeout_sentence, classify_actionability,
+    cross_origin_frame_diagnostic_sentence, cross_origin_frame_sentence, frame_selector_segments,
     poll_actionability, strict_mode_sentence,
 };
 use typecrate_harness::tools::browser::capture::{
@@ -1722,6 +1724,33 @@ async fn cross_origin_frame_fails_immediately_with_its_own_verdict() {
 }
 
 #[tokio::test]
+async fn cross_origin_frame_carries_a_redacted_bounded_diagnostic() {
+    let error = canned_poll(
+        vec![serde_json::json!({
+            "status": "waiting",
+            "reason": CROSS_ORIGIN_FRAME_REASON,
+            "frameUrl": "https://user:password@other.test:8443/child.html?token=query-secret#fragment-secret",
+        })],
+        2_000,
+    )
+    .await
+    .expect_err("a cross-origin frame is unsupported, not a timeout");
+
+    assert_eq!(
+        error,
+        ActionabilityFailure::CrossOriginFrameWithUrl {
+            frame_url: "https://other.test:8443/child.html".to_string(),
+        }
+    );
+    assert_eq!(
+        InteractionFailure::from(error),
+        InteractionFailure::CrossOriginFrameWithUrl {
+            frame_url: "https://other.test:8443/child.html".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
 async fn canned_traces_pin_every_specialised_timeout_sentence() {
     assert_eq!(
         canned_sentence(
@@ -1787,6 +1816,28 @@ fn cross_origin_sentence_is_distinct_from_the_generic_timeout() {
         ),
         cross_origin_frame_sentence("userClick", "#cross >> #x", "browser-1")
     );
+    assert_eq!(
+        cross_origin_frame_diagnostic_sentence(
+            "userClick",
+            "#cross >> #x",
+            "browser-1",
+            "https://user:password@other.test/child.html?token=query-secret#fragment-secret",
+        ),
+        "userClick \"#cross >> #x\" in browser-1: cross-origin frame not supported at \"https://other.test/child.html\"; navigate directly to the frame when appropriate, or use a same-origin iframe."
+    );
+    let long_url = format!(
+        "https://other.test/{}?query=secret",
+        "x".repeat(CROSS_ORIGIN_FRAME_URL_MAX_BYTES + 100)
+    );
+    let diagnostic =
+        cross_origin_frame_diagnostic_sentence("userClick", "#cross >> #x", "browser-1", &long_url);
+    let retained_path = "x".repeat(CROSS_ORIGIN_FRAME_URL_MAX_BYTES - "https://other.test/".len());
+    assert_eq!(
+        diagnostic,
+        format!(
+            "userClick \"#cross >> #x\" in browser-1: cross-origin frame not supported at \"https://other.test/{retained_path}\"; navigate directly to the frame when appropriate, or use a same-origin iframe."
+        )
+    );
 }
 
 #[tokio::test]
@@ -1810,6 +1861,7 @@ async fn the_registry_reshapes_cross_origin_without_a_timeout() {
                 selector: "#cross >> #x".to_string(),
                 button: MouseButton::Left,
                 double_click: false,
+                modifiers: Default::default(),
                 timeout_ms: 1_000,
             },
         )
@@ -1819,6 +1871,28 @@ async fn the_registry_reshapes_cross_origin_without_a_timeout() {
     assert_eq!(
         error.to_string(),
         "userClick \"#cross >> #x\" in browser-1: cross-origin frame not supported; use a same-origin iframe."
+    );
+
+    handle.script_interaction_error(InteractionFailure::CrossOriginFrameWithUrl {
+        frame_url: "https://user:password@other.test/child.html?token=query-secret#fragment-secret"
+            .to_string(),
+    });
+    let error = registry
+        .click(
+            "browser-1",
+            &ClickSpec {
+                selector: "#cross >> #x".to_string(),
+                button: MouseButton::Left,
+                double_click: false,
+                modifiers: Default::default(),
+                timeout_ms: 1_000,
+            },
+        )
+        .await
+        .expect_err("the frame must still be refused");
+    assert_eq!(
+        error.to_string(),
+        "userClick \"#cross >> #x\" in browser-1: cross-origin frame not supported at \"https://other.test/child.html\"; navigate directly to the frame when appropriate, or use a same-origin iframe."
     );
 }
 
@@ -1864,6 +1938,7 @@ fn click_spec(selector: &str) -> ClickSpec {
         selector: selector.to_string(),
         button: MouseButton::Left,
         double_click: false,
+        modifiers: Default::default(),
         timeout_ms: 1_000,
     }
 }
@@ -1903,6 +1978,7 @@ async fn stub_receipts_carry_dialog_popup_and_document_transition() {
             DialogRecord::new("prompt", "Name?", Some("prompt:Ada".to_string())),
         ],
         popup_closed: vec![page2.to_string()],
+        download_attempts: Vec::new(),
     };
     handle.script_operation_events(events.clone());
     handle.script_document(page2, "Probe Two");
@@ -2048,6 +2124,7 @@ async fn navigate_summary_exposes_dialog_popup_and_transition_fields() {
         )],
         dialog_accepted: Vec::new(),
         popup_closed: vec![page2.to_string()],
+        download_attempts: Vec::new(),
     });
     handle.script_document(page2, "Probe Two");
     handle.script_navigation(NavigationState {
@@ -2091,6 +2168,7 @@ async fn type_policy_is_shared_with_the_enter_leg() {
             Some("prompt:Ada".to_string()),
         )],
         popup_closed: Vec::new(),
+        download_attempts: Vec::new(),
     });
 
     let report = registry
@@ -2480,9 +2558,12 @@ async fn launch_live_fixture(options: BrowserOptions, fixture: &str) -> Box<dyn 
         })
         .await
         .expect("the live instance must launch");
-    let path =
-        std::fs::canonicalize(PathBuf::from("../../../tasks/fixtures/browser").join(fixture))
-            .expect("the browser fixture must exist");
+    let path = std::fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/browser")
+            .join(fixture),
+    )
+    .expect("the browser fixture must exist");
 
     handle
         .navigate_source(&PageSource::File(path), 10_000)
@@ -2503,8 +2584,12 @@ async fn wait_live_marker(handle: &dyn InstanceHandle, selector: &str) {
 }
 
 fn live_fixture_path(fixture: &str) -> PathBuf {
-    std::fs::canonicalize(PathBuf::from("../../../tasks/fixtures/browser").join(fixture))
-        .expect("the browser fixture must exist")
+    std::fs::canonicalize(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/browser")
+            .join(fixture),
+    )
+    .expect("the browser fixture must exist")
 }
 
 fn live_viewport() -> ViewportSpec {
@@ -2833,7 +2918,7 @@ fn spawn_http_frame_server(
                             .to_string()
                     }
                     ("/cross.html", Some(cross_base)) => format!(
-                        "<!doctype html><iframe id=\"cross\" src=\"{cross_base}/child.html\"></iframe>"
+                        "<!doctype html><iframe id=\"cross\" src=\"{cross_base}/child.html?token=frame-query-secret#frame-fragment-secret\"></iframe>"
                     ),
                     _ => "<!doctype html><button id=\"x\" onclick=\"parent.document.body.setAttribute('data-frame-click','yes')\">x</button>"
                         .to_string(),
@@ -2864,7 +2949,7 @@ async fn run_live_http_frames(options: BrowserOptions) {
         "http://{}",
         cross_listener.local_addr().expect("cross-origin address")
     );
-    let same_server = spawn_http_frame_server(same_listener, Some(cross_base));
+    let same_server = spawn_http_frame_server(same_listener, Some(cross_base.clone()));
     let cross_server = spawn_http_frame_server(cross_listener, None);
 
     let mut options = options;
@@ -2897,7 +2982,12 @@ async fn run_live_http_frames(options: BrowserOptions) {
         .click("#cross >> #x", MouseButton::Left, 1, 5_000)
         .await
         .expect_err("a different HTTP origin remains unsupported");
-    assert_eq!(error, InteractionFailure::CrossOriginFrame);
+    assert_eq!(
+        error,
+        InteractionFailure::CrossOriginFrameWithUrl {
+            frame_url: format!("{cross_base}/child.html"),
+        }
+    );
 
     handle.close_instance().await;
     same_server.abort();
@@ -2912,10 +3002,20 @@ async fn run_live_cross_origin(options: BrowserOptions) {
         .await
         .expect_err("the opaque data: origin must be refused");
 
-    assert_eq!(error, InteractionFailure::CrossOriginFrame);
     assert_eq!(
-        cross_origin_frame_sentence("userClick", "#cross >> #x", "browser-1"),
-        "userClick \"#cross >> #x\" in browser-1: cross-origin frame not supported; use a same-origin iframe."
+        error,
+        InteractionFailure::CrossOriginFrameWithUrl {
+            frame_url: "<redacted>".to_string(),
+        }
+    );
+    assert_eq!(
+        cross_origin_frame_diagnostic_sentence(
+            "userClick",
+            "#cross >> #x",
+            "browser-1",
+            "<redacted>",
+        ),
+        "userClick \"#cross >> #x\" in browser-1: cross-origin frame not supported at \"<redacted>\"; navigate directly to the frame when appropriate, or use a same-origin iframe."
     );
 
     handle.close().await;

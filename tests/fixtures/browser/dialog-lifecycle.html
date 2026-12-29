@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Lifecycle</title>
+<pre id="state">parser</pre>
+<script>
+  const state = document.querySelector('#state');
+  document.addEventListener('DOMContentLoaded', () => { state.textContent = 'domcontentloaded'; });
+  window.addEventListener('load', () => { state.textContent = 'load'; });
+  setTimeout(() => { state.textContent = 'settled'; }, 100);
+</script>

@@ -353,6 +353,7 @@ async fn selection_adapters_route_interactions_capture_and_observation() {
                 selector: "#go".to_string(),
                 button: MouseButton::Left,
                 double_click: false,
+                modifiers: Default::default(),
                 timeout_ms: 1_000,
             },
         )

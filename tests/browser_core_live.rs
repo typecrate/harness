@@ -11,9 +11,10 @@ use typecrate_harness::tools::browser::keyboard::{KeySpec, TypeTextSpec};
 use typecrate_harness::tools::browser::pointer::{DragSpec, HoverSpec};
 use typecrate_harness::tools::browser::scroll::{ScrollSpec, ScrollTarget};
 use typecrate_harness::tools::browser::snapshot::{SnapshotMode, SnapshotSpec};
-use typecrate_harness::tools::browser::upload::FileInputSpec;
+use typecrate_harness::tools::browser::upload::{FileInputBatchSpec, FileInputSpec};
 use typecrate_harness::tools::browser::{
-    InstanceHandle, InstanceLauncher, LaunchSpec, MouseButton,
+    ClickAtSpec, DialogPolicy, InstanceHandle, InstanceLauncher, KeyModifiers, LaunchSpec,
+    MouseButton, SelectOptionSpec,
 };
 
 fn detect_chromium() -> Option<PathBuf> {
@@ -62,7 +63,7 @@ fn live_options() -> Option<BrowserOptions> {
 fn fixture(name: &str) -> PathBuf {
     std::fs::canonicalize(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../tasks/fixtures/browser")
+            .join("tests/fixtures/browser")
             .join(name),
     )
     .expect("browser core fixture")
@@ -138,6 +139,63 @@ async fn run_observation(options: BrowserOptions) {
         .expect("second UTF-8 page");
     assert_eq!(second.content, "😀");
     assert_eq!(second.next_offset, 7);
+
+    let selected_html = handle
+        .snapshot(&SnapshotSpec {
+            selector: Some("#observe".to_string()),
+            mode: SnapshotMode::Html,
+            max_bytes: 100_000,
+            offset: 0,
+        })
+        .await
+        .expect("selected outerHTML");
+    assert_eq!(selected_html.content, "<div id=\"observe\">Aé😀B</div>");
+    assert_eq!(selected_html.next_offset, selected_html.content.len());
+    assert!(!selected_html.truncated);
+
+    let document_html = handle
+        .snapshot(&SnapshotSpec {
+            selector: None,
+            mode: SnapshotMode::Html,
+            max_bytes: 262_144,
+            offset: 0,
+        })
+        .await
+        .expect("document outerHTML");
+    assert!(document_html.content.starts_with("<html lang=\"en\">"));
+    assert!(
+        document_html
+            .content
+            .contains("<div id=\"observe\">Aé😀B</div>")
+    );
+    assert_eq!(document_html.next_offset, document_html.content.len());
+    assert!(!document_html.truncated);
+
+    // The selected markup prefix is 18 bytes and Aé adds 3, so byte 21 is the emoji boundary.
+    let html_first = handle
+        .snapshot(&SnapshotSpec {
+            selector: Some("#observe".to_string()),
+            mode: SnapshotMode::Html,
+            max_bytes: 21,
+            offset: 0,
+        })
+        .await
+        .expect("first HTML page");
+    assert_eq!(html_first.content, "<div id=\"observe\">Aé");
+    assert_eq!(html_first.next_offset, 21);
+    assert!(html_first.truncated);
+    let html_emoji = handle
+        .snapshot(&SnapshotSpec {
+            selector: Some("#observe".to_string()),
+            mode: SnapshotMode::Html,
+            max_bytes: 4,
+            offset: html_first.next_offset,
+        })
+        .await
+        .expect("second HTML page");
+    assert_eq!(html_emoji.content, "😀");
+    assert_eq!(html_emoji.next_offset, 25);
+    assert!(html_emoji.truncated);
 
     let aria_spec = SnapshotSpec {
         selector: Some("#controls".to_string()),
@@ -218,6 +276,7 @@ async fn run_scroll(options: BrowserOptions) {
             x: None,
             y: Some(0.0),
             selector: Some("#deep".to_string()),
+            container: None,
         })
         .await
         .expect("selector-centred scroll");
@@ -231,6 +290,192 @@ async fn run_scroll(options: BrowserOptions) {
         .expect("top scroll");
     assert_eq!(top.scroll_y, 0.0);
     assert!(!top.at_bottom);
+
+    // Put the WINDOW at a nonzero offset. Container resolution/scrolling must not use
+    // scrollIntoView or alter either window axis, even though the container starts offscreen.
+    handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::To,
+            y: Some(250.0),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect("nonzero document origin");
+    assert_eq!(
+        handle.scroll_offset().await.expect("window offset"),
+        (0.0, 250.0)
+    );
+
+    let absolute = handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::To,
+            x: Some(100.0),
+            y: Some(120.0),
+            container: Some("#container".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect("absolute two-axis container scroll");
+    assert_eq!(
+        absolute.scroll_y, 250.0,
+        "legacy receipt remains document geometry"
+    );
+    let container = absolute.container.expect("container receipt");
+    assert_eq!(container.scroll_left, 100.0);
+    assert_eq!(container.scroll_top, 120.0);
+    assert_eq!(container.scroll_width, 600.0);
+    assert_eq!(container.scroll_height, 500.0);
+    assert_eq!(container.client_width, 200.0);
+    assert_eq!(container.client_height, 100.0);
+    assert!(!container.at_right);
+    assert!(!container.at_bottom);
+
+    let relative = handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::By,
+            x: Some(50.0),
+            y: Some(-20.0),
+            container: Some("#container".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect("relative two-axis container scroll");
+    let container = relative.container.expect("relative container receipt");
+    assert_eq!(
+        (container.scroll_left, container.scroll_top),
+        (150.0, 100.0)
+    );
+
+    let maximum = handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::To,
+            x: Some(9_999.0),
+            y: Some(9_999.0),
+            container: Some("#container".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect("clamped container destination");
+    let container = maximum.container.expect("maximum container receipt");
+    assert_eq!(
+        (container.scroll_left, container.scroll_top),
+        (400.0, 400.0)
+    );
+    assert!(container.at_right);
+    assert!(container.at_bottom);
+
+    // Already clamped is a legitimate no-op and still returns actual geometry.
+    let clamped = handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::By,
+            x: Some(100.0),
+            y: Some(100.0),
+            container: Some("#container".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect("already-clamped container scroll");
+    let container = clamped.container.expect("clamped container receipt");
+    assert_eq!(
+        (container.scroll_left, container.scroll_top),
+        (400.0, 400.0)
+    );
+
+    let bottom = handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::Bottom,
+            container: Some("#container".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect("container bottom");
+    let container = bottom.container.expect("bottom container receipt");
+    assert_eq!(
+        (container.scroll_left, container.scroll_top),
+        (400.0, 400.0)
+    );
+
+    let top = handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::Top,
+            container: Some("#container".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect("container top");
+    let container = top.container.expect("top container receipt");
+    assert_eq!((container.scroll_left, container.scroll_top), (0.0, 0.0));
+
+    let negative = handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::By,
+            x: Some(-50.0),
+            y: Some(50.0),
+            container: Some("#container".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect("clamped negative horizontal delta");
+    let container = negative.container.expect("negative container receipt");
+    assert_eq!((container.scroll_left, container.scroll_top), (0.0, 50.0));
+    let horizontal = handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::To,
+            x: Some(50.0),
+            y: None,
+            container: Some("#container".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect("horizontal-only container patch");
+    let container = horizontal.container.expect("horizontal container receipt");
+    assert_eq!((container.scroll_left, container.scroll_top), (50.0, 50.0));
+
+    let framed = handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::To,
+            x: Some(25.0),
+            y: Some(75.0),
+            container: Some("#scroll-frame >> #frame-container".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect("same-origin frame container scroll");
+    let container = framed.container.expect("framed container receipt");
+    assert_eq!((container.scroll_left, container.scroll_top), (25.0, 75.0));
+    assert_eq!(
+        handle.scroll_offset().await.expect("window offset"),
+        (0.0, 250.0)
+    );
+
+    let plain = handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::Bottom,
+            container: Some("#plain".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect_err("non-scrollable element");
+    assert_eq!(
+        plain.to_string(),
+        "browser scroll container \"#plain\" is not scrollable; scrollWidth/scrollHeight must exceed clientWidth/clientHeight on at least one axis."
+    );
+    let ambiguous = handle
+        .scroll(&ScrollSpec {
+            to: ScrollTarget::Top,
+            container: Some(".dual-container".to_string()),
+            ..ScrollSpec::default()
+        })
+        .await
+        .expect_err("ambiguous container selector");
+    assert!(matches!(
+        ambiguous,
+        typecrate_harness::tools::browser::InteractionFailure::Multiple { count: Some(2) }
+    ));
+    assert_eq!(
+        handle.scroll_offset().await.expect("window offset"),
+        (0.0, 250.0)
+    );
     handle.close().await;
 }
 
@@ -389,4 +634,169 @@ async fn live_hover_drag_and_file_attachment() {
         return;
     };
     run_hover_drag_upload(options).await;
+}
+
+/// Opt-in real-Chromium proof for the script's atomic select/event behavior and the complete CDP
+/// file vector. The deterministic suite covers the same public plumbing without Chromium.
+#[tokio::test]
+#[ignore = "requires Chromium; opt in with HARNESS_LIVE_BROWSER=1"]
+async fn live_native_select_and_multiple_file_vector() {
+    let Some(options) = live_options() else {
+        return;
+    };
+    let handle = handle(options.clone(), "gap-fixes.html").await;
+    let select = |selector: &str, values: &[&str]| SelectOptionSpec {
+        selector: selector.to_owned(),
+        values: values.iter().map(|value| (*value).to_owned()).collect(),
+    };
+    handle
+        .select_option(&select("#single", &["b"]), 5_000, DialogPolicy::Dismiss)
+        .await
+        .expect("single select");
+    handle
+        .select_option(&select("#multi", &["a", "b"]), 5_000, DialogPolicy::Dismiss)
+        .await
+        .expect("multi select");
+    let state: serde_json::Value =
+        serde_json::from_str(&text(handle.as_ref(), "#state").await).expect("selection state");
+    assert_eq!(
+        state,
+        serde_json::json!({"single":["b"],"multi":["a","b"],"input":2,"change":2})
+    );
+
+    for (selector, values, expected) in [
+        ("#wrong", &["a"][..], "HTMLSelectElement"),
+        ("#disabled", &["a"][..], "enabled HTMLSelectElement"),
+        ("#single", &["a", "b"][..], "exactly one value"),
+        ("#single", &["missing"][..], "could not find option value"),
+        ("#single", &["c"][..], "is disabled"),
+        ("#ambiguous", &["a"][..], "is ambiguous"),
+        (".choice", &["a"][..], "matched multiple elements"),
+    ] {
+        let error = handle
+            .select_option(&select(selector, values), 5_000, DialogPolicy::Dismiss)
+            .await
+            .expect_err("invalid native selection");
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    let missing = handle
+        .select_option(&select("#missing", &["a"]), 100, DialogPolicy::Dismiss)
+        .await
+        .expect_err("missing selector deadline");
+    assert!(missing.to_string().contains("timed out"));
+    let duplicate = handle
+        .select_option(
+            &select("#single", &["a", "a"]),
+            5_000,
+            DialogPolicy::Dismiss,
+        )
+        .await
+        .expect_err("duplicate request");
+    assert!(duplicate.to_string().contains("duplicate requested value"));
+    let state: serde_json::Value = serde_json::from_str(&text(handle.as_ref(), "#state").await)
+        .expect("unchanged selection state");
+    assert_eq!(
+        state,
+        serde_json::json!({"single":["b"],"multi":["a","b"],"input":2,"change":2})
+    );
+    let modifiers = KeyModifiers {
+        ctrl: true,
+        shift: true,
+        alt: true,
+        meta: true,
+    };
+    handle
+        .click_at(
+            &ClickAtSpec {
+                x: 10.0,
+                y: 310.0,
+                button: MouseButton::Left,
+                double_click: true,
+                modifiers,
+            },
+            5_000,
+            DialogPolicy::Dismiss,
+        )
+        .await
+        .expect("modified viewport double click");
+    let click_ledger: serde_json::Value =
+        serde_json::from_str(&text(handle.as_ref(), "#click-ledger").await)
+            .expect("coordinate click ledger");
+    assert_eq!(
+        click_ledger,
+        serde_json::json!([
+            {"type":"mousedown","detail":1,"buttons":1,"ctrl":true,"shift":true,"alt":true,"meta":true},
+            {"type":"mouseup","detail":1,"buttons":0,"ctrl":true,"shift":true,"alt":true,"meta":true},
+            {"type":"click","detail":1,"buttons":0,"ctrl":true,"shift":true,"alt":true,"meta":true},
+            {"type":"mousedown","detail":2,"buttons":1,"ctrl":true,"shift":true,"alt":true,"meta":true},
+            {"type":"mouseup","detail":2,"buttons":0,"ctrl":true,"shift":true,"alt":true,"meta":true},
+            {"type":"click","detail":2,"buttons":0,"ctrl":true,"shift":true,"alt":true,"meta":true},
+            {"type":"dblclick","detail":2,"buttons":0,"ctrl":true,"shift":true,"alt":true,"meta":true}
+        ])
+    );
+    // Reload to clear the ledger, then prove the selector-centre path carries the same bits.
+    handle
+        .navigate_source(&PageSource::File(fixture("gap-fixes.html")), 5_000)
+        .await
+        .expect("reload coordinate fixture");
+    handle
+        .click_modified_with_dialog(
+            "#point",
+            MouseButton::Left,
+            1,
+            5_000,
+            modifiers,
+            DialogPolicy::Dismiss,
+        )
+        .await
+        .expect("modified selector click");
+    let selector_ledger: serde_json::Value =
+        serde_json::from_str(&text(handle.as_ref(), "#click-ledger").await)
+            .expect("selector modifier ledger");
+    assert_eq!(
+        selector_ledger,
+        serde_json::json!([
+            {"type":"mousedown","detail":1,"buttons":1,"ctrl":true,"shift":true,"alt":true,"meta":true},
+            {"type":"mouseup","detail":1,"buttons":0,"ctrl":true,"shift":true,"alt":true,"meta":true},
+            {"type":"click","detail":1,"buttons":0,"ctrl":true,"shift":true,"alt":true,"meta":true}
+        ])
+    );
+    handle.close().await;
+
+    let upload = self::handle(options, "upload-multiple.html").await;
+    upload
+        .attach_files(
+            &FileInputBatchSpec {
+                selector: "#upload".to_owned(),
+                paths: vec![
+                    fixture("upload-payload.txt"),
+                    fixture("upload-payload-2.txt"),
+                ],
+            },
+            5_000,
+        )
+        .await
+        .expect("complete multi-file CDP vector");
+    let uploaded: serde_json::Value =
+        serde_json::from_str(&text(upload.as_ref(), "#upload-state").await)
+            .expect("uploaded file receipt");
+    assert_eq!(
+        uploaded,
+        serde_json::json!([["upload-payload.txt", 20], ["upload-payload-2.txt", 14]])
+    );
+    let refusal = upload
+        .attach_files(
+            &FileInputBatchSpec {
+                selector: "#single-file".to_owned(),
+                paths: vec![
+                    fixture("upload-payload.txt"),
+                    fixture("upload-payload-2.txt"),
+                ],
+            },
+            5_000,
+        )
+        .await
+        .expect_err("single-file input refuses a vector");
+    assert!(refusal.to_string().contains("multiple attribute"));
+    upload.close().await;
 }

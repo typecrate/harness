@@ -39,9 +39,10 @@ use crate::tools::browser::capture::{
 };
 use crate::tools::browser::instances::BrowserRegistry;
 use crate::tools::browser::{
-    DIALOG_MESSAGE_CHARS, DialogPolicy, DialogRecord, DragSpec, FileInputSpec, HoverSpec,
-    InstanceLauncher, InstanceSummary, InteractionReport, KeySpec, MAX_POPUP_REPORTS, PageInfo,
-    PageReceipt, PopupOpened, TypeTextSpec, ViewportSpec,
+    DIALOG_MESSAGE_CHARS, DialogPolicy, DialogRecord, DownloadAttempt, DragSpec,
+    FileInputBatchSpec, HoverSpec, InstanceLauncher, InstanceSummary, InteractionReport, KeySpec,
+    MAX_DOWNLOAD_REPORTS, MAX_POPUP_REPORTS, PageInfo, PageReceipt, PopupOpened, TypeTextSpec,
+    ViewportPatch, ViewportSpec,
 };
 use crate::tools::canvas::CanvasRegistry;
 
@@ -273,6 +274,53 @@ pub fn read_viewport(label: &str, value: Option<&Value>) -> Result<ViewportSpec,
             DEFAULT_DEVICE_SCALE_FACTOR,
         )?,
     })
+}
+
+/// Read only the components explicitly present in a live `browser resize` viewport. Unlike
+/// [`read_viewport`], omitted components stay `None`: the registry merges them from the selected
+/// page while holding its operation lock instead of applying the global start defaults.
+pub fn read_viewport_patch(label: &str, value: Option<&Value>) -> Result<ViewportPatch, String> {
+    let Some(value) = value else {
+        return Ok(ViewportPatch::default());
+    };
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "{label} \"viewport\" must be an object with optional \"width\", \"height\", and \"deviceScaleFactor\"."
+        ));
+    };
+
+    let mut patch = ViewportPatch::default();
+    if object.contains_key("width") {
+        patch.width = Some(read_number(
+            label,
+            object.get("width"),
+            "viewport.width",
+            u64::from(VIEWPORT_WIDTH_MIN),
+            u64::from(VIEWPORT_WIDTH_MAX),
+            u64::from(DEFAULT_VIEWPORT_WIDTH),
+        )? as u32);
+    }
+    if object.contains_key("height") {
+        patch.height = Some(read_number(
+            label,
+            object.get("height"),
+            "viewport.height",
+            u64::from(VIEWPORT_HEIGHT_MIN),
+            u64::from(VIEWPORT_HEIGHT_MAX),
+            u64::from(DEFAULT_VIEWPORT_HEIGHT),
+        )? as u32);
+    }
+    if object.contains_key("deviceScaleFactor") {
+        patch.device_scale_factor = Some(read_factor(
+            label,
+            object.get("deviceScaleFactor"),
+            "viewport.deviceScaleFactor",
+            DEVICE_SCALE_FACTOR_MIN,
+            DEVICE_SCALE_FACTOR_MAX,
+            DEFAULT_DEVICE_SCALE_FACTOR,
+        )?);
+    }
+    Ok(patch)
 }
 
 /// The float half of `readInstanceNumber` (`deviceScaleFactor` is `integer: false`):
@@ -690,6 +738,26 @@ fn accepted_dialog_json(records: &[DialogRecord]) -> Vec<Value> {
         .collect()
 }
 
+/// Project only sanitized attempt metadata. The correlation GUID and CDP file path never cross
+/// this boundary, so a receipt cannot claim an automatic session-directory save.
+fn download_attempt_json(attempt: &DownloadAttempt) -> Value {
+    let attempt = attempt.sanitized_for_receipt();
+    let mut object = serde_json::Map::new();
+    object.insert("state".to_owned(), json!(attempt.state.as_str()));
+    object.insert("denied".to_owned(), json!(attempt.denied));
+    object.insert("url".to_owned(), json!(attempt.url.clone()));
+    if let Some(filename) = &attempt.suggested_filename {
+        object.insert("suggestedFilename".to_owned(), json!(filename.clone()));
+    }
+    if let Some(received) = attempt.received_bytes {
+        object.insert("receivedBytes".to_owned(), json!(received));
+    }
+    if let Some(total) = attempt.total_bytes {
+        object.insert("totalBytes".to_owned(), json!(total));
+    }
+    Value::Object(object)
+}
+
 /// Add the per-operation fields shared by click/type and start/navigate receipts. Empty
 /// event collections stay ABSENT, preserving the old receipt shape when nothing happened;
 /// `navigating` is likewise a true-only marker, never a claim that an empty title is stable.
@@ -698,6 +766,7 @@ fn insert_operation_extras(
     dialog_dismissed: &[DialogRecord],
     dialog_accepted: &[DialogRecord],
     popup_closed: &[String],
+    download_attempts: &[DownloadAttempt],
     navigating: bool,
 ) {
     if !dialog_dismissed.is_empty() {
@@ -716,6 +785,18 @@ fn insert_operation_extras(
         // The core supplies the actual URLs in observation order. In particular, a single
         // popup is named directly; no tabs/keep-page capability is implied by this field.
         object.insert("popupClosed".to_owned(), json!(popup_closed));
+    }
+    if !download_attempts.is_empty() {
+        object.insert(
+            "downloadAttempts".to_owned(),
+            json!(
+                download_attempts
+                    .iter()
+                    .take(MAX_DOWNLOAD_REPORTS)
+                    .map(download_attempt_json)
+                    .collect::<Vec<_>>()
+            ),
+        );
     }
     if navigating {
         object.insert("navigating".to_owned(), json!(true));
@@ -744,6 +825,7 @@ pub fn insert_summary_extras(
         &summary.dialog_dismissed,
         &summary.dialog_accepted,
         &summary.popup_closed,
+        &summary.download_attempts,
         summary.navigating,
     );
 }
@@ -770,6 +852,7 @@ pub fn insert_interaction_extras(
         &report.dialog_dismissed,
         &report.dialog_accepted,
         &report.popup_closed,
+        &report.download_attempts,
         report.navigating,
     );
 }
@@ -824,6 +907,7 @@ pub fn insert_page_receipt_extras(
         &receipt.dialog_dismissed,
         &receipt.dialog_accepted,
         &receipt.popup_closed,
+        &receipt.download_attempts,
         receipt.navigating,
     );
     insert_popup_opened(object, &receipt.popup_opened);
@@ -884,11 +968,11 @@ pub fn blocked_navigation_note(
 /// BrowserRegistry selected-page method so page selection, the entry operation window, and the
 /// final receipt cannot be split by another operation on the same browser entry.
 pub(crate) enum SelectedPageOperation<'a> {
-    PressKey(&'a KeySpec),
-    TypeText(&'a TypeTextSpec, bool),
+    PressKey(&'a KeySpec, DialogPolicy),
+    TypeText(&'a TypeTextSpec, bool, DialogPolicy),
     Hover(&'a HoverSpec),
     Drag(&'a DragSpec),
-    Attach(&'a FileInputSpec),
+    Attach(&'a FileInputBatchSpec, DialogPolicy),
 }
 
 /// Run one operation on an explicitly selected page through the locked registry methods. The
@@ -904,13 +988,22 @@ pub(crate) async fn selected_page_interaction<L: InstanceLauncher>(
     operation: SelectedPageOperation<'_>,
 ) -> Result<InteractionReport, String> {
     let result = match operation {
-        SelectedPageOperation::TypeText(spec, press_enter) => {
+        SelectedPageOperation::TypeText(spec, press_enter, dialog) => {
             registry
-                .type_text_with_enter_page(id, page_id, spec, press_enter, timeout_ms)
+                .type_text_with_enter_dialog_page(
+                    id,
+                    page_id,
+                    spec,
+                    press_enter,
+                    timeout_ms,
+                    dialog,
+                )
                 .await
         }
-        SelectedPageOperation::PressKey(spec) => {
-            registry.press_key_page(id, page_id, spec, timeout_ms).await
+        SelectedPageOperation::PressKey(spec, dialog) => {
+            registry
+                .press_key_page_with_dialog(id, page_id, spec, timeout_ms, dialog)
+                .await
         }
         SelectedPageOperation::Hover(spec) => {
             registry.hover_page(id, page_id, spec, timeout_ms).await
@@ -918,9 +1011,9 @@ pub(crate) async fn selected_page_interaction<L: InstanceLauncher>(
         SelectedPageOperation::Drag(spec) => {
             registry.drag_page(id, page_id, spec, timeout_ms).await
         }
-        SelectedPageOperation::Attach(spec) => {
+        SelectedPageOperation::Attach(spec, dialog) => {
             registry
-                .attach_file_page(id, page_id, spec, timeout_ms)
+                .attach_files_page_with_dialog(id, page_id, spec, timeout_ms, dialog)
                 .await
         }
     };

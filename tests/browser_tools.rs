@@ -1553,7 +1553,7 @@ async fn the_configured_host_answers_the_no_browser_calls_and_the_schema_gate() 
     assert!(!outcome.ok);
     assert_eq!(
         outcome.content,
-        "Tool \"browser\" received arguments that do not match its schema: property \"action\" must be one of \"start\", \"navigate\", \"list\", \"kill\", \"killAll\", \"snapshot\", \"scroll\", \"hover\", \"drag\", \"pages\", \"back\", \"forward\", \"reload\", \"resize\", \"logs\", \"state\" (got \"spin\")."
+        "Tool \"browser\" received arguments that do not match its schema: property \"action\" must be one of \"start\", \"navigate\", \"list\", \"kill\", \"killAll\", \"snapshot\", \"scroll\", \"hover\", \"drag\", \"pages\", \"back\", \"forward\", \"reload\", \"resize\", \"logs\", \"state\", \"openPage\", \"wait\", \"selectPage\", \"selectOption\", \"clickAt\" (got \"spin\")."
     );
 
     // `selector` remains required on userClick; userType now omits it for focused typing.
@@ -2225,6 +2225,7 @@ async fn public_receipts_project_operation_news_and_clear_it_between_calls() {
             Some("prompt:Ada".to_string()),
         )],
         popup_closed: vec![page2.to_string()],
+        download_attempts: Vec::new(),
     });
     handle.script_document(page2, "Two");
     handle.script_navigation(NavigationState {
@@ -2284,6 +2285,7 @@ async fn public_receipts_project_operation_news_and_clear_it_between_calls() {
         )],
         dialog_accepted: Vec::new(),
         popup_closed: vec![page3.to_string()],
+        download_attempts: Vec::new(),
     });
     handle.script_document(page3, "Three");
     handle.script_navigation(NavigationState {
@@ -2487,7 +2489,7 @@ fn public_catalogue_schema_pins_r8_inputs_and_bounds() {
     assert_eq!(
         browser_schema["properties"]["viewport"]["description"],
         json!(
-            "With start only: the initial viewport. With action resize: the requested live viewport. Width 320-4096 (default 1280), height 240-4096 (default 720), deviceScaleFactor 1-3 (default 1). Use action resize to change a live page without losing its state."
+            "With start only: the initial viewport (width default 1280, height default 720, deviceScaleFactor default 1). With action resize: a required patch; omitted width, height, or deviceScaleFactor preserves the selected page's current value. Width 320-4096, height 240-4096, deviceScaleFactor 1-3."
         )
     );
     assert!(browser.tags.contains(&"tabs"));
@@ -2532,6 +2534,7 @@ fn public_start_summary_projection_includes_operation_news() {
             Some("accept".to_string()),
         )],
         popup_closed: vec!["http://example.com/popup".to_string()],
+        download_attempts: Vec::new(),
         navigating: true,
         previous_url: "about:blank".to_string(),
         url_changed: Some(true),
@@ -2585,6 +2588,7 @@ async fn public_type_receipts_project_and_clear_operation_news() {
         )],
         dialog_accepted: Vec::new(),
         popup_closed: vec![popup.to_string()],
+        download_attempts: Vec::new(),
     });
     handle.script_document(next, "Next");
     handle.script_navigation(NavigationState {

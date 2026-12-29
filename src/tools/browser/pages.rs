@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use super::{DialogRecord, EngineError};
+use super::{DialogRecord, DownloadAttempt, EngineError};
 
 /// Maximum pages in one browser instance. Eight keeps a four-instance deployment bounded to
 /// thirty-two live tabs while still allowing OAuth/payment flows to open several tabs.
@@ -67,7 +67,7 @@ impl PopupOpened {
 }
 
 /// Public-ready page listing row. The primary flag is computed from the instance ledger, not
-/// from target creation order after a primary page has been killed.
+/// from target creation order after explicit selection or primary-page removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageInfo {
     pub id: String,
@@ -111,6 +111,7 @@ pub struct PageReceipt {
     pub dialog_dismissed: Vec<DialogRecord>,
     pub dialog_accepted: Vec<DialogRecord>,
     pub popup_closed: Vec<String>,
+    pub download_attempts: Vec<DownloadAttempt>,
     pub popup_opened: Vec<PopupOpened>,
     pub navigating: bool,
     pub previous_url: String,
@@ -178,8 +179,8 @@ pub(crate) struct PageRemoval<T> {
     pub(crate) instance_closed: bool,
 }
 
-/// Internal identity ledger. Insertion order is creation order; removing the primary promotes
-/// the oldest remaining page. Closed ids remain tombstoned and are never reused.
+/// Internal identity ledger. Insertion order is creation order; explicit selection chooses the
+/// primary and removing it promotes the oldest remaining page. Closed ids are never reused.
 pub(crate) struct PageRegistry<T> {
     state: Mutex<PageRegistryState<T>>,
 }
@@ -233,6 +234,23 @@ impl<T> PageRegistry<T> {
             .find(|entry| entry.id == id)
             .map(|entry| Arc::clone(&entry.value))
             .ok_or_else(|| PageLookupError::Unknown(id.to_string()))
+    }
+
+    /// Mark an existing live page primary while holding the ledger lock. Unknown and closed ids
+    /// retain the same selection errors as `get`; a failed selection leaves the old primary intact.
+    pub(crate) fn select(&self, id: &str) -> Result<Arc<T>, PageLookupError> {
+        let mut state = self.state.lock().expect("page registry");
+        if state.closed.contains(id) {
+            return Err(PageLookupError::Closed(id.to_string()));
+        }
+        let page = state
+            .pages
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| Arc::clone(&entry.value))
+            .ok_or_else(|| PageLookupError::Unknown(id.to_string()))?;
+        state.primary_id = Some(id.to_string());
+        Ok(page)
     }
 
     pub(crate) fn entries(&self) -> Vec<(String, Arc<T>)> {

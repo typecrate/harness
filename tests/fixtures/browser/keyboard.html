@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Keyboard core</title></head>
+<body>
+  <input id="field" aria-label="Field" value="">
+  <div id="typed-value"></div>
+  <input id="other" aria-label="Other" value="">
+  <div id="other-value"></div>
+  <div id="key-log"></div>
+  <script>
+    const field = document.getElementById('field');
+    const other = document.getElementById('other');
+    const log = document.getElementById('key-log');
+    const record = (event) => {
+      log.textContent += `${event.type}:${event.key}:${event.ctrlKey}:${event.shiftKey}:${event.altKey}:${event.metaKey}\n`;
+    };
+    document.addEventListener('keydown', record);
+    document.addEventListener('keyup', record);
+    field.addEventListener('input', () => document.getElementById('typed-value').textContent = field.value);
+    other.addEventListener('input', () => document.getElementById('other-value').textContent = other.value);
+  </script>
+</body>
+</html>

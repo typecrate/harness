@@ -14,31 +14,46 @@ use super::actionability::OperationDeadline;
 
 use futures_util::future::{BoxFuture, FutureExt, ready};
 
-use super::capture::{CaptureSpecKind, PageSource, ViewportSpec, viewport_within};
-use super::keyboard::{KeyEventPlan, KeySpec, TypeTextSpec, text_event_plan};
+use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventParams;
+
+use super::capture::{
+    CaptureSpecKind, Clip, ElementCaptureSpec, PageSource, ViewportSpec, WaitUntil,
+    element_clip_result, viewport_within,
+};
+use super::chromium::{click_command_plan_with_modifiers, mouse_move_command};
+use super::keyboard::{KeyEventPlan, KeyModifiers, KeySpec, TypeTextSpec, text_event_plan};
 use super::logs::{BrowserLogReceipt, BrowserObservability, LogKind};
 use super::pages::{
     PageCloseOutcome, PageInfo, PageLookupError, PageRegistry, PopupOpened, PopupPosture,
 };
-use super::pointer::{DragEvent, DragSpec, HoverSpec, drag_event_plan};
+use super::pointer::{ClickAtSpec, DragEvent, DragSpec, HoverSpec, drag_event_plan};
 use super::pool::{PooledBrowser, launch_key};
 use super::scroll::{ScrollReport, ScrollSpec, ScrollState, scroll_destination};
+use super::selection::SelectOptionSpec;
 use super::snapshot::{SnapshotPage, SnapshotSpec, page_utf8};
 use super::state::{
     BrowserStateLoadReceipt, BrowserStateSaveReceipt, BrowserStorageState, read_storage_state,
     storage_origin_for_url, write_storage_state,
 };
-use super::upload::{FileInputSpec, validate_file_input_paths};
+use super::upload::{FileInputBatchSpec, FileInputSpec};
 use super::{
     BrowserEngine, BrowserSession, BrowserSession as _Session, CaptureSpec, CapturedImage,
     DialogPolicy, DisconnectListener, DocumentSize, EngineError, InstanceHandle, InstanceLauncher,
-    InteractionFailure, LaunchSpec, MouseButton, NavigationState, OpenRequest, OperationEvents,
-    SettleRequest, scroll_offset_result,
+    InteractionFailure, LaunchSpec, MouseButton, NavigationOptions, NavigationState, OpenRequest,
+    OperationEvents, SettleRequest, scroll_offset_result,
 };
 
 /// An immediately-ready future, boxed once so every stub method reads as a value.
 fn done<T: Send + 'static>(value: T) -> BoxFuture<'static, T> {
     ready(value).boxed()
+}
+
+// A canned document offset is not an honest model of an arbitrary selected element. Refuse the
+// container form instead of pretending that a window scroll succeeded; live Chromium implements it.
+fn stub_container_scroll_error() -> EngineError {
+    EngineError::new(
+        "browser stub does not support container scrolling; no element scroll offset was changed.",
+    )
 }
 
 fn viewport_within_for_stub(spec: &ViewportSpec) -> Result<(), EngineError> {
@@ -49,6 +64,18 @@ fn viewport_within_for_stub(spec: &ViewportSpec) -> Result<(), EngineError> {
 /// the exact bytes without a browser (the fitter, W3, never runs on stubs).
 fn canned_png(tag: u8) -> Vec<u8> {
     vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, tag]
+}
+
+/// A readable PNG header padded to an exact byte length. Fit-ladder tests use 100-byte untiled
+/// images to miss a 24-byte target and 24-byte fallback bands to succeed on that target.
+fn canned_png_sized(width: u32, height: u32, length: usize) -> Vec<u8> {
+    let mut data = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    data.extend_from_slice(&[0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52]);
+    data.extend_from_slice(&width.to_be_bytes());
+    data.extend_from_slice(&height.to_be_bytes());
+    data.extend_from_slice(&[0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    data.resize(length.max(24), 0);
+    data
 }
 
 /// A stub pooled browser: counts closes.
@@ -76,6 +103,10 @@ pub struct StubSession {
     pub closes: AtomicUsize,
     /// Scripted main-frame document origin `(scrollX, scrollY)` in CSS pixels.
     pub scroll_offset: std::sync::Mutex<(f64, f64)>,
+    /// Element requests and their deterministic clip/error answers.
+    pub element_captures: std::sync::Mutex<Vec<ElementCaptureSpec>>,
+    pub element_clip: std::sync::Mutex<Option<Clip>>,
+    pub element_error: std::sync::Mutex<Option<EngineError>>,
     /// Canned full observation text returned for either snapshot mode/selector.
     pub snapshot_content: std::sync::Mutex<String>,
     pub snapshot_error: std::sync::Mutex<Option<EngineError>>,
@@ -94,6 +125,9 @@ impl StubSession {
             captures: AtomicUsize::new(0),
             closes: AtomicUsize::new(0),
             scroll_offset: std::sync::Mutex::new((0.0, 0.0)),
+            element_captures: std::sync::Mutex::new(Vec::new()),
+            element_clip: std::sync::Mutex::new(None),
+            element_error: std::sync::Mutex::new(None),
             snapshot_content: std::sync::Mutex::new(String::new()),
             snapshot_error: std::sync::Mutex::new(None),
             scroll_state: std::sync::Mutex::new(ScrollState {
@@ -142,6 +176,31 @@ impl StubSession {
             *offset = (x, y);
         }
     }
+
+    /// Script the document-relative clip returned by the next element measurement.
+    pub fn script_element_clip(&self, clip: Clip) {
+        if let Ok(mut current) = self.element_clip.lock() {
+            *current = Some(clip);
+        }
+        if let Ok(mut error) = self.element_error.lock() {
+            *error = None;
+        }
+    }
+
+    /// Script an honest missing/ambiguous/hidden/oversized element refusal.
+    pub fn script_element_error(&self, error: EngineError) {
+        if let Ok(mut current) = self.element_error.lock() {
+            *current = Some(error);
+        }
+    }
+
+    /// Return every element request in rung order for exact selector/encoding assertions.
+    pub fn element_capture_specs(&self) -> Vec<ElementCaptureSpec> {
+        self.element_captures
+            .lock()
+            .map(|specs| specs.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl std::fmt::Debug for StubSession {
@@ -165,6 +224,63 @@ impl BrowserSession for StubSession {
                 CaptureSpecKind::Jpeg => "image/jpeg",
             },
         }))
+    }
+
+    fn capture_element(
+        &self,
+        spec: &ElementCaptureSpec,
+    ) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
+        if let Err(error) = spec.validate() {
+            return done(Err(error));
+        }
+        if let Ok(mut captures) = self.element_captures.lock() {
+            captures.push(spec.clone());
+        }
+        if let Some(error) = self
+            .element_error
+            .lock()
+            .ok()
+            .and_then(|error| error.clone())
+        {
+            return done(Err(error));
+        }
+
+        let selector = spec.selector.trim().to_owned();
+        let clip = self
+            .element_clip
+            .lock()
+            .ok()
+            .and_then(|clip| *clip)
+            .unwrap_or(Clip {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            });
+        let measured = serde_json::json!({
+            "status": "ready",
+            "x": clip.x,
+            "y": clip.y,
+            "width": clip.width,
+            "height": clip.height,
+        });
+        let clip = match element_clip_result(&measured, &selector) {
+            Ok(clip) => clip,
+            Err(error) => return done(Err(error)),
+        };
+        if let Ok(mut offset) = self.scroll_offset.lock() {
+            *offset = (clip.x, clip.y);
+        }
+
+        // Reuse the ordinary stub rung only after the element intent and exact clip have been
+        // recorded; the selector request itself is never replaced by a viewport capture.
+        self.capture(&CaptureSpec {
+            kind: spec.kind,
+            scale: spec.scale,
+            quality: spec.quality,
+            clip: Some(clip),
+            full_page: false,
+        })
     }
 
     fn settle(&self, _wait: &SettleRequest) -> BoxFuture<'_, Result<(), EngineError>> {
@@ -240,6 +356,9 @@ impl BrowserSession for StubSession {
 
     fn scroll(&self, spec: &ScrollSpec) -> BoxFuture<'_, Result<ScrollReport, EngineError>> {
         let result = (|| {
+            if spec.container.is_some() {
+                return Err(stub_container_scroll_error());
+            }
             let state = self
                 .scroll_state
                 .lock()
@@ -376,17 +495,45 @@ pub struct StubHandle {
     /// Deterministic paused-clock advances and timeout arguments for whole-operation budget tests.
     pub type_advance_ms: AtomicU64,
     pub enter_advance_ms: AtomicU64,
+    /// Deterministic stage delays for openPage cancellation, primary selection, viewport merge and
+    /// resize atomicity tests. They use Tokio's paused clock and never affect production Chromium.
+    pub open_page_advance_ms: AtomicU64,
+    pub select_primary_advance_ms: AtomicU64,
+    pub viewport_read_advance_ms: AtomicU64,
+    pub resize_advance_ms: AtomicU64,
+    /// Optional deterministic resize failure, used to prove precommit generation preservation.
+    resize_error: std::sync::Mutex<Option<EngineError>>,
+    /// Receipt-stage delays are armed explicitly for whole-operation deadline tests. They apply
+    /// before the registry's synchronous primary/viewport commit.
+    receipt_url_read_advance_ms: AtomicU64,
+    receipt_title_read_advance_ms: AtomicU64,
+    receipt_viewport_read_advance_ms: AtomicU64,
+    receipt_stage_pending: AtomicBool,
+    receipt_stage: AtomicBool,
     pub type_timeouts: std::sync::Mutex<Vec<u64>>,
     pub enter_timeouts: std::sync::Mutex<Vec<u64>>,
     /// Scripted main-frame document origin `(scrollX, scrollY)` in CSS pixels.
     pub scroll_offset: std::sync::Mutex<(f64, f64)>,
+    /// Element requests and deterministic clip/error answers for live registry captures.
+    pub element_captures: std::sync::Mutex<Vec<ElementCaptureSpec>>,
+    pub element_clip: std::sync::Mutex<Option<Clip>>,
+    pub element_error: std::sync::Mutex<Option<EngineError>>,
     /// Canned full observation and complete explicit-scroll geometry.
     pub snapshot_content: std::sync::Mutex<String>,
     pub scroll_state: std::sync::Mutex<ScrollState>,
+    /// Independent element geometry keyed by the strict container selector. Document scroll state
+    /// and window offsets are deliberately separate so container calls cannot move the window.
+    container_scroll_states: std::sync::Mutex<std::collections::HashMap<String, ScrollState>>,
     /// The scripted interaction failure (W4): every click/type/Enter answers it while set.
     pub interaction_error: std::sync::Mutex<Option<InteractionFailure>>,
     /// One recorded click per call: (selector, button, click_count).
     pub clicks: std::sync::Mutex<Vec<(String, MouseButton, u32)>>,
+    /// Modifier bits from each selector click, including the all-false compatibility default.
+    pub click_modifiers: std::sync::Mutex<Vec<(String, KeyModifiers)>>,
+    /// Viewport-coordinate requests and their exact CDP press/release plans.
+    pub click_at_specs: std::sync::Mutex<Vec<ClickAtSpec>>,
+    pub click_at_plans: std::sync::Mutex<Vec<Vec<DispatchMouseEventParams>>>,
+    pub click_at_moves: std::sync::Mutex<Vec<DispatchMouseEventParams>>,
     /// One recorded keystroke call per call: (selector, text).
     pub typed: std::sync::Mutex<Vec<(String, String)>>,
     /// One recorded selector per Enter leg.
@@ -400,8 +547,30 @@ pub struct StubHandle {
     pub drags: std::sync::Mutex<Vec<DragSpec>>,
     pub drag_plans: std::sync::Mutex<Vec<Vec<DragEvent>>>,
     pub attachments: std::sync::Mutex<Vec<(String, std::path::PathBuf)>>,
+    /// Complete canonical path vector for each attachment batch, including multi-file calls.
+    pub attachment_batches: std::sync::Mutex<Vec<(String, Vec<std::path::PathBuf>)>>,
+    /// Selectors scripted as input[type=file][multiple] for deterministic multi-file refusal tests.
+    pub multiple_file_inputs: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Successful native-select requests and their exact one-input/one-change event counts.
+    pub selections: std::sync::Mutex<Vec<SelectOptionSpec>>,
+    pub selection_event_counts: std::sync::Mutex<Vec<(usize, usize)>>,
     /// Captures recorded (also the next capture's byte tag, as [`StubSession`]).
     pub captures: AtomicUsize,
+    /// Exact rung order and deterministic whole-capture stage events for C2 isolation tests.
+    pub capture_specs: std::sync::Mutex<Vec<CaptureSpec>>,
+    pub operation_log: std::sync::Mutex<Vec<String>>,
+    pub capture_advance_ms: AtomicU64,
+    /// Script band-primary failures and readable fallback images without a custom handle wrapper.
+    pub fit_ladder_captures: AtomicBool,
+    /// Every settle request forwarded by the instance-handle path, in call order.
+    pub settles: std::sync::Mutex<Vec<SettleRequest>>,
+    /// Lifecycle/delay/dialog options forwarded by each URL or local-source navigation.
+    pub navigation_options: std::sync::Mutex<Vec<NavigationOptions>>,
+    /// Selectors the deterministic document currently has attached. An absent selector keeps
+    /// `settle` pending instead of pretending that an unsupported wait succeeded.
+    pub attached_selectors: std::sync::Mutex<Vec<String>>,
+    /// Successful explicit openPage sources, keyed by their stable page id.
+    pub page_sources: std::sync::Mutex<Vec<(String, PageSource)>>,
     /// Shared instance ledger/context. `None` only for a standalone `StubHandle::new` value;
     /// launcher-created handles always have a core and stable page id.
     core: Option<Arc<StubCore>>,
@@ -430,6 +599,28 @@ struct StubCore {
     auth: std::sync::Mutex<String>,
     observability: Arc<BrowserObservability>,
     storage: std::sync::Mutex<BrowserStorageState>,
+}
+
+/// Remove a partially opened stub page if its future is dropped after ledger insertion. Stub pages
+/// own no CDP target, so synchronous ledger removal is the complete cancellation cleanup.
+struct StubOpenPageGuard {
+    core: Arc<StubCore>,
+    page_id: String,
+    armed: bool,
+}
+
+impl StubOpenPageGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StubOpenPageGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.core.pages.remove(&self.page_id);
+        }
+    }
 }
 
 impl StubCore {
@@ -484,9 +675,22 @@ impl StubHandle {
             reads_while_pending: AtomicUsize::new(0),
             type_advance_ms: AtomicU64::new(0),
             enter_advance_ms: AtomicU64::new(0),
+            open_page_advance_ms: AtomicU64::new(0),
+            select_primary_advance_ms: AtomicU64::new(0),
+            viewport_read_advance_ms: AtomicU64::new(0),
+            resize_advance_ms: AtomicU64::new(0),
+            resize_error: std::sync::Mutex::new(None),
+            receipt_url_read_advance_ms: AtomicU64::new(0),
+            receipt_title_read_advance_ms: AtomicU64::new(0),
+            receipt_viewport_read_advance_ms: AtomicU64::new(0),
+            receipt_stage_pending: AtomicBool::new(false),
+            receipt_stage: AtomicBool::new(false),
             type_timeouts: std::sync::Mutex::new(Vec::new()),
             enter_timeouts: std::sync::Mutex::new(Vec::new()),
             scroll_offset: std::sync::Mutex::new((0.0, 0.0)),
+            element_captures: std::sync::Mutex::new(Vec::new()),
+            element_clip: std::sync::Mutex::new(None),
+            element_error: std::sync::Mutex::new(None),
             snapshot_content: std::sync::Mutex::new(String::new()),
             scroll_state: std::sync::Mutex::new(ScrollState {
                 viewport_width: 1280.0,
@@ -495,8 +699,13 @@ impl StubHandle {
                 scroll_height: 720.0,
                 ..ScrollState::default()
             }),
+            container_scroll_states: std::sync::Mutex::new(std::collections::HashMap::new()),
             interaction_error: std::sync::Mutex::new(None),
             clicks: std::sync::Mutex::new(Vec::new()),
+            click_modifiers: std::sync::Mutex::new(Vec::new()),
+            click_at_specs: std::sync::Mutex::new(Vec::new()),
+            click_at_plans: std::sync::Mutex::new(Vec::new()),
+            click_at_moves: std::sync::Mutex::new(Vec::new()),
             typed: std::sync::Mutex::new(Vec::new()),
             entered: std::sync::Mutex::new(Vec::new()),
             key_plans: std::sync::Mutex::new(Vec::new()),
@@ -506,7 +715,19 @@ impl StubHandle {
             drags: std::sync::Mutex::new(Vec::new()),
             drag_plans: std::sync::Mutex::new(Vec::new()),
             attachments: std::sync::Mutex::new(Vec::new()),
+            attachment_batches: std::sync::Mutex::new(Vec::new()),
+            multiple_file_inputs: std::sync::Mutex::new(std::collections::HashSet::new()),
+            selections: std::sync::Mutex::new(Vec::new()),
+            selection_event_counts: std::sync::Mutex::new(Vec::new()),
             captures: AtomicUsize::new(0),
+            capture_specs: std::sync::Mutex::new(Vec::new()),
+            operation_log: std::sync::Mutex::new(Vec::new()),
+            capture_advance_ms: AtomicU64::new(0),
+            fit_ladder_captures: AtomicBool::new(false),
+            settles: std::sync::Mutex::new(Vec::new()),
+            navigation_options: std::sync::Mutex::new(Vec::new()),
+            attached_selectors: std::sync::Mutex::new(Vec::new()),
+            page_sources: std::sync::Mutex::new(Vec::new()),
             core,
             observability,
             standalone_storage: std::sync::Mutex::new(BrowserStorageState::default()),
@@ -536,6 +757,75 @@ impl StubHandle {
             .lock()
             .map(|viewport| *viewport)
             .unwrap_or_default()
+    }
+
+    fn record_operation(&self, event: impl Into<String>) {
+        if let Ok(mut log) = self.operation_log.lock() {
+            log.push(event.into());
+        }
+    }
+
+    /// Script a paused-clock delay inside every capture rung.
+    pub fn script_capture_advance(&self, delay_ms: u64) {
+        self.capture_advance_ms.store(delay_ms, Ordering::SeqCst);
+    }
+
+    /// Fail the next/scripted resize without changing its cached geometry.
+    pub fn script_resize_error(&self, error: EngineError) {
+        if let Ok(mut slot) = self.resize_error.lock() {
+            *slot = Some(error);
+        }
+    }
+
+    /// Arm URL/title/viewport delays for the next receipt-preparation stage. The delays begin
+    /// immediately, before select/resize can publish its synchronous registry commit.
+    pub fn script_receipt_stage(&self, url_ms: u64, title_ms: u64, viewport_ms: u64) {
+        self.receipt_url_read_advance_ms
+            .store(url_ms, Ordering::SeqCst);
+        self.receipt_title_read_advance_ms
+            .store(title_ms, Ordering::SeqCst);
+        self.receipt_viewport_read_advance_ms
+            .store(viewport_ms, Ordering::SeqCst);
+        self.receipt_stage_pending.store(false, Ordering::SeqCst);
+        self.receipt_stage.store(true, Ordering::Release);
+    }
+
+    fn activate_receipt_stage(&self) {
+        if self.receipt_stage_pending.swap(false, Ordering::AcqRel) {
+            self.receipt_stage.store(true, Ordering::Release);
+        }
+    }
+
+    /// Reset the deterministic receipt-stage fixture between independent operations.
+    pub fn clear_receipt_stage(&self) {
+        self.receipt_stage.store(false, Ordering::SeqCst);
+        self.receipt_stage_pending.store(false, Ordering::SeqCst);
+    }
+
+    /// Enable readable multi-rung answers: every band primary fails, and every viewport fallback
+    /// returns an exact 24-byte image while untiled single captures remain 100 bytes.
+    pub fn script_fit_ladder_captures(&self) {
+        self.fit_ladder_captures.store(true, Ordering::SeqCst);
+    }
+
+    pub fn captured_specs(&self) -> Vec<CaptureSpec> {
+        self.capture_specs
+            .lock()
+            .map(|specs| specs.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn operation_events_log(&self) -> Vec<String> {
+        self.operation_log
+            .lock()
+            .map(|log| log.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_operation_log(&self) {
+        if let Ok(mut log) = self.operation_log.lock() {
+            log.clear();
+        }
     }
 
     fn push_history(&self, url: String) {
@@ -735,6 +1025,52 @@ impl StubHandle {
         }
     }
 
+    /// Script the document-relative clip returned by the next element measurement.
+    pub fn script_element_clip(&self, clip: Clip) {
+        if let Ok(mut current) = self.element_clip.lock() {
+            *current = Some(clip);
+        }
+        if let Ok(mut error) = self.element_error.lock() {
+            *error = None;
+        }
+    }
+
+    /// Script an honest missing/ambiguous/hidden/oversized element refusal.
+    pub fn script_element_error(&self, error: EngineError) {
+        if let Ok(mut current) = self.element_error.lock() {
+            *current = Some(error);
+        }
+    }
+
+    /// Return every element request in rung order for exact selector/encoding assertions.
+    pub fn element_capture_specs(&self) -> Vec<ElementCaptureSpec> {
+        self.element_captures
+            .lock()
+            .map(|specs| specs.clone())
+            .unwrap_or_default()
+    }
+
+    /// Mark one CSS selector attached in this stub page. Wait tests can then assert the exact
+    /// attached-state request without adding a browser or a wall-clock-dependent DOM.
+    pub fn attach_selector(&self, selector: &str) {
+        if let Ok(mut attached) = self.attached_selectors.lock()
+            && !attached.iter().any(|current| current == selector)
+        {
+            attached.push(selector.to_string());
+        }
+    }
+
+    /// Script whether one file-input selector has the HTML multiple attribute.
+    pub fn script_multiple_file_input(&self, selector: &str, multiple: bool) {
+        if let Ok(mut inputs) = self.multiple_file_inputs.lock() {
+            if multiple {
+                inputs.insert(selector.to_string());
+            } else {
+                inputs.remove(selector);
+            }
+        }
+    }
+
     /// Advance the stub's Tokio clock by deterministic stage durations. Tests use a paused Tokio
     /// clock, so the registry sees the exact remaining budget at the optional Enter leg.
     pub fn script_operation_advance(&self, type_ms: u64, enter_ms: u64) {
@@ -756,6 +1092,14 @@ impl StubHandle {
         }
         if let Ok(mut offset) = self.scroll_offset.lock() {
             *offset = (state.x, state.y);
+        }
+    }
+
+    /// Script one selector's actual element geometry. Each selector has independent offsets, so
+    /// repeated stub calls exercise destination/clamping without mutating document scroll state.
+    pub fn script_container_scroll_state(&self, selector: &str, state: ScrollState) {
+        if let Ok(mut states) = self.container_scroll_states.lock() {
+            states.insert(selector.to_string(), state);
         }
     }
 
@@ -997,49 +1341,117 @@ impl std::fmt::Debug for StubHandle {
 }
 
 impl InstanceHandle for StubHandle {
-    fn navigate_url(&self, url: &str, _timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
-        self.navigations.fetch_add(1, Ordering::SeqCst);
-        self.begin_op();
+    fn stable_page_id(&self) -> Option<String> {
+        Some(self.page_id.clone())
+    }
 
-        self.set_current_url(url.to_string());
-        if let Ok(mut navigation) = self.navigation.lock() {
-            navigation.pending = false;
-            navigation.committed = true;
-            navigation.url = Some(url.to_string());
+    fn navigate_url(&self, url: &str, timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.navigate_url_with_options(url, timeout_ms, &NavigationOptions::default())
+    }
+
+    fn navigate_url_with_options(
+        &self,
+        url: &str,
+        _timeout_ms: u64,
+        options: &NavigationOptions,
+    ) -> BoxFuture<'_, Result<(), EngineError>> {
+        let url = url.to_string();
+        let options = options.clone();
+        async move {
+            self.navigations.fetch_add(1, Ordering::SeqCst);
+            self.begin_op();
+            if let Ok(mut policy) = self.dialog_policy.lock() {
+                *policy = options.dialog.clone();
+            }
+            if let Ok(mut recorded) = self.navigation_options.lock() {
+                recorded.push(options.clone());
+            }
+
+            self.set_current_url(url.clone());
+            if let Ok(mut navigation) = self.navigation.lock() {
+                navigation.pending = false;
+                navigation.committed = true;
+                navigation.url = Some(url);
+            }
+
+            self.record_window();
+            if options.delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(options.delay_ms)).await;
+            }
+            Ok(())
         }
-
-        self.record_window();
-
-        done(Ok(()))
+        .boxed()
     }
 
     fn navigate_source(
         &self,
         source: &PageSource,
-        _timeout_ms: u64,
+        timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), EngineError>> {
-        self.navigations.fetch_add(1, Ordering::SeqCst);
-        self.begin_op();
+        self.navigate_source_with_options(source, timeout_ms, &NavigationOptions::default())
+    }
 
-        let navigated_url = match source {
-            PageSource::Url(url) => url.clone(),
-            PageSource::Html { .. } => "about:blank".to_string(),
-            PageSource::File(path) => format!("file://{}", path.display()),
-        };
-        self.set_current_url(navigated_url.clone());
-        if let Ok(mut navigation) = self.navigation.lock() {
-            navigation.pending = false;
-            navigation.committed = true;
-            navigation.url = Some(navigated_url);
+    fn navigate_source_with_options(
+        &self,
+        source: &PageSource,
+        _timeout_ms: u64,
+        options: &NavigationOptions,
+    ) -> BoxFuture<'_, Result<(), EngineError>> {
+        let source = source.clone();
+        let options = options.clone();
+        async move {
+            self.begin_op();
+            if let Ok(mut policy) = self.dialog_policy.lock() {
+                *policy = options.dialog.clone();
+            }
+            if matches!(&source, PageSource::Html { .. }) && options.wait_until != WaitUntil::Load {
+                return Err(EngineError::new(
+                    "browser html navigation supports only waitUntil \"load\"; set_content has no separate domcontentloaded/networkidle lifecycle wait.",
+                ));
+            }
+            self.navigations.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut recorded) = self.navigation_options.lock() {
+                recorded.push(options.clone());
+            }
+
+            let navigated_url = match &source {
+                PageSource::Url(url) => url.clone(),
+                PageSource::Html { .. } => "about:blank".to_string(),
+                PageSource::File(path) => format!("file://{}", path.display()),
+            };
+            self.set_current_url(navigated_url.clone());
+            if let Ok(mut navigation) = self.navigation.lock() {
+                navigation.pending = false;
+                navigation.committed = true;
+                navigation.url = Some(navigated_url);
+            }
+
+            self.record_window();
+            if matches!(source, PageSource::Html { .. }) {
+                // HTML uses the same settlement primitive as Chromium; URL/file only delay once.
+                self.settle(&SettleRequest {
+                    wait_for_selector: None,
+                    delay_ms: options.delay_ms,
+                })
+                .await?;
+            } else if options.delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(options.delay_ms)).await;
+            }
+            Ok(())
         }
-
-        self.record_window();
-
-        done(Ok(()))
+        .boxed()
     }
 
     fn url(&self) -> BoxFuture<'_, Result<String, EngineError>> {
+        let receipt_advance = if self.receipt_stage.load(Ordering::Acquire) {
+            self.receipt_url_read_advance_ms.load(Ordering::SeqCst)
+        } else {
+            0
+        };
         async move {
+            if receipt_advance > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(receipt_advance)).await;
+            }
             self.url_reads.fetch_add(1, Ordering::SeqCst);
             if self.navigation_state().pending {
                 self.reads_while_pending.fetch_add(1, Ordering::SeqCst);
@@ -1050,7 +1462,15 @@ impl InstanceHandle for StubHandle {
     }
 
     fn title(&self) -> BoxFuture<'_, Result<String, EngineError>> {
+        let receipt_advance = if self.receipt_stage.load(Ordering::Acquire) {
+            self.receipt_title_read_advance_ms.load(Ordering::SeqCst)
+        } else {
+            0
+        };
         async move {
+            if receipt_advance > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(receipt_advance)).await;
+            }
             self.title_reads.fetch_add(1, Ordering::SeqCst);
             if self.navigation_state().pending {
                 self.reads_while_pending.fetch_add(1, Ordering::SeqCst);
@@ -1287,6 +1707,31 @@ impl InstanceHandle for StubHandle {
         done(result)
     }
 
+    fn select_primary_page(
+        &self,
+        page_id: &str,
+    ) -> BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>> {
+        let page_id = page_id.to_string();
+        let advance = self.select_primary_advance_ms.load(Ordering::SeqCst);
+        async move {
+            if advance > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(advance)).await;
+            }
+            let page = self
+                .core
+                .as_ref()
+                .ok_or_else(|| EngineError::new("standalone stub has no shared page context."))
+                .and_then(|core| {
+                    core.pages
+                        .select(&page_id)
+                        .map_err(PageLookupError::into_engine_error)
+                })?;
+            page.activate_receipt_stage();
+            Ok(Box::new(SharedStubHandle(page)) as Box<dyn InstanceHandle>)
+        }
+        .boxed()
+    }
+
     fn open_page(
         &self,
         source: &PageSource,
@@ -1311,10 +1756,18 @@ impl InstanceHandle for StubHandle {
                     false,
                 )
             })?;
+            let mut cleanup = StubOpenPageGuard {
+                core: Arc::clone(&core),
+                page_id: page_id.clone(),
+                armed: true,
+            };
             if let Ok(mut current) = page.viewport.lock() {
                 *current = viewport;
             }
             let navigation = match &source {
+                // Empty HTML is the no-source blank sentinel; the new stub page already starts
+                // at about:blank, so no navigation is necessary.
+                PageSource::Html { html, .. } if html.is_empty() => Ok(()),
                 PageSource::Url(url) => page.navigate_url(url, _timeout_ms).await,
                 _ => page.navigate_source(&source, _timeout_ms).await,
             };
@@ -1322,6 +1775,16 @@ impl InstanceHandle for StubHandle {
                 let _ = core.pages.remove(&page_id);
                 return Err(error);
             }
+            // Keep the cleanup guard armed across a deterministic post-insert stage so cancellation
+            // tests can prove the cap slot is removed when the surrounding operation is dropped.
+            let advance = self.open_page_advance_ms.load(Ordering::SeqCst);
+            if advance > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(advance)).await;
+            }
+            if let Ok(mut sources) = self.page_sources.lock() {
+                sources.push((page_id.clone(), source));
+            }
+            cleanup.disarm();
             Ok(PageInfo {
                 id: page_id.clone(),
                 url: page.url.lock().map(|url| url.clone()).unwrap_or_default(),
@@ -1363,18 +1826,130 @@ impl InstanceHandle for StubHandle {
 
     fn capture(&self, spec: &CaptureSpec) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
         let tag = self.captures.fetch_add(1, Ordering::SeqCst) as u8;
+        let advance = self.capture_advance_ms.load(Ordering::SeqCst);
+        let fit_ladder = self.fit_ladder_captures.load(Ordering::SeqCst);
+        let spec = spec.clone();
+        if let Ok(mut specs) = self.capture_specs.lock() {
+            specs.push(spec.clone());
+        }
+        self.record_operation("capture");
 
-        done(Ok(CapturedImage {
-            data: canned_png(tag),
-            mime: match spec.kind {
-                CaptureSpecKind::Png => "image/png",
-                CaptureSpecKind::Jpeg => "image/jpeg",
-            },
-        }))
+        async move {
+            if advance > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(advance)).await;
+            }
+            if fit_ladder {
+                if spec.clip.is_some() {
+                    // BandCapturer turns this primary error into its resize/scroll/viewport fallback.
+                    return Err(EngineError::new("scripted band primary capture failure"));
+                }
+                let viewport = self.stored_viewport();
+                let length = if spec.full_page { 100 } else { 24 };
+                return Ok(CapturedImage {
+                    data: canned_png_sized(viewport.width, viewport.height, length),
+                    mime: match spec.kind {
+                        CaptureSpecKind::Png => "image/png",
+                        CaptureSpecKind::Jpeg => "image/jpeg",
+                    },
+                });
+            }
+
+            Ok(CapturedImage {
+                data: canned_png(tag),
+                mime: match spec.kind {
+                    CaptureSpecKind::Png => "image/png",
+                    CaptureSpecKind::Jpeg => "image/jpeg",
+                },
+            })
+        }
+        .boxed()
     }
 
-    fn settle(&self, _wait: &SettleRequest) -> BoxFuture<'_, Result<(), EngineError>> {
-        done(Ok(()))
+    fn capture_element(
+        &self,
+        spec: &ElementCaptureSpec,
+    ) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
+        if let Err(error) = spec.validate() {
+            return done(Err(error));
+        }
+        if let Ok(mut captures) = self.element_captures.lock() {
+            captures.push(spec.clone());
+        }
+        if let Some(error) = self
+            .element_error
+            .lock()
+            .ok()
+            .and_then(|error| error.clone())
+        {
+            return done(Err(error));
+        }
+
+        let selector = spec.selector.trim().to_owned();
+        let clip = self
+            .element_clip
+            .lock()
+            .ok()
+            .and_then(|clip| *clip)
+            .unwrap_or(Clip {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            });
+        let measured = serde_json::json!({
+            "status": "ready",
+            "x": clip.x,
+            "y": clip.y,
+            "width": clip.width,
+            "height": clip.height,
+        });
+        let clip = match element_clip_result(&measured, &selector) {
+            Ok(clip) => clip,
+            Err(error) => return done(Err(error)),
+        };
+        if let Ok(mut offset) = self.scroll_offset.lock() {
+            *offset = (clip.x, clip.y);
+        }
+
+        // Reuse the ordinary stub rung only after the element intent and exact clip have been
+        // recorded; the selector request itself is never replaced by a viewport capture.
+        self.capture(&CaptureSpec {
+            kind: spec.kind,
+            scale: spec.scale,
+            quality: spec.quality,
+            clip: Some(clip),
+            full_page: false,
+        })
+    }
+
+    fn settle(&self, wait: &SettleRequest) -> BoxFuture<'_, Result<(), EngineError>> {
+        let wait = wait.clone();
+        self.record_operation("settle");
+        async move {
+            if let Ok(mut settles) = self.settles.lock() {
+                settles.push(wait.clone());
+            }
+            if let Some(selector) = wait.wait_for_selector.as_deref() {
+                // Attached-state semantics: an absent element remains pending and is bounded by
+                // the registry's caller deadline; it is never reported as a false success.
+                loop {
+                    let attached = self
+                        .attached_selectors
+                        .lock()
+                        .map(|attached| attached.iter().any(|current| current == selector))
+                        .unwrap_or(false);
+                    if attached {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            if wait.delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(wait.delay_ms)).await;
+            }
+            Ok(())
+        }
+        .boxed()
     }
 
     fn measure(&self) -> BoxFuture<'_, Result<DocumentSize, EngineError>> {
@@ -1386,6 +1961,7 @@ impl InstanceHandle for StubHandle {
     }
 
     fn set_viewport(&self, width: u32, height: u32) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.record_operation(format!("set_viewport:{width}x{height}"));
         let mut viewport = self.stored_viewport();
         viewport.width = width;
         viewport.height = height;
@@ -1400,20 +1976,67 @@ impl InstanceHandle for StubHandle {
     }
 
     fn current_viewport(&self) -> BoxFuture<'_, Result<ViewportSpec, EngineError>> {
-        done(Ok(self.stored_viewport()))
+        let advance = self.viewport_read_advance_ms.load(Ordering::SeqCst);
+        let receipt_advance = if self.receipt_stage.load(Ordering::Acquire) {
+            self.receipt_viewport_read_advance_ms.load(Ordering::SeqCst)
+        } else {
+            0
+        };
+        async move {
+            if advance > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(advance)).await;
+            }
+            if receipt_advance > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(receipt_advance)).await;
+            }
+            Ok(self.stored_viewport())
+        }
+        .boxed()
     }
 
     fn resize(&self, viewport: ViewportSpec) -> BoxFuture<'_, Result<(), EngineError>> {
-        let result = viewport_within_for_stub(&viewport).map(|()| {
-            if let Ok(mut current) = self.viewport.lock() {
-                *current = viewport;
+        let advance = self.resize_advance_ms.load(Ordering::SeqCst);
+        self.record_operation(format!(
+            "resize:{}x{}x{}",
+            viewport.width, viewport.height, viewport.device_scale_factor
+        ));
+        async move {
+            if advance > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(advance)).await;
             }
-            if let Ok(mut state) = self.scroll_state.lock() {
-                state.viewport_width = f64::from(viewport.width);
-                state.viewport_height = f64::from(viewport.height);
+            if let Some(error) = self
+                .resize_error
+                .lock()
+                .ok()
+                .and_then(|error| error.clone())
+            {
+                return Err(error);
             }
-        });
-        done(result)
+            viewport_within_for_stub(&viewport).map(|()| {
+                if let Ok(mut current) = self.viewport.lock() {
+                    *current = viewport;
+                }
+                if let Ok(mut state) = self.scroll_state.lock() {
+                    state.viewport_width = f64::from(viewport.width);
+                    state.viewport_height = f64::from(viewport.height);
+                }
+                self.activate_receipt_stage();
+            })
+        }
+        .boxed()
+    }
+
+    fn resize_with_timeout(
+        &self,
+        viewport: ViewportSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), EngineError>> {
+        if timeout_ms == 0 {
+            return done(Err(EngineError::new(format!(
+                "browser resize timed out after {timeout_ms} ms."
+            ))));
+        }
+        self.resize(viewport)
     }
 
     fn scroll_to(&self, x: f64, y: f64) -> BoxFuture<'_, Result<(), EngineError>> {
@@ -1461,6 +2084,45 @@ impl InstanceHandle for StubHandle {
     fn scroll(&self, spec: &ScrollSpec) -> BoxFuture<'_, Result<ScrollReport, InteractionFailure>> {
         self.begin_op();
         let result = (|| {
+            if let Some(selector) = spec.container.as_deref() {
+                let state = self
+                    .container_scroll_states
+                    .lock()
+                    .map_err(|_| EngineError::new("browser stub container state is poisoned"))?
+                    .get(selector)
+                    .copied()
+                    .ok_or_else(|| {
+                        EngineError::new(format!(
+                            "browser stub has no container state for selector {selector:?}; script the element or use Chromium."
+                        ))
+                    })?;
+                let state = state.validate_container()?;
+                if state.scroll_width <= state.viewport_width
+                    && state.scroll_height <= state.viewport_height
+                {
+                    return Err(EngineError::new(format!(
+                        "browser scroll container {selector:?} is not scrollable; scrollWidth/scrollHeight must exceed clientWidth/clientHeight on at least one axis."
+                    )));
+                }
+                let (x, y) = scroll_destination(spec, state)?;
+                let next = ScrollState { x, y, ..state }
+                    .clamped()
+                    .validate_container()?;
+                if let Ok(mut states) = self.container_scroll_states.lock() {
+                    states.insert(selector.to_string(), next);
+                }
+                // DOCUMENT STATE AND WINDOW OFFSETS ARE INTENTIONALLY UNTOUCHED. The legacy
+                // receipt still reports the document while the additive receipt reports `next`.
+                let document = self
+                    .scroll_state
+                    .lock()
+                    .map(|state| *state)
+                    .map_err(|_| EngineError::new("browser stub scroll state is poisoned"))?;
+                let mut report = document.report();
+                report.container = Some(next.container_report(selector));
+                self.record_window();
+                return Ok(report);
+            }
             let state = self
                 .scroll_state
                 .lock()
@@ -1483,6 +2145,23 @@ impl InstanceHandle for StubHandle {
         })
     }
 
+    fn scroll_with_timeout(
+        &self,
+        spec: &ScrollSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<ScrollReport, InteractionFailure>> {
+        // The deterministic stub completes synchronously, so a positive budget preserves the full
+        // document/container spec while zero is side-effect free.
+        if timeout_ms == 0 {
+            return done(Err(InteractionFailure::TimedOut {
+                timeout_ms,
+                last: None,
+                absent: false,
+            }));
+        }
+        self.scroll(spec)
+    }
+
     fn click(
         &self,
         selector: &str,
@@ -1490,11 +2169,12 @@ impl InstanceHandle for StubHandle {
         click_count: u32,
         timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
-        self.click_with_dialog(
+        self.click_modified_with_dialog(
             selector,
             button,
             click_count,
             timeout_ms,
+            KeyModifiers::default(),
             DialogPolicy::Dismiss,
         )
     }
@@ -1507,6 +2187,25 @@ impl InstanceHandle for StubHandle {
         timeout_ms: u64,
         dialog: DialogPolicy,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.click_modified_with_dialog(
+            selector,
+            button,
+            click_count,
+            timeout_ms,
+            KeyModifiers::default(),
+            dialog,
+        )
+    }
+
+    fn click_modified_with_dialog(
+        &self,
+        selector: &str,
+        button: MouseButton,
+        click_count: u32,
+        timeout_ms: u64,
+        modifiers: KeyModifiers,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
         let deadline = OperationDeadline::new(timeout_ms);
         if deadline.is_expired() {
             return done(Err(deadline.interaction_timeout()));
@@ -1515,20 +2214,100 @@ impl InstanceHandle for StubHandle {
         if let Ok(mut policy) = self.dialog_policy.lock() {
             *policy = dialog;
         }
-
         if let Ok(mut clicks) = self.clicks.lock() {
             clicks.push((selector.to_string(), button, click_count));
         }
-
-        // The pump's news lands BEFORE the scripted failure is answered: a click whose
-        // navigation was refused still carries the rule (TS `:707-717`), and the failure
-        // verdict only replaces the RESULT, not the window.
+        if let Ok(mut recorded) = self.click_modifiers.lock() {
+            recorded.push((selector.to_string(), modifiers));
+        }
         self.record_window();
-
         done(match self.interaction_error_answer() {
             Some(failure) => Err(failure),
             None => Ok(()),
         })
+    }
+
+    fn select_option(
+        &self,
+        spec: &SelectOptionSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        if deadline.is_expired() {
+            return done(Err(deadline.interaction_timeout()));
+        }
+        self.begin_op();
+        if let Ok(mut policy) = self.dialog_policy.lock() {
+            *policy = dialog;
+        }
+        let result = spec
+            .validate()
+            .map_err(InteractionFailure::Other)
+            .and_then(|()| {
+                if let Some(failure) = self.interaction_error_answer() {
+                    return Err(failure);
+                }
+                if let Ok(mut selections) = self.selections.lock() {
+                    selections.push(spec.clone());
+                }
+                if let Ok(mut counts) = self.selection_event_counts.lock() {
+                    // The deterministic receipt models the script's one input and one change dispatch.
+                    counts.push((1, 1));
+                }
+                Ok(())
+            });
+        self.record_window();
+        done(result)
+    }
+
+    fn click_at(
+        &self,
+        spec: &ClickAtSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        if deadline.is_expired() {
+            return done(Err(deadline.interaction_timeout()));
+        }
+        self.begin_op();
+        if let Ok(mut policy) = self.dialog_policy.lock() {
+            *policy = dialog;
+        }
+        let result = spec
+            .validate()
+            .map_err(InteractionFailure::Other)
+            .and_then(|()| {
+                let count = if spec.double_click { 2 } else { 1 };
+                let plan = click_command_plan_with_modifiers(
+                    spec.x,
+                    spec.y,
+                    spec.button,
+                    count,
+                    spec.modifiers,
+                )
+                .map_err(EngineError::new)
+                .map_err(InteractionFailure::Other)?;
+                let movement = mouse_move_command(spec.x, spec.y, spec.modifiers)
+                    .map_err(EngineError::new)
+                    .map_err(InteractionFailure::Other)?;
+                if let Some(failure) = self.interaction_error_answer() {
+                    return Err(failure);
+                }
+                if let Ok(mut specs) = self.click_at_specs.lock() {
+                    specs.push(spec.clone());
+                }
+                if let Ok(mut plans) = self.click_at_plans.lock() {
+                    plans.push(plan);
+                }
+                if let Ok(mut moves) = self.click_at_moves.lock() {
+                    moves.push(movement);
+                }
+                Ok(())
+            });
+        self.record_window();
+        done(result)
     }
 
     fn type_into(
@@ -1572,11 +2351,23 @@ impl InstanceHandle for StubHandle {
         spec: &KeySpec,
         timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.press_key_with_dialog(spec, timeout_ms, DialogPolicy::Dismiss)
+    }
+
+    fn press_key_with_dialog(
+        &self,
+        spec: &KeySpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
         let deadline = OperationDeadline::new(timeout_ms);
         if deadline.is_expired() {
             return done(Err(deadline.interaction_timeout()));
         }
         self.begin_op();
+        if let Ok(mut policy) = self.dialog_policy.lock() {
+            *policy = dialog;
+        }
         let result = spec
             .event_plan()
             .map_err(InteractionFailure::Other)
@@ -1597,17 +2388,20 @@ impl InstanceHandle for StubHandle {
         spec: &TypeTextSpec,
         timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.type_text_with_dialog(spec, timeout_ms, DialogPolicy::Dismiss)
+    }
+
+    fn type_text_with_dialog(
+        &self,
+        spec: &TypeTextSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
         let spec = spec.clone();
 
         async move {
-            self.type_text_with_deadline(
-                spec.selector,
-                spec.text,
-                DialogPolicy::Dismiss,
-                timeout_ms,
-                true,
-            )
-            .await
+            self.type_text_with_deadline(spec.selector, spec.text, dialog, timeout_ms, true)
+                .await
         }
         .boxed()
     }
@@ -1666,19 +2460,70 @@ impl InstanceHandle for StubHandle {
         spec: &FileInputSpec,
         timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.attach_file_with_dialog(spec, timeout_ms, DialogPolicy::Dismiss)
+    }
+
+    fn attach_file_with_dialog(
+        &self,
+        spec: &FileInputSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        let batch = FileInputBatchSpec {
+            selector: spec.selector.clone(),
+            paths: vec![spec.path.clone()],
+        };
+        self.attach_files_with_dialog(&batch, timeout_ms, dialog)
+    }
+
+    fn attach_files(
+        &self,
+        spec: &FileInputBatchSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.attach_files_with_dialog(spec, timeout_ms, DialogPolicy::Dismiss)
+    }
+
+    fn attach_files_with_dialog(
+        &self,
+        spec: &FileInputBatchSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
         let deadline = OperationDeadline::new(timeout_ms);
         if deadline.is_expired() {
             return done(Err(deadline.interaction_timeout()));
         }
         self.begin_op();
-        let result = validate_file_input_paths(std::slice::from_ref(&spec.path))
+        if let Ok(mut policy) = self.dialog_policy.lock() {
+            *policy = dialog;
+        }
+        let result = spec
+            .validate()
             .map_err(InteractionFailure::Other)
-            .map(|mut paths| {
-                if let Some(path) = paths.pop()
-                    && let Ok(mut attachments) = self.attachments.lock()
-                {
-                    attachments.push((spec.selector.clone(), path));
+            .and_then(|paths| {
+                let multiple = self
+                    .multiple_file_inputs
+                    .lock()
+                    .map(|inputs| inputs.contains(&spec.selector))
+                    .unwrap_or(false);
+                if paths.len() > 1 && !multiple {
+                    return Err(InteractionFailure::Other(EngineError::new(
+                        "browser file attachment cannot attach multiple files to an input without the multiple attribute.",
+                    )));
                 }
+                if let Ok(mut attachments) = self.attachments.lock() {
+                    attachments.extend(
+                        paths
+                            .iter()
+                            .cloned()
+                            .map(|path| (spec.selector.clone(), path)),
+                    );
+                }
+                if let Ok(mut batches) = self.attachment_batches.lock() {
+                    batches.push((spec.selector.clone(), paths));
+                }
+                Ok(())
             });
         self.record_window();
         done(result.and_then(|()| match self.interaction_error_answer() {
@@ -1693,8 +2538,21 @@ impl InstanceHandle for StubHandle {
 struct SharedStubHandle(Arc<StubHandle>);
 
 impl InstanceHandle for SharedStubHandle {
+    fn stable_page_id(&self) -> Option<String> {
+        self.0.stable_page_id()
+    }
+
     fn navigate_url(&self, url: &str, timeout_ms: u64) -> BoxFuture<'_, Result<(), EngineError>> {
         self.0.navigate_url(url, timeout_ms)
+    }
+
+    fn navigate_url_with_options(
+        &self,
+        url: &str,
+        timeout_ms: u64,
+        options: &NavigationOptions,
+    ) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.navigate_url_with_options(url, timeout_ms, options)
     }
 
     fn navigate_source(
@@ -1703,6 +2561,16 @@ impl InstanceHandle for SharedStubHandle {
         timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), EngineError>> {
         self.0.navigate_source(source, timeout_ms)
+    }
+
+    fn navigate_source_with_options(
+        &self,
+        source: &PageSource,
+        timeout_ms: u64,
+        options: &NavigationOptions,
+    ) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0
+            .navigate_source_with_options(source, timeout_ms, options)
     }
 
     fn url(&self) -> BoxFuture<'_, Result<String, EngineError>> {
@@ -1767,6 +2635,13 @@ impl InstanceHandle for SharedStubHandle {
         self.0.capture(spec)
     }
 
+    fn capture_element(
+        &self,
+        spec: &ElementCaptureSpec,
+    ) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
+        self.0.capture_element(spec)
+    }
+
     fn settle(&self, wait: &SettleRequest) -> BoxFuture<'_, Result<(), EngineError>> {
         self.0.settle(wait)
     }
@@ -1784,6 +2659,7 @@ impl InstanceHandle for SharedStubHandle {
     }
 
     fn scroll_to(&self, x: f64, y: f64) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.record_operation(format!("scroll_to:{x},{y}"));
         self.0.scroll_to(x, y)
     }
 
@@ -1802,6 +2678,14 @@ impl InstanceHandle for SharedStubHandle {
         self.0.scroll(spec)
     }
 
+    fn scroll_with_timeout(
+        &self,
+        spec: &ScrollSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<ScrollReport, InteractionFailure>> {
+        self.0.scroll_with_timeout(spec, timeout_ms)
+    }
+
     fn press_key(
         &self,
         spec: &KeySpec,
@@ -1810,12 +2694,30 @@ impl InstanceHandle for SharedStubHandle {
         self.0.press_key(spec, timeout_ms)
     }
 
+    fn press_key_with_dialog(
+        &self,
+        spec: &KeySpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.press_key_with_dialog(spec, timeout_ms, dialog)
+    }
+
     fn type_text(
         &self,
         spec: &TypeTextSpec,
         timeout_ms: u64,
     ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
         self.0.type_text(spec, timeout_ms)
+    }
+
+    fn type_text_with_dialog(
+        &self,
+        spec: &TypeTextSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.type_text_with_dialog(spec, timeout_ms, dialog)
     }
 
     fn hover(
@@ -1842,6 +2744,32 @@ impl InstanceHandle for SharedStubHandle {
         self.0.attach_file(spec, timeout_ms)
     }
 
+    fn attach_file_with_dialog(
+        &self,
+        spec: &FileInputSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.attach_file_with_dialog(spec, timeout_ms, dialog)
+    }
+
+    fn attach_files(
+        &self,
+        spec: &FileInputBatchSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.attach_files(spec, timeout_ms)
+    }
+
+    fn attach_files_with_dialog(
+        &self,
+        spec: &FileInputBatchSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.attach_files_with_dialog(spec, timeout_ms, dialog)
+    }
+
     fn click(
         &self,
         selector: &str,
@@ -1862,6 +2790,43 @@ impl InstanceHandle for SharedStubHandle {
     ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
         self.0
             .click_with_dialog(selector, button, click_count, timeout_ms, dialog)
+    }
+
+    fn click_modified_with_dialog(
+        &self,
+        selector: &str,
+        button: MouseButton,
+        click_count: u32,
+        timeout_ms: u64,
+        modifiers: KeyModifiers,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.click_modified_with_dialog(
+            selector,
+            button,
+            click_count,
+            timeout_ms,
+            modifiers,
+            dialog,
+        )
+    }
+
+    fn select_option(
+        &self,
+        spec: &SelectOptionSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.select_option(spec, timeout_ms, dialog)
+    }
+
+    fn click_at(
+        &self,
+        spec: &ClickAtSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> BoxFuture<'_, Result<(), InteractionFailure>> {
+        self.0.click_at(spec, timeout_ms, dialog)
     }
 
     fn type_into(
@@ -1912,6 +2877,13 @@ impl InstanceHandle for SharedStubHandle {
         self.0.page(page_id)
     }
 
+    fn select_primary_page(
+        &self,
+        page_id: &str,
+    ) -> BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>> {
+        self.0.select_primary_page(page_id)
+    }
+
     fn open_page(
         &self,
         source: &PageSource,
@@ -1939,6 +2911,14 @@ impl InstanceHandle for SharedStubHandle {
     fn resize(&self, viewport: ViewportSpec) -> BoxFuture<'_, Result<(), EngineError>> {
         self.0.resize(viewport)
     }
+
+    fn resize_with_timeout(
+        &self,
+        viewport: ViewportSpec,
+        timeout_ms: u64,
+    ) -> BoxFuture<'_, Result<(), EngineError>> {
+        self.0.resize_with_timeout(viewport, timeout_ms)
+    }
 }
 
 /// A stub launcher: hands out [`StubHandle`]s in order and records launches.
@@ -1948,8 +2928,39 @@ pub struct StubLauncher {
     pub launches: AtomicUsize,
     /// The last launch spec.
     pub last_spec: std::sync::Mutex<Option<LaunchSpec>>,
+    /// Lifecycle/delay/dialog options forwarded with the last launch.
+    pub last_options: std::sync::Mutex<Option<NavigationOptions>>,
     /// The most recent handle (tests reach it to fire a disconnect or set a title).
     pub last_handle: std::sync::Mutex<Option<Arc<StubHandle>>>,
+}
+
+impl StubLauncher {
+    /// Build the shared stub page without recording launch options; each launcher seam records
+    /// its own exact spec before delegating here.
+    fn build_handle(&self, spec: &LaunchSpec) -> Result<Arc<StubHandle>, EngineError> {
+        let id = format!("stub-{}", self.launches.load(Ordering::SeqCst));
+        let core = Arc::new(StubCore::new());
+        let (_, handle) = core
+            .pages
+            .insert_with(|page_id| StubHandle::with_core(id, page_id, Arc::clone(&core), true))?;
+        let initial_url = spec
+            .url
+            .clone()
+            .unwrap_or_else(|| "about:blank".to_string());
+        if let Ok(mut current) = handle.url.lock() {
+            *current = initial_url.clone();
+        }
+        if let Ok(mut history) = handle.history.lock() {
+            *history = vec![initial_url];
+        }
+        if let Ok(mut viewport) = handle.viewport.lock() {
+            *viewport = spec.viewport;
+        }
+        if let Ok(mut last) = self.last_handle.lock() {
+            *last = Some(Arc::clone(&handle));
+        }
+        Ok(handle)
+    }
 }
 
 impl InstanceLauncher for StubLauncher {
@@ -1958,37 +2969,55 @@ impl InstanceLauncher for StubLauncher {
         spec: &LaunchSpec,
     ) -> BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>> {
         self.launches.fetch_add(1, Ordering::SeqCst);
-
         if let Ok(mut last) = self.last_spec.lock() {
             *last = Some(spec.clone());
         }
+        if let Ok(mut last) = self.last_options.lock() {
+            *last = Some(NavigationOptions::default());
+        }
 
-        let id = format!("stub-{}", self.launches.load(Ordering::SeqCst));
-        let result = (|| -> Result<Box<dyn InstanceHandle>, EngineError> {
-            let core = Arc::new(StubCore::new());
-            let (_, handle) = core.pages.insert_with(|page_id| {
-                StubHandle::with_core(id, page_id, Arc::clone(&core), true)
-            })?;
-            let initial_url = spec
-                .url
-                .clone()
-                .unwrap_or_else(|| "about:blank".to_string());
-            if let Ok(mut current) = handle.url.lock() {
-                *current = initial_url.clone();
-            }
-            if let Ok(mut history) = handle.history.lock() {
-                *history = vec![initial_url];
-            }
-            if let Ok(mut viewport) = handle.viewport.lock() {
-                *viewport = spec.viewport;
-            }
-            if let Ok(mut last) = self.last_handle.lock() {
-                *last = Some(Arc::clone(&handle));
-            }
-
-            Ok(Box::new(SharedStubHandle(handle)) as Box<dyn InstanceHandle>)
-        })();
+        let result = self
+            .build_handle(spec)
+            .map(|handle| Box::new(SharedStubHandle(handle)) as Box<dyn InstanceHandle>);
         done(result)
+    }
+
+    fn launch_with_options(
+        &self,
+        spec: &LaunchSpec,
+        options: &NavigationOptions,
+    ) -> BoxFuture<'_, Result<Box<dyn InstanceHandle>, EngineError>> {
+        if options == &NavigationOptions::default() {
+            return self.launch(spec);
+        }
+        let spec = spec.clone();
+        let options = options.clone();
+        async move {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut last) = self.last_spec.lock() {
+                *last = Some(spec.clone());
+            }
+            if let Ok(mut last) = self.last_options.lock() {
+                *last = Some(options.clone());
+            }
+            let handle = self.build_handle(&spec)?;
+            let shared = SharedStubHandle(Arc::clone(&handle));
+            if let Some(url) = spec.url.as_deref() {
+                // The initial URL navigation belongs to launch and receives the options once.
+                shared
+                    .navigate_url_with_options(url, spec.timeout_ms, &options)
+                    .await?;
+            } else {
+                // HTML/file and blank starts navigate/settle in the registry after launch. Install
+                // the policy now without adding a navigation or delay to the blank launcher.
+                handle.begin_op();
+                if let Ok(mut policy) = handle.dialog_policy.lock() {
+                    *policy = options.dialog.clone();
+                }
+            }
+            Ok(Box::new(shared) as Box<dyn InstanceHandle>)
+        }
+        .boxed()
     }
 }
 

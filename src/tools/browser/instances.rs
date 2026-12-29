@@ -13,7 +13,9 @@
 //! and Chromium dying; `max_instances` (default 4, counts in-flight launches) bounds the
 //! machine while none of those has happened.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::FutureExt;
@@ -21,11 +23,12 @@ use futures_util::future::{BoxFuture, join_all};
 
 use super::actionability::{
     InteractionFailure, OperationDeadline, actionability_timeout_sentence,
-    cross_origin_frame_sentence, strict_mode_sentence, within_deadline_lazy,
+    cross_origin_frame_diagnostic_sentence, cross_origin_frame_sentence, strict_mode_sentence,
+    within_deadline_lazy,
 };
 use super::capture::{
-    CaptureSpec, PageSource, ViewportSpec, assert_file_source_readable, file_source_within,
-    timeout_within, viewport_within,
+    CaptureSpec, ElementCaptureSpec, PageSource, ViewportPatch, ViewportSpec,
+    assert_file_source_readable, file_source_within, timeout_within, viewport_within,
 };
 use super::gate::{GatePosture, gate_page_url};
 use super::history::{HistoryAction, HistoryReport};
@@ -36,10 +39,12 @@ use super::pages::{
 };
 use super::state::{BrowserStateLoadReceipt, BrowserStateSaveReceipt};
 use super::{
-    BrowserSession, CapturedImage, DialogPolicy, DialogRecord, DocumentSize, DragSpec, EngineError,
-    FileInputSpec, HoverSpec, InstanceHandle, InstanceLauncher, KeySpec, LaunchSpec, MouseButton,
-    NAVIGATION_SETTLE_TIMEOUT, NavigationState, ScrollReport, ScrollSpec, SettleRequest,
-    SnapshotPage, SnapshotSpec, TypeTextSpec,
+    BrowserCaptureOperation, BrowserSession, CapturedImage, ClickAtSpec, DialogPolicy,
+    DialogRecord, DocumentSize, DownloadAttempt, DragSpec, EngineError, FileInputBatchSpec,
+    FileInputSpec, HoverSpec, InstanceHandle, InstanceLauncher, KeyModifiers, KeySpec, LaunchSpec,
+    MouseButton, NAVIGATION_SETTLE_TIMEOUT, NavigationOptions, NavigationState, ScrollReport,
+    ScrollSpec, SelectOptionSpec, SettleRequest, SnapshotPage, SnapshotSpec, TypeTextSpec,
+    WaitUntil,
 };
 
 /// The cap default (TS `DEFAULT_BROWSER_MAX_INSTANCES`, `instances.ts:78`).
@@ -91,7 +96,7 @@ impl InstanceStartOptions {
 }
 
 /// One `click` request (W4; TS `BrowserInstanceClickInput`, `instances.ts:280-287`): the
-/// selector, the mouse button, the double-click flag and the op's timeout ceiling. The
+/// selector, the mouse button, double-click flag, keyboard modifier bits, and op timeout. The
 /// registry maps `double_click` to the engine's `click_count` (2 = ONE double-click call,
 /// TS `playwright.ts:2891-2898`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +107,8 @@ pub struct ClickSpec {
     pub button: MouseButton,
     /// One call with click count 2 when true.
     pub double_click: bool,
+    /// Ctrl/shift/alt/meta bits carried by CDP mouse events; separate from `buttons`.
+    pub modifiers: KeyModifiers,
     /// The effective timeout the sentence names (the door resolves the default).
     pub timeout_ms: u64,
 }
@@ -140,6 +147,8 @@ pub struct InteractionReport {
     pub dialog_accepted: Vec<DialogRecord>,
     /// Popup URLs closed by the default close posture during this operation.
     pub popup_closed: Vec<String>,
+    /// Download attempts observed during this operation; no saved path is claimed.
+    pub download_attempts: Vec<DownloadAttempt>,
     /// True when the main document was still navigating when the bounded wait expired.
     pub navigating: bool,
     /// URL captured before the operation began.
@@ -174,6 +183,8 @@ pub struct InstanceSummary {
     pub dialog_accepted: Vec<DialogRecord>,
     /// Popup URLs closed during the start/navigate operation.
     pub popup_closed: Vec<String>,
+    /// Download attempts observed during the start/navigate operation.
+    pub download_attempts: Vec<DownloadAttempt>,
     /// Whether the main document was still navigating at receipt time.
     pub navigating: bool,
     /// URL captured before the operation began (`about:blank` for a fresh start).
@@ -189,6 +200,101 @@ struct DocumentReport {
     navigating: bool,
     previous_url: String,
     url_changed: Option<bool>,
+}
+
+/// Bound one engine stage by the registry operation's monotonic deadline. The lazy closure keeps
+/// third-party handles from being invoked eagerly after earlier stages consume the whole budget.
+async fn within_engine_deadline<F, T>(
+    deadline: &OperationDeadline,
+    future: impl FnOnce() -> F,
+) -> Result<T, EngineError>
+where
+    F: Future<Output = Result<T, EngineError>>,
+{
+    if deadline.is_expired() {
+        return Err(EngineError::new(format!(
+            "browser operation timed out after {} ms.",
+            deadline.timeout_ms()
+        )));
+    }
+    let output = tokio::time::timeout(deadline.remaining(), async {
+        if deadline.is_expired() {
+            return Err(EngineError::new(format!(
+                "browser operation timed out after {} ms.",
+                deadline.timeout_ms()
+            )));
+        }
+        future().await
+    })
+    .await;
+    match output {
+        Ok(result) if !deadline.is_expired() => result,
+        Ok(_) | Err(_) => Err(EngineError::new(format!(
+            "browser operation timed out after {} ms.",
+            deadline.timeout_ms()
+        ))),
+    }
+}
+
+/// Await a mutation/receipt operation without extending the caller's deadline.
+/// The operation sets `committed` only after its synchronous state/cache/primary commit and has no
+/// further await. A biased select preserves simultaneous-ready success; if the deadline wins after
+/// that commit, the already-complete operation is polled once more without adding a grace period.
+async fn await_committed<F, T>(
+    deadline: &OperationDeadline,
+    committed: &AtomicBool,
+    operation: F,
+    timeout_error: impl Fn() -> EngineError,
+) -> Result<T, EngineError>
+where
+    F: Future<Output = Result<T, EngineError>>,
+{
+    tokio::pin!(operation);
+    let output = tokio::select! {
+        biased;
+        output = &mut operation => output,
+        _ = tokio::time::sleep(deadline.remaining()) => {
+            if committed.load(Ordering::Acquire) {
+                operation.await
+            } else {
+                return Err(timeout_error());
+            }
+        }
+    };
+    match output {
+        Ok(value) => Ok(value),
+        Err(_error) if deadline.is_expired() && !committed.load(Ordering::Acquire) => {
+            Err(timeout_error())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Run one locked registry interaction with a deadline that starts before lock acquisition.
+/// The lazy operation is not invoked when the budget is already exhausted or the lock outlives it.
+async fn run_locked_with_deadline<F, T>(
+    entry: &Arc<Entry>,
+    deadline: &OperationDeadline,
+    operation: impl FnOnce() -> F,
+    timeout_error: impl Fn() -> EngineError,
+) -> Result<T, EngineError>
+where
+    F: Future<Output = Result<T, EngineError>>,
+{
+    let run = async {
+        let _operation_guard = entry.lock_operation().await;
+        if deadline.is_expired() {
+            return Err(timeout_error());
+        }
+        operation().await
+    };
+    match tokio::time::timeout(deadline.remaining(), run).await {
+        Ok(Ok(value)) if !deadline.is_expired() => Ok(value),
+        Ok(Ok(_)) => Err(timeout_error()),
+        Ok(Err(_error)) if deadline.is_expired() => Err(timeout_error()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(timeout_error()),
+    }
 }
 
 /// Build a non-authoritative mid-unload receipt without reading the page again.
@@ -218,12 +324,14 @@ fn pending_document_report(
 
 struct Entry {
     id: String,
-    /// The current PRIMARY page handle. Page-kill promotion replaces this cell without changing
-    /// any existing registry method signature or making old calls follow a selected page.
+    /// The current PRIMARY page handle. Page-kill promotion and explicit `selectPage` replace
+    /// this cell under the operation lock; explicit page adapters never mutate it themselves.
     handle: Mutex<Arc<dyn InstanceHandle>>,
     /// One async operation window per browser entry. The guard covers begin_op through the final
     /// dialog/popup/navigation/blocked read; waiting callers never share that mutable window.
-    operation: tokio::sync::Mutex<()>,
+    operation: Arc<tokio::sync::Mutex<()>>,
+    /// Page-keyed viewport-write generations shared with delayed screenshot restoration.
+    generations: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
     started_at: u64,
     /// Launch ceiling retained for handle operations that have no per-call timeout parameter.
     /// Chromium stores the same launch timeout on its instance handle.
@@ -246,6 +354,21 @@ impl Entry {
     async fn lock_operation(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.operation.lock().await
     }
+
+    /// Share this entry's operation and one stable page's generation with the screenshot door.
+    fn capture_operation(self: &Arc<Self>, page_id: Option<String>) -> BrowserCaptureOperation {
+        BrowserCaptureOperation::new(
+            Arc::as_ptr(self) as usize,
+            Arc::clone(&self.operation),
+            Arc::clone(&self.generations),
+            page_id,
+        )
+    }
+}
+
+/// Nested live-capture rungs borrow the door's guard instead of deadlocking on the same mutex.
+fn capture_operation_is_current(entry: &Arc<Entry>) -> bool {
+    BrowserCaptureOperation::is_current(Arc::as_ptr(entry) as usize)
 }
 
 struct State {
@@ -347,10 +470,23 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         }))
     }
 
+    /// The operation handle used by the live screenshot door before it resolves a stable page.
+    /// Acquisition and re-resolution therefore cannot race a primary-page selection.
+    pub(crate) fn live_capture_operation(
+        &self,
+        id: &str,
+    ) -> Result<BrowserCaptureOperation, EngineError> {
+        self.require_entry(id)
+            .map(|entry| entry.capture_operation(None))
+    }
+
     /// List the stable pages of one instance. Titles use the same 200-character report cap as
-    /// instance summaries; the primary flag always describes the current promotion state.
+    /// instance summaries; the primary flag describes the current explicit/promotion state.
     pub async fn pages(&self, id: &str) -> Result<Vec<PageInfo>, EngineError> {
         let entry = self.require_entry(id)?;
+        // Primary selection updates the engine ledger and Entry.handle under this same guard.
+        // Taking it here prevents a concurrent `pages` read from observing only one half.
+        let _operation_guard = entry.lock_operation().await;
         let mut pages = entry.handle().pages().await?;
         for page in &mut pages {
             page.title = truncate_title(&page.title);
@@ -537,7 +673,8 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         let entry = Arc::new(Entry {
             id: id.to_string(),
             handle: Mutex::new(handle),
-            operation: tokio::sync::Mutex::new(()),
+            operation: Arc::new(tokio::sync::Mutex::new(())),
+            generations: Arc::new(Mutex::new(HashMap::new())),
             started_at: now_ms(),
             timeout_ms,
             evicted: AtomicBool::new(false),
@@ -574,10 +711,6 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
     /// Wait for actual navigation lifecycle, then read a committed document. If the bounded
     /// wait expires mid-unload, return `navigating` without reading URL/title again: an old or
     /// empty title from that document is not authoritative.
-    async fn report_after_interaction(entry: &Arc<Entry>, previous_url: String) -> DocumentReport {
-        Self::report_after_interaction_on(&entry.handle(), previous_url).await
-    }
-
     async fn report_after_interaction_on(
         handle: &Arc<dyn InstanceHandle>,
         previous_url: String,
@@ -706,6 +839,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             dialog_dismissed: events.dialog_dismissed,
             dialog_accepted: events.dialog_accepted,
             popup_closed: events.popup_closed,
+            download_attempts: events.download_attempts,
             navigating: document.navigating,
             previous_url: document.previous_url,
             url_changed: document.url_changed,
@@ -727,6 +861,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             dialog_dismissed: events.dialog_dismissed,
             dialog_accepted: events.dialog_accepted,
             popup_closed: events.popup_closed,
+            download_attempts: events.download_attempts,
             navigating: document.navigating,
             previous_url: document.previous_url,
             url_changed: document.url_changed,
@@ -800,13 +935,14 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         spec: &TypeTextSpec,
         press_enter: bool,
         timeout_ms: u64,
+        dialog: DialogPolicy,
     ) -> Result<InteractionReport, EngineError> {
         let entry = self.require_labeled(id, label)?;
         // Both primary public typing doors converge here; locking once avoids a nested
         // non-reentrant lock while typing and optional Enter share one operation window.
         let _operation_guard = entry.lock_operation().await;
         let handle = entry.handle();
-        self.type_text_operation_on(&entry, &handle, spec, press_enter, timeout_ms)
+        self.type_text_operation_on(&entry, &handle, spec, press_enter, timeout_ms, dialog)
             .await
     }
 
@@ -819,6 +955,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         spec: &TypeTextSpec,
         press_enter: bool,
         timeout_ms: u64,
+        dialog: DialogPolicy,
     ) -> Result<InteractionReport, EngineError> {
         let deadline = OperationDeadline::new(timeout_ms);
         let selector = spec.selector.as_deref().unwrap_or("");
@@ -832,9 +969,11 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         let result = if remaining == 0 {
             Err(deadline.interaction_timeout())
         } else {
-            let typing = within_deadline_lazy(&deadline, || handle.type_text(spec, remaining))
-                .await
-                .and_then(|result| result);
+            let typing = within_deadline_lazy(&deadline, || {
+                handle.type_text_with_dialog(spec, remaining, dialog.clone())
+            })
+            .await
+            .and_then(|result| result);
             if let Err(failure) = typing {
                 Err(failure)
             } else if !press_enter {
@@ -870,7 +1009,8 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
     ///
     /// The refusal sentences of TS `start` (`instances.ts:437-573`), each naming the rule.
     pub async fn start(&self, input: InstanceRequest) -> Result<InstanceSummary, EngineError> {
-        self.start_mode(input, PopupPosture::Close).await
+        self.start_mode(input, PopupPosture::Close, NavigationOptions::default())
+            .await
     }
 
     /// Start with an explicit popup posture. `Close` takes the original launch path; `Keep`
@@ -881,7 +1021,8 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         input: InstanceRequest,
         popup_posture: PopupPosture,
     ) -> Result<InstanceSummary, EngineError> {
-        self.start_mode(input, popup_posture).await
+        self.start_mode(input, popup_posture, NavigationOptions::default())
+            .await
     }
 
     /// Short alias for callers that spell the option as a popup mode.
@@ -890,12 +1031,14 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         input: InstanceRequest,
         popup_posture: PopupPosture,
     ) -> Result<InstanceSummary, EngineError> {
-        self.start_mode(input, popup_posture).await
+        self.start_mode(input, popup_posture, NavigationOptions::default())
+            .await
     }
 
     /// Explicit kept-popup start convenience; the default [`BrowserRegistry::start`] remains D5.
     pub async fn start_keep(&self, input: InstanceRequest) -> Result<InstanceSummary, EngineError> {
-        self.start_mode(input, PopupPosture::Keep).await
+        self.start_mode(input, PopupPosture::Keep, NavigationOptions::default())
+            .await
     }
 
     /// Additive options form for the later public door; the original `InstanceRequest` shape is
@@ -905,13 +1048,26 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         input: InstanceRequest,
         options: InstanceStartOptions,
     ) -> Result<InstanceSummary, EngineError> {
-        self.start_mode(input, options.popup_posture).await
+        self.start_mode(input, options.popup_posture, NavigationOptions::default())
+            .await
+    }
+
+    /// Start with lifecycle, delay, and first-navigation dialog options in addition to popup
+    /// posture. The original start methods above always supply the safe defaults.
+    pub async fn start_with_navigation_options(
+        &self,
+        input: InstanceRequest,
+        popup_posture: PopupPosture,
+        navigation: NavigationOptions,
+    ) -> Result<InstanceSummary, EngineError> {
+        self.start_mode(input, popup_posture, navigation).await
     }
 
     async fn start_mode(
         &self,
         input: InstanceRequest,
         popup_posture: PopupPosture,
+        navigation: NavigationOptions,
     ) -> Result<InstanceSummary, EngineError> {
         {
             let mut state = self.state.lock().expect("registry state");
@@ -937,7 +1093,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             state.launching += 1;
         }
 
-        let result = self.run_start(input, popup_posture).await;
+        let result = self.run_start(input, popup_posture, navigation).await;
 
         if let Ok(mut state) = self.state.lock() {
             state.launching = state.launching.saturating_sub(1);
@@ -950,6 +1106,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         &self,
         input: InstanceRequest,
         popup_posture: PopupPosture,
+        navigation: NavigationOptions,
     ) -> Result<InstanceSummary, EngineError> {
         // The target: `about:blank` when no source (no posture needed), the gated URL
         // otherwise; a LOCAL source takes no URL gate — its disk reach is the launcher's
@@ -967,6 +1124,13 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
 
         timeout_within(input.timeout_ms).map_err(EngineError::new)?;
         viewport_within(&input.viewport).map_err(EngineError::new)?;
+        if navigation.wait_until != WaitUntil::Load
+            && (input.html.is_some() || (input.url.is_none() && input.file.is_none()))
+        {
+            return Err(EngineError::new(
+                "browser start supports only waitUntil \"load\" with an \"html\" or blank source; use \"load\" or omit it.",
+            ));
+        }
 
         let id = {
             let mut state = self.state.lock().expect("registry state");
@@ -975,22 +1139,30 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             format!("browser-{}", state.issued)
         };
 
+        // Launch, the optional local navigation/blank settle, and the final receipt all share one
+        // caller deadline. URL launch performs its own initial navigation inside the launcher.
+        let deadline = OperationDeadline::new(input.timeout_ms);
         let launch_spec = LaunchSpec {
             url: target.clone(),
             viewport: input.viewport,
             timeout_ms: input.timeout_ms,
         };
-        let handle = if popup_posture == PopupPosture::Keep {
-            self.launcher
-                .launch_with_popup_posture(&launch_spec, PopupPosture::Keep)
-                .await
-        } else {
-            // The original close-mode launch receives the URL exactly as before.
-            self.launcher.launch(&launch_spec).await
-        }
-        .map_err(|error| EngineError::new(format!(
-            "browser could not start an instance — action \"start\" launches a dedicated Chromium, so check that the browser is installed and the url is reachable ({error})."
-        )))?;
+        let launch = async {
+            if popup_posture == PopupPosture::Keep {
+                self.launcher
+                    .launch_with_popup_options(&launch_spec, PopupPosture::Keep, &navigation)
+                    .await
+            } else {
+                self.launcher
+                    .launch_with_options(&launch_spec, &navigation)
+                    .await
+            }
+        };
+        let handle = within_engine_deadline(&deadline, || launch)
+            .await
+            .map_err(|error| EngineError::new(format!(
+                "browser could not start an instance — action \"start\" launches a dedicated Chromium, so check that the browser is installed and the url is reachable ({error})."
+            )))?;
 
         let handle: Arc<dyn InstanceHandle> = Arc::from(handle);
 
@@ -1002,28 +1174,50 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             return Err(EngineError::new(DISPOSED_SENTENCE));
         }
 
-        // THE LOCAL SOURCE: navigate on the fresh handle; every failure closes it (TS
-        // `:516-545`).
-        if let Some(source) = local_source(&input)
-            && let Err(error) = handle.navigate_source(&source, input.timeout_ms).await
-        {
-            self.close_unregistered(&id, Arc::clone(&handle), input.timeout_ms)
-                .await;
+        // HTML/file sources navigate after launch; a blank start only needs its requested delay.
+        // URL starts already received lifecycle wait and delay inside the launcher, so no second
+        // navigation or delay is performed here.
+        let local = local_source(&input);
+        let blank_delay = target.is_none() && local.is_none() && navigation.delay_ms > 0;
+        if local.is_some() || blank_delay {
+            let source = local.clone();
+            let options = navigation.clone();
+            let operation_handle = Arc::clone(&handle);
+            let remaining = deadline.remaining_ms();
+            let work = async move {
+                if let Some(source) = source {
+                    operation_handle
+                        .navigate_source_with_options(&source, remaining, &options)
+                        .await
+                } else {
+                    operation_handle
+                        .settle(&SettleRequest {
+                            wait_for_selector: None,
+                            delay_ms: options.delay_ms,
+                        })
+                        .await
+                }
+            };
+            if let Err(error) = within_engine_deadline(&deadline, || work).await {
+                self.close_unregistered(&id, Arc::clone(&handle), input.timeout_ms)
+                    .await;
 
-            return Err(error);
+                return Err(error);
+            }
         }
 
         let entry = Arc::new(Entry {
             id: id.clone(),
             handle: Mutex::new(Arc::clone(&handle)),
-            operation: tokio::sync::Mutex::new(()),
+            operation: Arc::new(tokio::sync::Mutex::new(())),
+            generations: Arc::new(Mutex::new(HashMap::new())),
             started_at: now_ms(),
             timeout_ms: input.timeout_ms,
             evicted: AtomicBool::new(false),
         });
         // Publish the entry only with its initial operation window locked, so a caller that sees
         // it through list cannot begin a click before start's summary has read that window.
-        let _operation_guard = entry.lock_operation().await;
+        let operation_guard = entry.lock_operation().await;
 
         // Registered BEFORE the disconnect listener: a browser that dies in the same tick
         // as its own launch must still find the entry to evict (TS `:547-554`).
@@ -1048,7 +1242,26 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             }
         }));
 
-        let document = Self::report_after_interaction(&entry, "about:blank".to_string()).await;
+        let document = match Self::report_after_interaction_deadline_on(
+            &handle,
+            "about:blank".to_string(),
+            &deadline,
+        )
+        .await
+        {
+            Ok(document) => document,
+            Err(failure) => {
+                drop(operation_guard);
+                self.close_entry(&entry).await;
+                return Err(reshape_interaction(
+                    "browser start",
+                    "",
+                    &id,
+                    failure,
+                    "browser start failed".to_string(),
+                ));
+            }
+        };
 
         Ok(Self::summary(&entry, document))
     }
@@ -1064,10 +1277,21 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         id: &str,
         input: InstanceRequest,
     ) -> Result<InstanceSummary, EngineError> {
+        self.navigate_with_options(id, input, NavigationOptions::default())
+            .await
+    }
+
+    /// Navigate with lifecycle, delay, and dialog options under the entry's operation lock.
+    pub async fn navigate_with_options(
+        &self,
+        id: &str,
+        input: InstanceRequest,
+        navigation: NavigationOptions,
+    ) -> Result<InstanceSummary, EngineError> {
         let entry = self.require_entry(id)?;
         let _operation_guard = entry.lock_operation().await;
         let handle = entry.handle();
-        self.navigate_on(&entry, handle, input).await
+        self.navigate_on(&entry, handle, input, navigation).await
     }
 
     /// Navigate an explicitly selected page without changing the entry's primary handle.
@@ -1076,6 +1300,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         entry: &Arc<Entry>,
         handle: Arc<dyn InstanceHandle>,
         input: InstanceRequest,
+        navigation: NavigationOptions,
     ) -> Result<InstanceSummary, EngineError> {
         // The public doors hold the entry guard through summary_on so their begin_op/navigation/
         // event windows cannot overlap.
@@ -1095,7 +1320,15 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         }
 
         timeout_within(input.timeout_ms).map_err(EngineError::new)?;
+        if navigation.wait_until != WaitUntil::Load && input.html.is_some() {
+            return Err(EngineError::new(
+                "browser navigate supports only waitUntil \"load\" with an \"html\" source; use \"load\" or omit it.",
+            ));
+        }
 
+        // Navigation command, lifecycle wait, requested delay, and final-page receipt share this
+        // single monotonic caller budget rather than receiving independent full timeouts.
+        let deadline = OperationDeadline::new(input.timeout_ms);
         let target = match (&input.url, &input.file) {
             (Some(url), _) => Some(gate_page_url(url, &self.label, &self.posture).await?),
             (None, Some(file)) => {
@@ -1108,35 +1341,56 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         };
 
         // Capture the document identity before `navigate_*` clears the per-op windows.
-        let previous_url = handle.url().await.unwrap_or_default();
+        let previous_url = within_engine_deadline(&deadline, || handle.url())
+            .await
+            .unwrap_or_default();
 
-        let result = match local_source(&input).map(|source| {
-            let handle = Arc::clone(&handle);
-
-            async move { handle.navigate_source(&source, input.timeout_ms).await }
-        }) {
-            Some(run) => run.await,
-            None => {
-                handle
-                    .navigate_url(target.as_deref().unwrap_or("about:blank"), input.timeout_ms)
+        let operation_handle = Arc::clone(&handle);
+        let operation_target = target.clone();
+        let options = navigation.clone();
+        let local = local_source(&input);
+        let remaining = deadline.remaining_ms();
+        let work = async move {
+            if let Some(source) = local {
+                operation_handle
+                    .navigate_source_with_options(&source, remaining, &options)
+                    .await
+            } else {
+                operation_handle
+                    .navigate_url_with_options(
+                        operation_target.as_deref().unwrap_or("about:blank"),
+                        remaining,
+                        &options,
+                    )
                     .await
             }
         };
+        within_engine_deadline(&deadline, || work)
+            .await
+            .map_err(|error| {
+                EngineError::new(match &target {
+                    Some(url) => format!(
+                        "browser could not open \"{url}\" in {} ({error}).",
+                        entry.id
+                    ),
+                    None => format!(
+                        "browser could not render the local page in {} ({error}).",
+                        entry.id
+                    ),
+                })
+            })?;
 
-        result.map_err(|error| {
-            EngineError::new(match &target {
-                Some(url) => format!(
-                    "browser could not open \"{url}\" in {} ({error}).",
-                    entry.id
-                ),
-                None => format!(
-                    "browser could not render the local page in {} ({error}).",
-                    entry.id
-                ),
-            })
-        })?;
-
-        let document = Self::report_after_interaction_on(&handle, previous_url).await;
+        let document = Self::report_after_interaction_deadline_on(&handle, previous_url, &deadline)
+            .await
+            .map_err(|failure| {
+                reshape_interaction(
+                    "browser navigate",
+                    "",
+                    &entry.id,
+                    failure,
+                    "browser navigate failed".to_string(),
+                )
+            })?;
 
         Ok(Self::summary_on(entry, &handle, document))
     }
@@ -1148,10 +1402,22 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         page_id: &str,
         input: InstanceRequest,
     ) -> Result<InstanceSummary, EngineError> {
+        self.navigate_page_with_options(id, page_id, input, NavigationOptions::default())
+            .await
+    }
+
+    /// Navigate an explicitly selected page with additive lifecycle/delay/dialog options.
+    pub async fn navigate_page_with_options(
+        &self,
+        id: &str,
+        page_id: &str,
+        input: InstanceRequest,
+        navigation: NavigationOptions,
+    ) -> Result<InstanceSummary, EngineError> {
         let entry = self.require_entry(id)?;
         let _operation_guard = entry.lock_operation().await;
         let handle: Arc<dyn InstanceHandle> = Arc::from(entry.handle().page(page_id).await?);
-        self.navigate_on(&entry, handle, input).await
+        self.navigate_on(&entry, handle, input, navigation).await
     }
 
     /// Open a new tab in the same context, applying the same URL/file gates as start/navigate.
@@ -1161,23 +1427,66 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         source: PageSource,
         timeout_ms: u64,
     ) -> Result<PageInfo, EngineError> {
+        if timeout_ms == 0 {
+            return Err(EngineError::new(format!(
+                "browser openPage in {id} timed out after 0 ms."
+            )));
+        }
+        // The public door enforces the 1000 ms schema minimum. Direct engine callers may deliberately
+        // supply a shorter budget for deterministic cancellation; the upper schema ceiling remains.
+        if timeout_ms >= super::capture::TIMEOUT_MS_MIN {
+            timeout_within(timeout_ms).map_err(EngineError::new)?;
+        }
+        let deadline = OperationDeadline::new(timeout_ms);
         let entry = self.require_entry(id)?;
-        // Opening a page navigates the new target and updates the instance popup window; keep that
-        // whole operation disjoint from clicks and navigation on the entry's existing pages.
-        let _operation_guard = entry.lock_operation().await;
-        timeout_within(timeout_ms).map_err(EngineError::new)?;
-        let source = match source {
-            PageSource::Url(url) => {
-                PageSource::Url(gate_page_url(&url, &self.label, &self.posture).await?)
+        // One monotonic budget covers lock acquisition, source gates, target creation, setup,
+        // navigation and receipt work. Built-in handles own RAII cleanup for a dropped future.
+        let operation = async {
+            let _operation_guard = entry.lock_operation().await;
+            if deadline.is_expired() {
+                return Err(EngineError::new(format!(
+                    "browser openPage in {id} timed out after {timeout_ms} ms."
+                )));
             }
-            PageSource::File(path) => {
-                file_source_within(&path.to_string_lossy()).map_err(EngineError::new)?;
-                assert_file_source_readable(&self.label, &path)?;
-                PageSource::File(path)
-            }
-            html @ PageSource::Html { .. } => html,
+            let source = match source {
+                PageSource::Url(url) => {
+                    PageSource::Url(gate_page_url(&url, &self.label, &self.posture).await?)
+                }
+                PageSource::File(path) => {
+                    file_source_within(&path.to_string_lossy()).map_err(EngineError::new)?;
+                    assert_file_source_readable(&self.label, &path)?;
+                    PageSource::File(path)
+                }
+                html @ PageSource::Html { .. } => html,
+            };
+            let remaining = deadline.remaining_ms();
+            let mut page = entry.handle().open_page(&source, remaining).await?;
+            page.title = truncate_title(&page.title);
+            Ok(page)
         };
-        entry.handle().open_page(&source, timeout_ms).await
+        let timeout_error = || {
+            EngineError::new(format!(
+                "browser openPage in {id} timed out after {timeout_ms} ms."
+            ))
+        };
+        match tokio::time::timeout(deadline.remaining(), operation).await {
+            Ok(Ok(page)) => {
+                if deadline.remaining_ms() == 0 {
+                    // A handle may finish just as the registry deadline expires. Do not leak that
+                    // successful-but-too-late page behind a timeout receipt.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        entry.handle().close_page(&page.id),
+                    )
+                    .await;
+                    Err(timeout_error())
+                } else {
+                    Ok(page)
+                }
+            }
+            Ok(Err(error)) if deadline.remaining_ms() > 0 => Err(error),
+            Ok(Err(_)) | Err(_) => Err(timeout_error()),
+        }
     }
 
     /// Alias for [`BrowserRegistry::open_page`].
@@ -1188,6 +1497,162 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         timeout_ms: u64,
     ) -> Result<PageInfo, EngineError> {
         self.open_page(id, source, timeout_ms).await
+    }
+
+    /// Select the default page for every omitted-page operation. The engine ledger changes first,
+    /// then Entry.handle changes before this method returns; the entry operation guard makes the
+    /// pair atomic with respect to `pages` and all primary/selected-page operations.
+    pub async fn select_primary_page(
+        &self,
+        id: &str,
+        page_id: &str,
+    ) -> Result<PageInfo, EngineError> {
+        let entry = self.require_entry(id)?;
+        let _operation_guard = entry.lock_operation().await;
+        let selected: Arc<dyn InstanceHandle> =
+            Arc::from(entry.handle().select_primary_page(page_id).await?);
+        entry.set_handle(Arc::clone(&selected));
+        // Both sides of the selection are already updated. Read only this page for the receipt;
+        // a wedged sibling must not turn a successful primary switch into a partial failure.
+        let url = selected.url().await.unwrap_or_default();
+        let title = truncate_title(&selected.title().await.unwrap_or_default());
+        Ok(PageInfo {
+            id: page_id.to_string(),
+            url,
+            title,
+            primary: true,
+        })
+    }
+
+    /// Caller-bounded primary selection. The same deadline covers the operation lock, engine
+    /// primary update, selection adapter and both receipt reads. The legacy unbounded method above
+    /// remains available to existing Rust callers.
+    pub async fn select_primary_page_with_timeout(
+        &self,
+        id: &str,
+        page_id: &str,
+        timeout_ms: u64,
+    ) -> Result<PageInfo, EngineError> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        let timeout_error = || {
+            EngineError::new(format!(
+                "browser selectPage in {id} timed out after {timeout_ms} ms."
+            ))
+        };
+        if deadline.is_expired() {
+            return Err(timeout_error());
+        }
+        let entry = self.require_entry(id)?;
+        let committed = AtomicBool::new(false);
+        let operation = async {
+            let _operation_guard = entry.lock_operation().await;
+            if deadline.is_expired() {
+                return Err(timeout_error());
+            }
+            let root = entry.handle();
+            // Prepare the receipt through a non-mutating page adapter. The final selection is the
+            // only operation that changes primary state, and it has no receipt await after it.
+            let selected: Arc<dyn InstanceHandle> = match root.page(page_id).await {
+                Ok(selected) => Arc::from(selected),
+                Err(_) => {
+                    // Legacy handles may implement selection and page listing without the additive
+                    // page adapter. Prepare the receipt from that listing BEFORE selection; if the
+                    // handle supports neither seam, refuse before changing primary state rather than
+                    // leaving a partial commit.
+                    let pages = root.pages().await?;
+                    let info = pages
+                        .into_iter()
+                        .find(|page| page.id == page_id)
+                        .ok_or_else(|| {
+                            EngineError::new(format!(
+                                "browser has no page \"{page_id}\"; action \"pages\" reports the live page ids."
+                            ))
+                        })?;
+                    let selected: Arc<dyn InstanceHandle> =
+                        Arc::from(root.select_primary_page(page_id).await?);
+                    entry.set_handle(selected);
+                    committed.store(true, Ordering::Release);
+                    return Ok(PageInfo {
+                        id: page_id.to_string(),
+                        url: info.url,
+                        title: truncate_title(&info.title),
+                        primary: true,
+                    });
+                }
+            };
+            let url = selected.url().await.unwrap_or_default();
+            let title = truncate_title(&selected.title().await.unwrap_or_default());
+            let selected = Arc::from(root.select_primary_page(page_id).await?);
+            // No await follows the primary/cache commit. A deadline can therefore only win before
+            // this point, never extend the operation after the receipt was prepared.
+            entry.set_handle(selected);
+            committed.store(true, Ordering::Release);
+            Ok(PageInfo {
+                id: page_id.to_string(),
+                url,
+                title,
+                primary: true,
+            })
+        };
+        await_committed(&deadline, &committed, operation, timeout_error).await
+    }
+
+    /// Wait for an attached selector (and the requested settle delay) on the primary or an
+    /// explicitly selected page. The caller's timeout wraps the entire handle settle and receipt
+    /// read, rather than relying on the instance's separate launch timeout.
+    pub async fn wait_action(
+        &self,
+        id: &str,
+        page_id: Option<&str>,
+        request: SettleRequest,
+        timeout_ms: u64,
+    ) -> Result<PageInfo, EngineError> {
+        timeout_within(timeout_ms).map_err(EngineError::new)?;
+        let selector = request
+            .wait_for_selector
+            .clone()
+            .ok_or_else(|| EngineError::new("browser action \"wait\" needs a CSS selector."))?;
+        let entry = self.require_entry(id)?;
+        let location = page_id
+            .map(|page_id| format!(" / {page_id}"))
+            .unwrap_or_default();
+        let timeout_error = || {
+            EngineError::new(format!(
+                "browser wait in {id}{location} timed out after {timeout_ms} ms waiting for {}.",
+                serde_json::json!(selector)
+            ))
+        };
+        // Start the monotonic budget before lock acquisition. The browser door has only a
+        // cancellation select, so this registry wrapper is what bounds a contended direct call.
+        let deadline = OperationDeadline::new(timeout_ms);
+        if deadline.is_expired() {
+            return Err(timeout_error());
+        }
+        let operation = async {
+            let _operation_guard = entry.lock_operation().await;
+            if deadline.is_expired() {
+                return Err(timeout_error());
+            }
+            let root = entry.handle();
+            let handle: Arc<dyn InstanceHandle> = match page_id {
+                Some(page_id) => Arc::from(root.page(page_id).await?),
+                None => Arc::clone(&root),
+            };
+            handle.settle(&request).await?;
+            Self::page_info_on(&handle, page_id).await
+        };
+        let outcome = tokio::time::timeout(deadline.remaining(), operation).await;
+        // A completion polled at the exact deadline is still an expiry, never a late success.
+        if deadline.is_expired() {
+            return Err(timeout_error());
+        }
+        match outcome {
+            Ok(Ok(page)) => Ok(page),
+            Ok(Err(error)) => Err(EngineError::new(format!(
+                "browser wait failed in {id}{location}: {error}"
+            ))),
+            Err(_) => Err(timeout_error()),
+        }
     }
 
     /// `click` (W4; TS `registry.click`, `instances.ts:691-730`): the entry's own
@@ -1242,7 +1707,14 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             Some(deadline.interaction_timeout())
         } else {
             handle
-                .click_with_dialog(&spec.selector, spec.button, click_count, remaining, dialog)
+                .click_modified_with_dialog(
+                    &spec.selector,
+                    spec.button,
+                    click_count,
+                    remaining,
+                    spec.modifiers,
+                    dialog,
+                )
                 .await
                 .err()
         };
@@ -1472,17 +1944,32 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
     }
 
     /// S2 scroll plus the truthful, deadline-aware post-action URL/title/navigation receipt.
-    /// The entry retains the launch timeout because ScrollSpec has no public timeout field; the
-    /// Chromium handle stores that same ceiling for its own scroll work.
+    /// Legacy callers retain the entry's launch timeout; the door uses `scroll_with_timeout` so
+    /// its explicit timeoutMs remains the effective operation ceiling.
     pub async fn scroll(
         &self,
         id: &str,
         spec: &ScrollSpec,
     ) -> Result<ScrollInteractionReport, EngineError> {
         let entry = self.require_labeled(id, "browser")?;
+        let timeout_ms = entry.timeout_ms;
         let _operation_guard = entry.lock_operation().await;
         let handle = entry.handle();
-        self.scroll_on(&entry, handle, spec).await
+        self.scroll_on(&entry, handle, spec, timeout_ms).await
+    }
+
+    /// Scroll with the caller's explicit operation ceiling while retaining the same entry lock,
+    /// page routing, post-action receipt, and cancellation behavior as the legacy method.
+    pub async fn scroll_with_timeout(
+        &self,
+        id: &str,
+        spec: &ScrollSpec,
+        timeout_ms: u64,
+    ) -> Result<ScrollInteractionReport, EngineError> {
+        let entry = self.require_labeled(id, "browser")?;
+        let _operation_guard = entry.lock_operation().await;
+        let handle = entry.handle();
+        self.scroll_on(&entry, handle, spec, timeout_ms).await
     }
 
     async fn scroll_on(
@@ -1490,21 +1977,26 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         entry: &Arc<Entry>,
         handle: Arc<dyn InstanceHandle>,
         spec: &ScrollSpec,
+        timeout_ms: u64,
     ) -> Result<ScrollInteractionReport, EngineError> {
         // The public door holds the entry window through interaction_on's final report.
-        let deadline = OperationDeadline::new(entry.timeout_ms);
-        let selector = spec.selector.as_deref().unwrap_or("");
+        let deadline = OperationDeadline::new(timeout_ms);
+        let selector = spec
+            .selector
+            .as_deref()
+            .or(spec.container.as_deref())
+            .unwrap_or("");
         let previous_url = self
             .core_previous_url_on(entry, &handle, &deadline, "browser scroll", selector)
             .await?;
 
-        // Bound the handle future as well as the report: the handle's stored timeout is not a
-        // second full budget, and zero remaining must not invoke a third-party scroll handle.
+        // Bound the handle future as well as the report: the handle receives only the remaining
+        // budget, and zero remaining must not invoke a third-party scroll handle.
         let remaining = deadline.remaining_ms();
         let scroll = if remaining == 0 {
             Err(deadline.interaction_timeout())
         } else {
-            within_deadline_lazy(&deadline, || handle.scroll(spec))
+            within_deadline_lazy(&deadline, || handle.scroll_with_timeout(spec, remaining))
                 .await
                 .and_then(|result| result)
         }
@@ -1543,9 +2035,24 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         spec: &ScrollSpec,
     ) -> Result<ScrollInteractionReport, EngineError> {
         let entry = self.require_labeled(id, "browser")?;
+        let timeout_ms = entry.timeout_ms;
         let _operation_guard = entry.lock_operation().await;
         let handle: Arc<dyn InstanceHandle> = Arc::from(entry.handle().page(page_id).await?);
-        self.scroll_on(&entry, handle, spec).await
+        self.scroll_on(&entry, handle, spec, timeout_ms).await
+    }
+
+    /// Explicit-page variant of `scroll_with_timeout`; selecting a page never changes primary.
+    pub async fn scroll_page_with_timeout(
+        &self,
+        id: &str,
+        page_id: &str,
+        spec: &ScrollSpec,
+        timeout_ms: u64,
+    ) -> Result<ScrollInteractionReport, EngineError> {
+        let entry = self.require_labeled(id, "browser")?;
+        let _operation_guard = entry.lock_operation().await;
+        let handle: Arc<dyn InstanceHandle> = Arc::from(entry.handle().page(page_id).await?);
+        self.scroll_on(&entry, handle, spec, timeout_ms).await
     }
 
     /// S3 general key press with the standard post-action receipt.
@@ -1555,10 +2062,23 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         spec: &KeySpec,
         timeout_ms: u64,
     ) -> Result<InteractionReport, EngineError> {
+        self.press_key_with_dialog(id, spec, timeout_ms, DialogPolicy::Dismiss)
+            .await
+    }
+
+    /// Press one key with an explicit one-operation dialog policy.
+    pub async fn press_key_with_dialog(
+        &self,
+        id: &str,
+        spec: &KeySpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
         let entry = self.require_labeled(id, "browser")?;
         let _operation_guard = entry.lock_operation().await;
         let handle = entry.handle();
-        self.press_key_on(&entry, &handle, spec, timeout_ms).await
+        self.press_key_on(&entry, &handle, spec, timeout_ms, dialog)
+            .await
     }
 
     async fn press_key_on(
@@ -1567,6 +2087,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         handle: &Arc<dyn InstanceHandle>,
         spec: &KeySpec,
         timeout_ms: u64,
+        dialog: DialogPolicy,
     ) -> Result<InteractionReport, EngineError> {
         let deadline = OperationDeadline::new(timeout_ms);
         let previous_url = self
@@ -1576,9 +2097,11 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         let result = if remaining == 0 {
             Err(deadline.interaction_timeout())
         } else {
-            within_deadline_lazy(&deadline, || handle.press_key(spec, remaining))
-                .await
-                .and_then(|result| result)
+            within_deadline_lazy(&deadline, || {
+                handle.press_key_with_dialog(spec, remaining, dialog)
+            })
+            .await
+            .and_then(|result| result)
         };
         self.complete_core_interaction_on(
             entry,
@@ -1600,10 +2123,24 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         spec: &KeySpec,
         timeout_ms: u64,
     ) -> Result<InteractionReport, EngineError> {
+        self.press_key_page_with_dialog(id, page_id, spec, timeout_ms, DialogPolicy::Dismiss)
+            .await
+    }
+
+    /// Press on an explicitly selected page with an explicit dialog policy.
+    pub async fn press_key_page_with_dialog(
+        &self,
+        id: &str,
+        page_id: &str,
+        spec: &KeySpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
         let entry = self.require_labeled(id, "browser")?;
         let _operation_guard = entry.lock_operation().await;
         let handle: Arc<dyn InstanceHandle> = Arc::from(entry.handle().page(page_id).await?);
-        self.press_key_on(&entry, &handle, spec, timeout_ms).await
+        self.press_key_on(&entry, &handle, spec, timeout_ms, dialog)
+            .await
     }
 
     /// S3 explicit or currently focused sequential typing.
@@ -1613,15 +2150,19 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         spec: &TypeTextSpec,
         timeout_ms: u64,
     ) -> Result<InteractionReport, EngineError> {
-        self.type_text_operation(id, "browser", spec, false, timeout_ms)
-            .await
+        self.type_text_operation(
+            id,
+            "browser",
+            spec,
+            false,
+            timeout_ms,
+            DialogPolicy::Dismiss,
+        )
+        .await
     }
 
     /// S3 focused/selected typing followed by optional Enter in ONE per-op window and ONE
-    /// monotonic deadline. `None` types into the current focus and Enter stays on that focus;
-    /// `Some` retains the legacy same-selector, no-re-scroll Enter behavior. The handle's typing
-    /// leg uses the default dismiss dialog policy, matching `type_text` and `type_into`; callers
-    /// needing Accept/Prompt continue through `type_into_with_dialog` for a selected selector.
+    /// monotonic deadline. The optional Enter leg reuses the same dialog policy slot.
     pub async fn type_text_with_enter(
         &self,
         id: &str,
@@ -1629,7 +2170,20 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         press_enter: bool,
         timeout_ms: u64,
     ) -> Result<InteractionReport, EngineError> {
-        self.type_text_operation(id, "userType", spec, press_enter, timeout_ms)
+        self.type_text_with_enter_dialog(id, spec, press_enter, timeout_ms, DialogPolicy::Dismiss)
+            .await
+    }
+
+    /// Focused/optional-selector typing with an explicit one-operation dialog policy.
+    pub async fn type_text_with_enter_dialog(
+        &self,
+        id: &str,
+        spec: &TypeTextSpec,
+        press_enter: bool,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        self.type_text_operation(id, "userType", spec, press_enter, timeout_ms, dialog)
             .await
     }
 
@@ -1644,8 +2198,15 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         let entry = self.require_labeled(id, "browser")?;
         let _operation_guard = entry.lock_operation().await;
         let handle: Arc<dyn InstanceHandle> = Arc::from(entry.handle().page(page_id).await?);
-        self.type_text_operation_on(&entry, &handle, spec, false, timeout_ms)
-            .await
+        self.type_text_operation_on(
+            &entry,
+            &handle,
+            spec,
+            false,
+            timeout_ms,
+            DialogPolicy::Dismiss,
+        )
+        .await
     }
 
     /// Selected-page focused/selected typing and optional Enter in one locked operation window.
@@ -1657,10 +2218,31 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         press_enter: bool,
         timeout_ms: u64,
     ) -> Result<InteractionReport, EngineError> {
+        self.type_text_with_enter_dialog_page(
+            id,
+            page_id,
+            spec,
+            press_enter,
+            timeout_ms,
+            DialogPolicy::Dismiss,
+        )
+        .await
+    }
+
+    /// Selected-page typing with an explicit shared dialog policy and one monotonic deadline.
+    pub async fn type_text_with_enter_dialog_page(
+        &self,
+        id: &str,
+        page_id: &str,
+        spec: &TypeTextSpec,
+        press_enter: bool,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
         let entry = self.require_labeled(id, "userType")?;
         let _operation_guard = entry.lock_operation().await;
         let handle: Arc<dyn InstanceHandle> = Arc::from(entry.handle().page(page_id).await?);
-        self.type_text_operation_on(&entry, &handle, spec, press_enter, timeout_ms)
+        self.type_text_operation_on(&entry, &handle, spec, press_enter, timeout_ms, dialog)
             .await
     }
 
@@ -1780,33 +2362,68 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         self.drag_on(&entry, &handle, spec, timeout_ms).await
     }
 
-    /// S9 one-file attachment with the standard post-action receipt.
-    pub async fn attach_file(
+    async fn select_option_locked(
         &self,
-        id: &str,
-        spec: &FileInputSpec,
+        entry: Arc<Entry>,
+        page_id: Option<&str>,
+        spec: &SelectOptionSpec,
         timeout_ms: u64,
+        dialog: DialogPolicy,
     ) -> Result<InteractionReport, EngineError> {
-        let entry = self.require_labeled(id, "browser")?;
-        let _operation_guard = entry.lock_operation().await;
-        let handle = entry.handle();
-        self.attach_file_on(&entry, &handle, spec, timeout_ms).await
+        let deadline = OperationDeadline::new(timeout_ms);
+        let timeout_error = || {
+            reshape_interaction(
+                "browser selectOption",
+                &spec.selector,
+                &entry.id,
+                deadline.interaction_timeout(),
+                "browser selectOption failed".to_string(),
+            )
+        };
+        run_locked_with_deadline(
+            &entry,
+            &deadline,
+            || async {
+                let root = entry.handle();
+                let handle: Arc<dyn InstanceHandle> = match page_id {
+                    Some(page_id) => Arc::from(root.page(page_id).await?),
+                    None => root,
+                };
+                self.select_option_on(&entry, &handle, spec, &deadline, dialog)
+                    .await
+            },
+            timeout_error,
+        )
+        .await
     }
 
-    async fn attach_file_on(
+    /// Native-select interaction with the standard locked operation window and post-action receipt.
+    pub async fn select_option(
+        &self,
+        id: &str,
+        spec: &SelectOptionSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let entry = self.require_labeled(id, "browser")?;
+        self.select_option_locked(entry, None, spec, timeout_ms, dialog)
+            .await
+    }
+
+    async fn select_option_on(
         &self,
         entry: &Arc<Entry>,
         handle: &Arc<dyn InstanceHandle>,
-        spec: &FileInputSpec,
-        timeout_ms: u64,
+        spec: &SelectOptionSpec,
+        deadline: &OperationDeadline,
+        dialog: DialogPolicy,
     ) -> Result<InteractionReport, EngineError> {
-        let deadline = OperationDeadline::new(timeout_ms);
         let previous_url = self
             .core_previous_url_on(
                 entry,
                 handle,
-                &deadline,
-                "browser attachFile",
+                deadline,
+                "browser selectOption",
                 &spec.selector,
             )
             .await?;
@@ -1814,7 +2431,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         let result = if remaining == 0 {
             Err(deadline.interaction_timeout())
         } else {
-            within_deadline_lazy(&deadline, || handle.attach_file(spec, remaining))
+            within_deadline_lazy(deadline, || handle.select_option(spec, remaining, dialog))
                 .await
                 .and_then(|result| result)
         };
@@ -1823,9 +2440,264 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             handle,
             previous_url,
             result,
+            "browser selectOption",
+            &spec.selector,
+            deadline,
+        )
+        .await
+    }
+
+    /// Native-select interaction on an explicitly selected page under the same entry guard.
+    pub async fn select_option_page(
+        &self,
+        id: &str,
+        page_id: &str,
+        spec: &SelectOptionSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let entry = self.require_labeled(id, "browser")?;
+        self.select_option_locked(entry, Some(page_id), spec, timeout_ms, dialog)
+            .await
+    }
+
+    async fn click_at_locked(
+        &self,
+        entry: Arc<Entry>,
+        page_id: Option<&str>,
+        spec: &ClickAtSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        let target = format!("viewport ({}, {})", spec.x, spec.y);
+        let timeout_error = || {
+            reshape_interaction(
+                "browser clickAt",
+                &target,
+                &entry.id,
+                deadline.interaction_timeout(),
+                "browser clickAt failed".to_string(),
+            )
+        };
+        run_locked_with_deadline(
+            &entry,
+            &deadline,
+            || async {
+                let root = entry.handle();
+                let handle: Arc<dyn InstanceHandle> = match page_id {
+                    Some(page_id) => Arc::from(root.page(page_id).await?),
+                    None => root,
+                };
+                self.click_at_on(&entry, &handle, spec, &deadline, dialog)
+                    .await
+            },
+            timeout_error,
+        )
+        .await
+    }
+
+    /// Viewport-coordinate click with the standard locked operation window and receipt.
+    pub async fn click_at(
+        &self,
+        id: &str,
+        spec: &ClickAtSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let entry = self.require_labeled(id, "browser")?;
+        self.click_at_locked(entry, None, spec, timeout_ms, dialog)
+            .await
+    }
+
+    async fn click_at_on(
+        &self,
+        entry: &Arc<Entry>,
+        handle: &Arc<dyn InstanceHandle>,
+        spec: &ClickAtSpec,
+        deadline: &OperationDeadline,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let target = format!("viewport ({}, {})", spec.x, spec.y);
+        let previous_url = self
+            .core_previous_url_on(entry, handle, deadline, "browser clickAt", &target)
+            .await?;
+        spec.validate().map_err(|error| {
+            reshape_interaction(
+                "browser clickAt",
+                &target,
+                &entry.id,
+                InteractionFailure::Other(error),
+                "browser clickAt failed".to_string(),
+            )
+        })?;
+        let remaining = deadline.remaining_ms();
+        let result = if remaining == 0 {
+            Err(deadline.interaction_timeout())
+        } else {
+            within_deadline_lazy(deadline, || handle.click_at(spec, remaining, dialog))
+                .await
+                .and_then(|result| result)
+        };
+        self.complete_core_interaction_on(
+            entry,
+            handle,
+            previous_url,
+            result,
+            "browser clickAt",
+            &target,
+            deadline,
+        )
+        .await
+    }
+
+    /// Coordinate click on an explicitly selected page under the entry operation guard.
+    pub async fn click_at_page(
+        &self,
+        id: &str,
+        page_id: &str,
+        spec: &ClickAtSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let entry = self.require_labeled(id, "browser")?;
+        self.click_at_locked(entry, Some(page_id), spec, timeout_ms, dialog)
+            .await
+    }
+
+    /// S9 bounded file-vector attachment with the standard post-action receipt.
+    pub async fn attach_file(
+        &self,
+        id: &str,
+        spec: &FileInputSpec,
+        timeout_ms: u64,
+    ) -> Result<InteractionReport, EngineError> {
+        self.attach_file_with_dialog(id, spec, timeout_ms, DialogPolicy::Dismiss)
+            .await
+    }
+
+    async fn attach_files_locked(
+        &self,
+        entry: Arc<Entry>,
+        page_id: Option<&str>,
+        spec: FileInputBatchSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        let timeout_error = || {
+            reshape_interaction(
+                "browser attachFile",
+                &spec.selector,
+                &entry.id,
+                deadline.interaction_timeout(),
+                "browser attachFile failed".to_string(),
+            )
+        };
+        run_locked_with_deadline(
+            &entry,
+            &deadline,
+            || async {
+                let root = entry.handle();
+                let handle: Arc<dyn InstanceHandle> = match page_id {
+                    Some(page_id) => Arc::from(root.page(page_id).await?),
+                    None => root,
+                };
+                self.attach_files_on(&entry, &handle, &spec, &deadline, dialog)
+                    .await
+            },
+            timeout_error,
+        )
+        .await
+    }
+
+    /// Attach with an explicit one-operation dialog policy for change handlers.
+    pub async fn attach_file_with_dialog(
+        &self,
+        id: &str,
+        spec: &FileInputSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let entry = self.require_labeled(id, "browser")?;
+        let batch = FileInputBatchSpec {
+            selector: spec.selector.clone(),
+            paths: vec![spec.path.clone()],
+        };
+        self.attach_files_locked(entry, None, batch, timeout_ms, dialog)
+            .await
+    }
+
+    /// Attach a bounded file vector on the primary page without changing the singular legacy API.
+    pub async fn attach_files(
+        &self,
+        id: &str,
+        spec: &FileInputBatchSpec,
+        timeout_ms: u64,
+    ) -> Result<InteractionReport, EngineError> {
+        self.attach_files_with_dialog(id, spec, timeout_ms, DialogPolicy::Dismiss)
+            .await
+    }
+
+    /// Attach a bounded file vector with one operation's dialog policy.
+    pub async fn attach_files_with_dialog(
+        &self,
+        id: &str,
+        spec: &FileInputBatchSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let entry = self.require_labeled(id, "browser")?;
+        self.attach_files_locked(entry, None, spec.clone(), timeout_ms, dialog)
+            .await
+    }
+
+    async fn attach_files_on(
+        &self,
+        entry: &Arc<Entry>,
+        handle: &Arc<dyn InstanceHandle>,
+        spec: &FileInputBatchSpec,
+        deadline: &OperationDeadline,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let previous_url = self
+            .core_previous_url_on(
+                entry,
+                handle,
+                deadline,
+                "browser attachFile",
+                &spec.selector,
+            )
+            .await?;
+        let remaining = deadline.remaining_ms();
+        let result = if remaining == 0 {
+            Err(deadline.interaction_timeout())
+        } else {
+            if dialog == DialogPolicy::Dismiss {
+                // Default-dialog calls use the additive batch seam first. A custom handle that
+                // overrides only `attach_files` therefore receives one-file and multi-file batches;
+                // the trait's default `attach_files` still falls back to legacy singular handles.
+                within_deadline_lazy(deadline, || handle.attach_files(spec, remaining))
+                    .await
+                    .and_then(|result| result)
+            } else {
+                // Accept/prompt must reach a real dialog-capable override; never discard the policy
+                // by routing it through the default-dismiss batch convenience method.
+                within_deadline_lazy(deadline, || {
+                    handle.attach_files_with_dialog(spec, remaining, dialog)
+                })
+                .await
+                .and_then(|result| result)
+            }
+        };
+        self.complete_core_interaction_on(
+            entry,
+            handle,
+            previous_url,
+            result,
             "browser attachFile",
             &spec.selector,
-            &deadline,
+            deadline,
         )
         .await
     }
@@ -1838,20 +2710,81 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         spec: &FileInputSpec,
         timeout_ms: u64,
     ) -> Result<InteractionReport, EngineError> {
-        let entry = self.require_labeled(id, "browser")?;
-        let _operation_guard = entry.lock_operation().await;
-        let handle: Arc<dyn InstanceHandle> = Arc::from(entry.handle().page(page_id).await?);
-        self.attach_file_on(&entry, &handle, spec, timeout_ms).await
+        self.attach_file_page_with_dialog(id, page_id, spec, timeout_ms, DialogPolicy::Dismiss)
+            .await
     }
 
-    async fn primary_page_id(handle: &Arc<dyn InstanceHandle>) -> Result<String, EngineError> {
-        handle
+    /// Attach on an explicitly selected page with an explicit dialog policy.
+    pub async fn attach_file_page_with_dialog(
+        &self,
+        id: &str,
+        page_id: &str,
+        spec: &FileInputSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let entry = self.require_labeled(id, "browser")?;
+        let batch = FileInputBatchSpec {
+            selector: spec.selector.clone(),
+            paths: vec![spec.path.clone()],
+        };
+        self.attach_files_locked(entry, Some(page_id), batch, timeout_ms, dialog)
+            .await
+    }
+
+    /// Attach a file vector on an explicitly selected page with the legacy singular methods kept
+    /// intact for direct Rust callers.
+    pub async fn attach_files_page(
+        &self,
+        id: &str,
+        page_id: &str,
+        spec: &FileInputBatchSpec,
+        timeout_ms: u64,
+    ) -> Result<InteractionReport, EngineError> {
+        self.attach_files_page_with_dialog(id, page_id, spec, timeout_ms, DialogPolicy::Dismiss)
+            .await
+    }
+
+    /// Selected-page vector attachment with one operation's dialog policy.
+    pub async fn attach_files_page_with_dialog(
+        &self,
+        id: &str,
+        page_id: &str,
+        spec: &FileInputBatchSpec,
+        timeout_ms: u64,
+        dialog: DialogPolicy,
+    ) -> Result<InteractionReport, EngineError> {
+        let entry = self.require_labeled(id, "browser")?;
+        self.attach_files_locked(entry, Some(page_id), spec.clone(), timeout_ms, dialog)
+            .await
+    }
+
+    /// Read one live page's identity from the engine ledger. The operation guard keeps the
+    /// primary flag stable for the whole read, and titles use the public 200-character cap.
+    async fn page_info_on(
+        handle: &Arc<dyn InstanceHandle>,
+        page_id: Option<&str>,
+    ) -> Result<PageInfo, EngineError> {
+        let mut page = handle
             .pages()
             .await?
             .into_iter()
-            .find(|page| page.primary)
-            .map(|page| page.id)
-            .ok_or_else(|| EngineError::new("browser instance has no live primary page."))
+            .find(|page| match page_id {
+                Some(page_id) => page.id == page_id,
+                None => page.primary,
+            })
+            .ok_or_else(|| match page_id {
+                Some(page_id) => EngineError::new(format!(
+                    "browser has no page \"{page_id}\"; action \"pages\" reports the live page ids."
+                )),
+                None => EngineError::new("browser instance has no live primary page."),
+            })?;
+        page.title = truncate_title(&page.title);
+        Ok(page)
+    }
+
+    async fn primary_page_id(handle: &Arc<dyn InstanceHandle>) -> Result<String, EngineError> {
+        Self::page_info_on(handle, None).await.map(|page| page.id)
     }
 
     async fn page_receipt_on(
@@ -1879,11 +2812,41 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             dialog_dismissed: events.dialog_dismissed,
             dialog_accepted: events.dialog_accepted,
             popup_closed: events.popup_closed,
+            download_attempts: events.download_attempts,
             popup_opened: handle.popup_opened(),
             navigating: document.navigating,
             previous_url: document.previous_url,
             url_changed: document.url_changed,
         })
+    }
+
+    /// Synchronous receipt fallback used only after a resize has committed. The previous URL is
+    /// the honest no-navigation fallback; an unreadable post-commit document is never turned into
+    /// a second timeout or a failed resize receipt.
+    fn fallback_page_receipt_on(
+        entry: &Arc<Entry>,
+        handle: &Arc<dyn InstanceHandle>,
+        page_id: &str,
+        previous_url: String,
+        primary: bool,
+    ) -> PageReceipt {
+        let events = handle.operation_events();
+        PageReceipt {
+            browser_id: entry.id.clone(),
+            page_id: page_id.to_string(),
+            url: previous_url.clone(),
+            title: String::new(),
+            primary,
+            blocked_navigation: handle.blocked_navigation(),
+            dialog_dismissed: events.dialog_dismissed,
+            dialog_accepted: events.dialog_accepted,
+            popup_closed: events.popup_closed,
+            download_attempts: events.download_attempts,
+            popup_opened: handle.popup_opened(),
+            navigating: handle.navigation_state().pending,
+            previous_url,
+            url_changed: None,
+        }
     }
 
     async fn history_on(
@@ -1987,24 +2950,88 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         let entry = self.require_entry(id)?;
         // Resize receipts include the current operation window through page_receipt_on.
         let _operation_guard = entry.lock_operation().await;
+        let root = entry.handle();
         let handle = match page_id {
-            Some(page_id) => {
-                Arc::from(entry.handle().page(page_id).await?) as Arc<dyn InstanceHandle>
-            }
-            None => entry.handle(),
+            Some(page_id) => Arc::from(root.page(page_id).await?),
+            None => root,
         };
+        self.resize_locked(&entry, handle, page_id, viewport).await
+    }
+
+    /// The validated full resize shared by complete requests and partial patches. The caller
+    /// holds the entry operation guard across selection, geometry merge, resize and receipt.
+    async fn resize_locked(
+        &self,
+        entry: &Arc<Entry>,
+        handle: Arc<dyn InstanceHandle>,
+        page_id: Option<&str>,
+        viewport: ViewportSpec,
+    ) -> Result<ResizeReport, EngineError> {
+        viewport_within(&viewport).map_err(EngineError::new)?;
         let page_id = match page_id {
             Some(page_id) => page_id.to_string(),
             None => Self::primary_page_id(&handle).await?,
         };
+        // Prepare every awaitable receipt value before the mutation. A successful CDP resize
+        // emulates the requested geometry, so the prepared report needs no post-commit read.
+        let _current_geometry = handle.current_viewport().await.unwrap_or(viewport);
         let previous_url = handle.url().await.unwrap_or_default();
-        handle.resize(viewport).await?;
-        let actual = handle.current_viewport().await.unwrap_or(viewport);
         let receipt = self
-            .page_receipt_on(&entry, &handle, &page_id, previous_url)
+            .page_receipt_on(entry, &handle, &page_id, previous_url)
             .await?;
+        handle.resize(viewport).await?;
+        // The generation is page-local and advances only after the fallible resize has committed.
+        entry.capture_operation(Some(page_id)).advance_generation();
         Ok(ResizeReport {
-            viewport: actual,
+            viewport,
+            page: receipt,
+        })
+    }
+
+    /// Deadline-aware resize shared by the public door. The outer registry timeout also covers
+    /// lock/selection/receipt work; the handle deadline prevents a legacy resize future from being
+    /// silently left unbounded. Cache publication remains after a successful CDP/stub resize only.
+    async fn resize_locked_bounded(
+        &self,
+        entry: &Arc<Entry>,
+        handle: Arc<dyn InstanceHandle>,
+        page_id: Option<&str>,
+        viewport: ViewportSpec,
+        deadline: &OperationDeadline,
+        committed: &AtomicBool,
+    ) -> Result<ResizeReport, EngineError> {
+        viewport_within(&viewport).map_err(EngineError::new)?;
+        if deadline.is_expired() {
+            return Err(EngineError::new(format!(
+                "browser resize in {} timed out after {} ms.",
+                entry.id,
+                deadline.timeout_ms()
+            )));
+        }
+        let primary_hint = page_id.is_none();
+        let page_id = match page_id {
+            Some(page_id) => page_id.to_string(),
+            None => Self::primary_page_id(&handle).await?,
+        };
+        // Prepare URL/title/geometry and the complete page receipt before the mutation. If any of
+        // these reads outlives the caller deadline, no resize or generation commit has occurred.
+        let _current_geometry = handle.current_viewport().await.unwrap_or(viewport);
+        let previous_url = handle.url().await.unwrap_or_default();
+        let receipt = self
+            .page_receipt_on(entry, &handle, &page_id, previous_url.clone())
+            .await
+            .unwrap_or_else(|_| {
+                Self::fallback_page_receipt_on(entry, &handle, &page_id, previous_url, primary_hint)
+            });
+        handle
+            .resize_with_timeout(viewport, deadline.remaining_ms())
+            .await?;
+        // The resize and all receipt preparation are complete. Publish the page-local generation
+        // synchronously, acknowledge the commit, and return without another await or grace period.
+        entry.capture_operation(Some(page_id)).advance_generation();
+        committed.store(true, Ordering::Release);
+        Ok(ResizeReport {
+            viewport,
             page: receipt,
         })
     }
@@ -2036,6 +3063,114 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         viewport: ViewportSpec,
     ) -> Result<ResizeReport, EngineError> {
         self.resize_on(id, page_id, viewport).await
+    }
+
+    /// Live `browser resize` patch. Omitted width/height/DPR are read from the selected page
+    /// while its entry operation guard is held, then the existing validated full resize runs.
+    pub async fn resize_patch_action(
+        &self,
+        id: &str,
+        page_id: Option<&str>,
+        patch: ViewportPatch,
+    ) -> Result<ResizeReport, EngineError> {
+        let entry = self.require_entry(id)?;
+        let _operation_guard = entry.lock_operation().await;
+        let root = entry.handle();
+        let handle = match page_id {
+            Some(page_id) => Arc::from(root.page(page_id).await?),
+            None => root,
+        };
+        let current = handle.current_viewport().await?;
+        let viewport = patch.merged_with(current);
+        self.resize_locked(&entry, handle, page_id, viewport).await
+    }
+
+    /// Door resize with one monotonic budget across lock acquisition, selected-page adaptation,
+    /// current-geometry merge/read, CDP resize and final receipt. Full requests are converted to an
+    /// all-present patch so both forms share exactly the same bounded path.
+    async fn resize_door_with_timeout(
+        &self,
+        id: &str,
+        page_id: Option<&str>,
+        patch: ViewportPatch,
+        timeout_ms: u64,
+    ) -> Result<ResizeReport, EngineError> {
+        let deadline = OperationDeadline::new(timeout_ms);
+        let timeout_error = || {
+            EngineError::new(format!(
+                "browser resize in {id} timed out after {timeout_ms} ms."
+            ))
+        };
+        if deadline.is_expired() {
+            return Err(timeout_error());
+        }
+        let entry = self.require_entry(id)?;
+        let committed = AtomicBool::new(false);
+        let operation = async {
+            let _operation_guard = entry.lock_operation().await;
+            if deadline.is_expired() {
+                return Err(timeout_error());
+            }
+            let root = entry.handle();
+            let handle = match page_id {
+                Some(page_id) => Arc::from(root.page(page_id).await?),
+                None => root,
+            };
+            // A complete request already contains every geometry component. Avoid an unnecessary
+            // receipt-stage read before the CDP mutation; patches still merge under the same guard.
+            let viewport = if patch.width.is_some()
+                && patch.height.is_some()
+                && patch.device_scale_factor.is_some()
+            {
+                ViewportSpec {
+                    width: patch.width.expect("complete resize width"),
+                    height: patch.height.expect("complete resize height"),
+                    device_scale_factor: patch
+                        .device_scale_factor
+                        .expect("complete resize device scale factor"),
+                }
+            } else {
+                let current = handle.current_viewport().await?;
+                patch.merged_with(current)
+            };
+            self.resize_locked_bounded(&entry, handle, page_id, viewport, &deadline, &committed)
+                .await
+        };
+        await_committed(&deadline, &committed, operation, timeout_error).await
+    }
+
+    /// Caller-bounded full resize for the public action adapter.
+    pub async fn resize_action_with_timeout(
+        &self,
+        id: &str,
+        page_id: Option<&str>,
+        viewport: ViewportSpec,
+        timeout_ms: u64,
+    ) -> Result<ResizeReport, EngineError> {
+        self.resize_door_with_timeout(
+            id,
+            page_id,
+            ViewportPatch {
+                width: Some(viewport.width),
+                height: Some(viewport.height),
+                device_scale_factor: Some(viewport.device_scale_factor),
+            },
+            timeout_ms,
+        )
+        .await
+    }
+
+    /// Caller-bounded patch resize. Omitted components still come from the selected page while the
+    /// entry operation guard is held; old unbounded registry methods and start defaults are intact.
+    pub async fn resize_patch_action_with_timeout(
+        &self,
+        id: &str,
+        page_id: Option<&str>,
+        patch: ViewportPatch,
+        timeout_ms: u64,
+    ) -> Result<ResizeReport, EngineError> {
+        self.resize_door_with_timeout(id, page_id, patch, timeout_ms)
+            .await
     }
 
     /// Actual current primary-page geometry for later screenshot planning.
@@ -2169,7 +3304,48 @@ struct HandleSession {
 
 impl BrowserSession for HandleSession {
     fn capture(&self, spec: &CaptureSpec) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
-        self.handle.capture(spec)
+        let entry = Arc::clone(&self.entry);
+        let handle = Arc::clone(&self.handle);
+        let spec = spec.clone();
+
+        async move {
+            // Direct session captures lock one rung. The live door instead holds the operation for
+            // the whole ladder and marks its task-local scope, so this rung borrows that guard.
+            let _operation_guard = if capture_operation_is_current(&entry) {
+                None
+            } else {
+                Some(entry.lock_operation().await)
+            };
+            handle.capture(&spec).await
+        }
+        .boxed()
+    }
+
+    fn live_capture_operation(&self) -> Option<BrowserCaptureOperation> {
+        Some(self.entry.capture_operation(self.handle.stable_page_id()))
+    }
+
+    fn capture_element(
+        &self,
+        spec: &ElementCaptureSpec,
+    ) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
+        let entry = Arc::clone(&self.entry);
+        let handle = Arc::clone(&self.handle);
+        let spec = spec.clone();
+
+        async move {
+            // Element measurement may scroll the selected page. Keep the entry's operation lock
+            // through resolve + measure + capture so a concurrent registry verb cannot change the
+            // page or its operation window underneath that measurement. A complete live ladder
+            // already owns this guard and marks its scope, avoiding a non-reentrant nested lock.
+            let _operation_guard = if capture_operation_is_current(&entry) {
+                None
+            } else {
+                Some(entry.lock_operation().await)
+            };
+            handle.capture_element(&spec).await
+        }
+        .boxed()
     }
 
     fn settle(&self, wait: &SettleRequest) -> BoxFuture<'_, Result<(), EngineError>> {
@@ -2185,7 +3361,12 @@ impl BrowserSession for HandleSession {
         let handle = Arc::clone(&self.handle);
 
         async move {
-            let _operation_guard = entry.lock_operation().await;
+            // Band fallback rungs run inside the live door's existing operation scope.
+            let _operation_guard = if capture_operation_is_current(&entry) {
+                None
+            } else {
+                Some(entry.lock_operation().await)
+            };
             handle.set_viewport(width, height).await
         }
         .boxed()
@@ -2200,7 +3381,11 @@ impl BrowserSession for HandleSession {
         let handle = Arc::clone(&self.handle);
 
         async move {
-            let _operation_guard = entry.lock_operation().await;
+            let _operation_guard = if capture_operation_is_current(&entry) {
+                None
+            } else {
+                Some(entry.lock_operation().await)
+            };
             handle.scroll_to(x, y).await
         }
         .boxed()
@@ -2230,7 +3415,7 @@ impl BrowserSession for HandleSession {
     }
 
     fn scroll(&self, spec: &ScrollSpec) -> BoxFuture<'_, Result<ScrollReport, EngineError>> {
-        let selector = spec.selector.clone();
+        let selector = spec.selector.clone().or_else(|| spec.container.clone());
         let entry = Arc::clone(&self.entry);
         let handle = Arc::clone(&self.handle);
         let spec = spec.clone();
@@ -2238,7 +3423,12 @@ impl BrowserSession for HandleSession {
         async move {
             // Session scroll opens the handle's operation window too; share the registry's guard so
             // a concurrent registry interaction cannot clear that window before this call finishes.
-            let _operation_guard = entry.lock_operation().await;
+            // The live capture scope may already own it, in which case no nested lock is needed.
+            let _operation_guard = if capture_operation_is_current(&entry) {
+                None
+            } else {
+                Some(entry.lock_operation().await)
+            };
             let id = entry.id.clone();
             handle.scroll(&spec).await.map_err(|failure| {
                 reshape_interaction(
@@ -2267,7 +3457,11 @@ impl BrowserSession for HandleSession {
         let close_instance = self.close_instance;
 
         async move {
-            let _operation_guard = entry.lock_operation().await;
+            let _operation_guard = if capture_operation_is_current(&entry) {
+                None
+            } else {
+                Some(entry.lock_operation().await)
+            };
             if close_instance {
                 handle.close_instance().await;
             } else {
@@ -2321,6 +3515,9 @@ pub(crate) fn reshape_interaction(
         InteractionFailure::CrossOriginFrame => {
             EngineError::new(cross_origin_frame_sentence(tool, selector, id))
         }
+        InteractionFailure::CrossOriginFrameWithUrl { frame_url } => EngineError::new(
+            cross_origin_frame_diagnostic_sentence(tool, selector, id, &frame_url),
+        ),
         InteractionFailure::TimedOut {
             timeout_ms,
             last,

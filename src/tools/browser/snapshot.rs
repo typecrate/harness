@@ -1,9 +1,9 @@
 //! Observation contracts and deterministic snapshot formatting (S1).
 //!
-//! Text comes from `innerText`; ARIA comes from Chromium's accessibility tree. Both forms are
-//! paged as UTF-8 BYTE windows, never as UTF-16 offsets or lossy byte slices. The pure paging and
-//! AX formatter functions are browser-free so selector discovery and cursor boundaries can be
-//! tested without Chromium.
+//! Text comes from `innerText`, ARIA from Chromium's accessibility tree, and HTML from fixed
+//! `outerHTML` evaluation. Every form is paged as UTF-8 BYTE windows, never as UTF-16 offsets or
+//! lossy byte slices. Returned markup is untrusted data. The pure paging and AX formatter functions
+//! are browser-free so selector discovery and cursor boundaries can be tested without Chromium.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -15,7 +15,7 @@ use super::actionability::{InteractionFailure, selector_status_failure};
 /// Default observation page width: 8192 UTF-8 bytes.
 pub const DEFAULT_SNAPSHOT_MAX_BYTES: usize = 8192;
 
-/// The two public observation grammars.
+/// The three public observation grammars.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SnapshotMode {
     /// Rendered body (or selector subtree) text.
@@ -23,6 +23,8 @@ pub enum SnapshotMode {
     Text,
     /// Compact indented accessibility role/name/state/value tree.
     Aria,
+    /// Raw document or selected-element `outerHTML`, treated strictly as untrusted markup data.
+    Html,
 }
 
 impl SnapshotMode {
@@ -31,8 +33,9 @@ impl SnapshotMode {
         match value {
             "text" => Ok(Self::Text),
             "aria" => Ok(Self::Aria),
+            "html" => Ok(Self::Html),
             _ => Err(EngineError::new(format!(
-                "browser snapshot mode must be \"text\" or \"aria\"; received {value:?}."
+                "browser snapshot mode must be \"text\", \"aria\", or \"html\"; received {value:?}."
             ))),
         }
     }
@@ -43,6 +46,7 @@ impl SnapshotMode {
         match self {
             Self::Text => "text",
             Self::Aria => "aria",
+            Self::Html => "html",
         }
     }
 }
@@ -52,7 +56,7 @@ impl SnapshotMode {
 pub struct SnapshotSpec {
     /// Optional strict CSS/`>>` frame selector; `None` observes the whole document.
     pub selector: Option<String>,
-    /// Text or accessibility-tree observation.
+    /// Text, accessibility-tree, or raw-HTML observation.
     pub mode: SnapshotMode,
     /// Maximum returned UTF-8 bytes; the default is [`DEFAULT_SNAPSHOT_MAX_BYTES`].
     pub max_bytes: usize,
@@ -200,6 +204,77 @@ pub fn parse_text_snapshot(
         .ok_or_else(|| {
             InteractionFailure::Other(EngineError::new(
                 "browser snapshot returned no text content.",
+            ))
+        })
+}
+
+/// Practical renderer/CDP serialization ceiling measured in UTF-16 code units. This is deliberately
+/// much larger than one public page: HTML remains pageable, while an oversized `outerHTML` string is
+/// refused BEFORE its markup is transferred to Rust. The renderer has already allocated that full
+/// string, so the 262,144-byte OUTPUT cap never claims to bound transient serialization memory.
+pub const HTML_SNAPSHOT_SERIALIZATION_CHARS_MAX: usize = 4_194_304;
+
+fn append_html_snapshot_result(script: &mut String, content_expression: &str) {
+    script.push_str("    const content = ");
+    script.push_str(content_expression);
+    script.push_str(";\n    if (content.length > ");
+    script.push_str(&HTML_SNAPSHOT_SERIALIZATION_CHARS_MAX.to_string());
+    script.push_str(
+        r#") {
+        return { status: 'ready', contentTooLarge: true, serializationChars: content.length };
+    }
+    return { status: 'ready', content };
+})()"#,
+    );
+}
+
+/// Return raw markup through the same fixed internal evaluator/frame resolver as text. No selector
+/// means `documentElement.outerHTML`; a selector naturally scopes the result to that element's
+/// `outerHTML`, so the selector is never ignored. Markup remains data and is never injected as HTML.
+#[must_use]
+pub fn html_snapshot_script(selector: Option<&str>) -> String {
+    let Some(selector) = selector else {
+        let mut script = String::from("(() => {\n    const root = document.documentElement;\n");
+        append_html_snapshot_result(&mut script, "root ? root.outerHTML : ''");
+        return script;
+    };
+
+    let mut script = super::actionability::selector_resolver_prefix(selector);
+    script.push_str(
+        r#"    const resolved = resolve();
+    if (resolved.status !== 'ready') return resolved;
+"#,
+    );
+    append_html_snapshot_result(&mut script, "resolved.el.outerHTML");
+    script
+}
+
+/// Decode raw HTML without interpreting it. Oversized serialization is an explicit refusal rather
+/// than a silently truncated document; ordinary content continues through the shared UTF-8 pager.
+pub fn parse_html_snapshot(
+    value: &Value,
+    selector: Option<&str>,
+) -> Result<String, InteractionFailure> {
+    if let Some(failure) = selector_status_failure(value, selector, "browser snapshot") {
+        return Err(failure);
+    }
+    if value.get("contentTooLarge").and_then(Value::as_bool) == Some(true) {
+        let reported = value
+            .get("serializationChars")
+            .and_then(Value::as_u64)
+            .unwrap_or(HTML_SNAPSHOT_SERIALIZATION_CHARS_MAX as u64 + 1);
+        return Err(InteractionFailure::Other(EngineError::new(format!(
+            "browser snapshot HTML serialization exceeded {HTML_SNAPSHOT_SERIALIZATION_CHARS_MAX} UTF-16 code units ({reported} reported); use a narrower selector or a smaller document."
+        ))));
+    }
+
+    value
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            InteractionFailure::Other(EngineError::new(
+                "browser snapshot returned no HTML content.",
             ))
         })
 }

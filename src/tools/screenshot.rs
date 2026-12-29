@@ -44,14 +44,15 @@ use crate::config::BrowserOptions;
 use crate::contract::{AttachmentKind, HarnessAttachment};
 use crate::ports::BrowserHost;
 use crate::tools::browser::capture::{
-    DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH, FILE_EXTENSIONS,
+    CAPTURE_REGION_MAX_CSS_PIXELS, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH,
+    FILE_EXTENSIONS, frame_selector_is_well_formed,
 };
 use crate::tools::browser::gate::{GatePosture, gate_page_url, normalize_page_url};
 use crate::tools::browser::instances::BrowserRegistry;
 use crate::tools::browser::{
-    BrowserSession, CaptureSpec, CapturedImage, Clip, ColorScheme, DocumentSize, EngineError,
-    HostLauncher, InstanceLauncher, OpenRequest, PageSource, SettleRequest, ViewportSpec,
-    WaitUntil,
+    BrowserCaptureOperation, BrowserSession, CaptureSpec, CapturedImage, Clip, ColorScheme,
+    DocumentSize, ElementCaptureSpec, EngineError, HostLauncher, InstanceLauncher, OpenRequest,
+    PageSource, SettleRequest, ViewportSpec, WaitUntil,
 };
 use crate::tools::fit::{
     CaptureSink, band_geometry_matches, band_pixel_size, clamp_target, default_fit_labels,
@@ -74,7 +75,7 @@ pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 pub const DEFAULT_DELAY_MS: u64 = 300;
 /// The largest region component accepted by the public schema. This is the browser family's
 /// viewport ceiling; a region is a crop of that current viewport, not a second document camera.
-pub const REGION_MAX_CSS_PIXELS: f64 = 4_096.0;
+pub const REGION_MAX_CSS_PIXELS: f64 = CAPTURE_REGION_MAX_CSS_PIXELS;
 
 // ---------------------------------------------------------------------------
 // The refusal sentences — TS-verbatim (`index.ts:225-323`, `:717-891`)
@@ -96,6 +97,10 @@ const FILE_NUL: &str = "screenshot \"file\" must not contain a NUL character.";
 const VIEWPORT_SHAPE: &str = "screenshot \"viewport\" must be an object with \"width\", \"height\", and optional \"deviceScaleFactor\".";
 const REGION_SHAPE: &str = "screenshot \"region\" must be an object with finite \"x\", \"y\", \"width\", and \"height\" numbers.";
 const REGION_FULL_PAGE_CONFLICT: &str = "screenshot \"region\" and \"fullPage\": true are mutually exclusive; capture either the current viewport region or the full document.";
+const SELECTOR_REGION_CONFLICT: &str = "screenshot \"selector\" and \"region\" are mutually exclusive; capture either an element or the current viewport region.";
+const SELECTOR_FULL_PAGE_CONFLICT: &str = "screenshot \"selector\" and \"fullPage\": true are mutually exclusive; capture either an element or the full document.";
+const SELECTOR_GRAMMAR: &str =
+    "screenshot \"selector\" must contain non-empty, balanced CSS segments separated by \">>\".";
 const SELECTOR_EMPTY: &str = "screenshot \"waitForSelector\" must be a non-empty CSS selector.";
 const BROWSER_ID_SHAPE: &str = "screenshot \"browserId\" must be an instance id the browser tool reported, like \"browser-1\".";
 const VIEWPORT_WITH_INSTANCE: &str = "screenshot \"viewport\" is not accepted with \"browserId\"; the instance keeps the viewport `browser` action \"start\" opened it with.";
@@ -176,12 +181,122 @@ pub const BROWSER_ENABLED_HINT: &str = "Browser tools are enabled here, but star
 // The band capturer — the engine session behind the ladder's [`CaptureSink`]
 // ---------------------------------------------------------------------------
 
+/// A band capturer can borrow a test session or own the production session. Only the owned form can
+/// schedule asynchronous restoration after its caller drops the fit future. Borrowed `new` sessions
+/// are normal-completion-only: callers must drive the capture future to completion; dropping it does
+/// not claim asynchronous cleanup for a borrowed session.
+#[derive(Clone)]
+enum BandSession<'a> {
+    Borrowed(&'a dyn BrowserSession),
+    Owned(Arc<dyn BrowserSession>),
+}
+
+impl<'a> BandSession<'a> {
+    fn get(&self) -> &dyn BrowserSession {
+        match self {
+            Self::Borrowed(session) => *session,
+            Self::Owned(session) => session.as_ref(),
+        }
+    }
+}
+
+/// Owns the original complete viewport across a band fallback. Normal errors await restoration;
+/// caller drop spawns a bounded owned retry and reacquires the entry operation before resizing.
+/// The generation token makes an older capture yield to a newer user resize even when the resize
+/// wins the operation-lock race before this cleanup starts.
+struct BandViewportRestore<'a> {
+    session: BandSession<'a>,
+    viewport: ViewportSpec,
+    operation: Option<BrowserCaptureOperation>,
+    generation: Option<u64>,
+    armed: bool,
+}
+
+impl<'a> BandViewportRestore<'a> {
+    fn new(session: BandSession<'a>, viewport: ViewportSpec) -> Self {
+        let operation = session.get().live_capture_operation();
+        let generation = operation
+            .as_ref()
+            .and_then(BrowserCaptureOperation::generation);
+        Self {
+            session,
+            viewport,
+            operation,
+            generation,
+            armed: true,
+        }
+    }
+
+    async fn restore(&mut self) -> Result<(), EngineError> {
+        let restore = self
+            .session
+            .get()
+            .set_viewport(self.viewport.width, self.viewport.height);
+        let result = if let Some(operation) = self.operation.clone() {
+            if operation.is_current_operation() {
+                if !operation.generation_is_current(self.generation) {
+                    self.armed = false;
+                    return Ok(());
+                }
+                operation.scope(restore).await
+            } else {
+                let _operation_guard = operation.lock_owned().await;
+                if !operation.generation_is_current(self.generation) {
+                    self.armed = false;
+                    return Ok(());
+                }
+                operation.scope(restore).await
+            }
+        } else {
+            restore.await
+        };
+        if result.is_ok() {
+            self.armed = false;
+        }
+        result
+    }
+}
+
+impl Drop for BandViewportRestore<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let BandSession::Owned(session) = self.session.clone() else {
+            // Borrowed test/custom sessions retain the explicit normal-path restore above and cannot
+            // outlive their borrow for asynchronous cleanup. Production constructors own an Arc.
+            return;
+        };
+        let operation = self.operation.clone();
+        let generation = self.generation;
+        let viewport = self.viewport;
+        tokio::spawn(async move {
+            // The bound covers lock acquisition and CDP resize. The generation check happens only
+            // after the entry guard is acquired, so a newer resize cannot be overwritten by this
+            // older capture's delayed restoration.
+            let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+                if let Some(operation) = operation {
+                    let _operation_guard = operation.lock_owned().await;
+                    if !operation.generation_is_current(generation) {
+                        return Ok(());
+                    }
+                    let restore = session.set_viewport(viewport.width, viewport.height);
+                    operation.scope(restore).await
+                } else {
+                    session.set_viewport(viewport.width, viewport.height).await
+                }
+            })
+            .await;
+        });
+    }
+}
+
 /// One open session + the request's geometry, bound to the fitter's rung callback (TS
 /// `createPageCapturer`, playwright.ts:1598-1782): the band PRIMARY is the document-relative
 /// clip with `fullPage` (verified against the image's own header, ±1 px), the FALLBACK
 /// resizes the viewport to the band, scrolls to its y, and captures the plain viewport.
 pub struct BandCapturer<'a> {
-    session: &'a dyn BrowserSession,
+    session: BandSession<'a>,
     /// The CONTEXT geometry: the DPR the `device` rung renders at, and the viewport PUT BACK
     /// after the fallback resizes it.
     viewport: ViewportSpec,
@@ -193,8 +308,10 @@ pub struct BandCapturer<'a> {
 }
 
 impl<'a> BandCapturer<'a> {
-    /// Bind one session. `fit_failure` is [`FitLabels::fit_failure`] of the labels the caller
-    /// drives the ladder with.
+    /// Bind one borrowed session for NORMAL-COMPLETION-ONLY use. The capture future must be
+    /// awaited to completion so `restore` can run; dropping it does not schedule async cleanup for
+    /// a borrowed session. Production cancellation-safe callers use [`BandCapturer::new_owned`].
+    /// `fit_failure` is [`FitLabels::fit_failure`] of the labels the caller drives the ladder with.
     #[must_use]
     pub fn new(
         session: &'a dyn BrowserSession,
@@ -203,7 +320,23 @@ impl<'a> BandCapturer<'a> {
         fit_failure: String,
     ) -> Self {
         Self {
-            session,
+            session: BandSession::Borrowed(session),
+            viewport,
+            full_page,
+            fit_failure,
+        }
+    }
+
+    /// Bind an owned production session so caller-drop cleanup can outlive the fit future.
+    #[must_use]
+    pub fn new_owned(
+        session: Arc<dyn BrowserSession>,
+        viewport: ViewportSpec,
+        full_page: bool,
+        fit_failure: String,
+    ) -> Self {
+        Self {
+            session: BandSession::Owned(session),
             viewport,
             full_page,
             fit_failure,
@@ -232,7 +365,7 @@ impl CaptureSink for BandCapturer<'_> {
                     full_page: self.full_page,
                 };
 
-                return self.session.capture(&spec).await;
+                return self.session.get().capture(&spec).await;
             };
 
             // The pixels THIS rung promised (band size × the rung's effective scale).
@@ -252,7 +385,7 @@ impl CaptureSink for BandCapturer<'_> {
             // THE DETAIL the fallback reports when the primary did not produce the band: the
             // match answers it (or returns early on a match), so every path that reaches the
             // fallback has one.
-            let primary_detail: Option<String> = match self.session.capture(&band).await {
+            let primary_detail: Option<String> = match self.session.get().capture(&band).await {
                 Ok(image) => {
                     if band_geometry_matches(&image, expected) {
                         return Ok(image);
@@ -275,11 +408,14 @@ impl CaptureSink for BandCapturer<'_> {
 
             // THE FALLBACK BAND METHOD (playwright.ts:1738-1763): resize the viewport to the
             // band, scroll to its `y`, capture the viewport with NEITHER clip NOR fullPage.
+            // The guard owns the COMPLETE original geometry, including width/height as well as DPR.
+            let mut restore = BandViewportRestore::new(self.session.clone(), self.viewport);
             let result: Result<CapturedImage, EngineError> = async {
                 self.session
+                    .get()
                     .set_viewport(clip.width as u32, clip.height as u32)
                     .await?;
-                self.session.scroll_to(0.0, clip.y).await?;
+                self.session.get().scroll_to(0.0, clip.y).await?;
 
                 let view = CaptureSpec {
                     kind,
@@ -288,7 +424,7 @@ impl CaptureSink for BandCapturer<'_> {
                     clip: None,
                     full_page: false,
                 };
-                let image = self.session.capture(&view).await?;
+                let image = self.session.get().capture(&view).await?;
 
                 // THE BAND OR NOTHING: a fallback that cannot produce the promised geometry
                 // is a fit failure, reported with the fitter's own remedy sentence.
@@ -304,16 +440,15 @@ impl CaptureSink for BandCapturer<'_> {
             // page stays open for every later rung. THE SCROLL POSITION IS NOT RESTORED — TS
             // never restores it either (`setViewportSize` is the only call in the `finally`);
             // that is known TS behavior, mirrored deliberately, not an oversight here.
-            let _ = self
-                .session
-                .set_viewport(self.viewport.width, self.viewport.height)
-                .await;
+            let restore_result = restore.restore().await;
 
-            match result {
-                Ok(image) => Ok(image),
-                Err(error) => {
+            match (result, restore_result) {
+                (Ok(image), Ok(())) => Ok(image),
+                (Ok(_), Err(error)) => Err(error),
+                (Err(error), _) => {
                     // The fit failure above is already the right sentence; pass it through
-                    // rather than re-wrapping it (playwright.ts:1764-1775).
+                    // rather than re-wrapping it (playwright.ts:1764-1775). A failed restoration
+                    // remains armed and schedules its bounded retry from Drop.
                     if error.0 == self.fit_failure {
                         Err(error)
                     } else {
@@ -401,11 +536,89 @@ impl CaptureSink for RegionCapturer<'_> {
     }
 }
 
+/// One open session bound to a strict element selector. Every encoding rung constructs a fresh
+/// [`ElementCaptureSpec`]; no rung can accidentally degrade to the viewport `capture` method.
+pub struct ElementCapturer<'a> {
+    session: &'a dyn BrowserSession,
+    selector: String,
+    /// One deadline shared by every encoding rung of a one-shot element request.
+    deadline: Option<tokio::time::Instant>,
+    timeout_ms: u64,
+}
+
+impl<'a> ElementCapturer<'a> {
+    #[must_use]
+    pub fn new(session: &'a dyn BrowserSession, selector: String) -> Self {
+        Self {
+            session,
+            selector,
+            deadline: None,
+            timeout_ms: 0,
+        }
+    }
+
+    /// Bind the caller's capture budget across the complete single-image rung ladder.
+    #[must_use]
+    pub fn with_timeout(
+        session: &'a dyn BrowserSession,
+        selector: String,
+        timeout_ms: u64,
+    ) -> Self {
+        Self {
+            session,
+            selector,
+            deadline: Some(tokio::time::Instant::now() + Duration::from_millis(timeout_ms)),
+            timeout_ms,
+        }
+    }
+}
+
+impl CaptureSink for ElementCapturer<'_> {
+    fn capture(&self, spec: &CaptureSpec) -> BoxFuture<'_, Result<CapturedImage, EngineError>> {
+        let kind = spec.kind;
+        let scale = spec.scale;
+        let quality = spec.quality;
+        let selector = self.selector.clone();
+        let error_selector = selector.clone();
+        let deadline = self.deadline;
+        let timeout_ms = self.timeout_ms;
+
+        async move {
+            let capture = self.session.capture_element(&ElementCaptureSpec {
+                selector,
+                kind,
+                scale,
+                quality,
+            });
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(EngineError::new(format!(
+                        "screenshot element capture for {error_selector:?} timed out after {timeout_ms} ms."
+                    )));
+                }
+                tokio::time::timeout(remaining, capture)
+                    .await
+                    .map_err(|_| {
+                        EngineError::new(format!(
+                            "screenshot element capture for {error_selector:?} timed out after {timeout_ms} ms."
+                        ))
+                    })?
+            } else {
+                capture.await
+            }
+        }
+        .boxed()
+    }
+}
+
 /// Select the capture mechanics for one validated request without changing the fit ladder's
-/// public contract. Region requests stay in the single-image, non-full-page ladder branch.
+/// public contract. Region and element requests stay in the single-image, non-full-page ladder
+/// branch; only ordinary full-page requests use band tiling.
 enum ScreenshotCapturer<'a> {
     Band(BandCapturer<'a>),
     Region(RegionCapturer<'a>),
+    Element(ElementCapturer<'a>),
 }
 
 impl CaptureSink for ScreenshotCapturer<'_> {
@@ -413,6 +626,7 @@ impl CaptureSink for ScreenshotCapturer<'_> {
         match self {
             Self::Band(capturer) => capturer.capture(spec),
             Self::Region(capturer) => capturer.capture(spec),
+            Self::Element(capturer) => capturer.capture(spec),
         }
     }
 }
@@ -666,6 +880,20 @@ fn read_region(value: Option<&Value>) -> Result<Option<Clip>, String> {
     }))
 }
 
+// The top-level element selector shares the family's trimmed 512-character CSS reader. The
+// lexical frame check rejects empty `>>` segments and unterminated strings/brackets before the
+// engine; Chromium remains the CSS syntax authority during strict resolution.
+fn read_element_selector(value: Option<&Value>) -> Result<Option<String>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let selector = crate::tools::surface::read_selector("screenshot", Some(value), "selector")?;
+    if !frame_selector_is_well_formed(&selector) {
+        return Err(SELECTOR_GRAMMAR.to_owned());
+    }
+    Ok(Some(selector))
+}
+
 // The `browser-N` id grammar (TS `BROWSER_ID_EXPRESSION`): the prefix plus at least one
 // digit, nothing else.
 fn is_browser_id(value: &str) -> bool {
@@ -693,6 +921,7 @@ enum Parsed {
         delay_ms: u64,
         full_page: bool,
         region: Option<Clip>,
+        selector: Option<String>,
         max_bytes: u64,
     },
     /// The live `browserId` capture: the instance's own page, no navigation. `timeout_ms` is the
@@ -705,6 +934,7 @@ enum Parsed {
         delay_ms: u64,
         full_page: bool,
         region: Option<Clip>,
+        selector: Option<String>,
         max_bytes: u64,
     },
 }
@@ -788,6 +1018,16 @@ async fn parse(browser: &BrowserOptions, arguments: &Value, cwd: &Path) -> Resul
     let viewport = read_viewport(object.get("viewport"))?;
     let full_page = read_boolean(object.get("fullPage"), "fullPage", false)?;
     let region = read_region(object.get("region"))?;
+    let selector = read_element_selector(object.get("selector"))?;
+
+    // Element, viewport-region, and full-document captures have distinct coordinate systems.
+    // `fullPage:false` is harmless with selector and deliberately follows the element path.
+    if selector.is_some() && region.is_some() {
+        return Err(SELECTOR_REGION_CONFLICT.to_owned());
+    }
+    if selector.is_some() && full_page {
+        return Err(SELECTOR_FULL_PAGE_CONFLICT.to_owned());
+    }
 
     // A region is always a crop of the CURRENT viewport. It must never silently become a
     // full-document request when the caller also asks for `fullPage`.
@@ -869,6 +1109,7 @@ async fn parse(browser: &BrowserOptions, arguments: &Value, cwd: &Path) -> Resul
             delay_ms,
             full_page,
             region,
+            selector,
             max_bytes,
         });
     }
@@ -961,6 +1202,7 @@ async fn parse(browser: &BrowserOptions, arguments: &Value, cwd: &Path) -> Resul
         delay_ms,
         full_page,
         region,
+        selector,
         max_bytes,
     })
 }
@@ -979,6 +1221,7 @@ async fn run_one_shot(
     delay_ms: u64,
     full_page: bool,
     region: Option<Clip>,
+    selector: Option<String>,
     max_bytes: u64,
 ) -> Result<Value, String> {
     let Some(host) = host else {
@@ -998,7 +1241,10 @@ async fn run_one_shot(
         timeout_ms,
     };
 
-    let session = host.open(&request).await.map_err(|error| error.0)?;
+    // Own the one-shot session as an Arc as well: a dropped fit future can then schedule the same
+    // bounded band-viewport restoration used by live captures.
+    let session: Arc<dyn BrowserSession> =
+        Arc::from(host.open(&request).await.map_err(|error| error.0)?);
 
     // THE FINALLY (TS `:620-626`): the page, the context and the concurrency slot. The fitter
     // can throw mid-ladder, which is why the close is reached on every path; `close` is
@@ -1016,7 +1262,8 @@ async fn run_one_shot(
         // §5: measure the document only for a `fullPage` request. A viewport capture IS the
         // viewport by definition, and skipping the evaluation also skips a round-trip into a
         // page that could stall it.
-        let measured = if full_page {
+        let element_requested = selector.is_some();
+        let measured = if full_page && !element_requested {
             session.measure().await.map_err(|error| error.0)?
         } else {
             DocumentSize {
@@ -1029,7 +1276,7 @@ async fn run_one_shot(
         // preference, not a reason to discard every valid encoding; the profile labels remain
         // separate for the case where no attachment can be emitted at all.
         let target = clamp_target(max_bytes, browser.max_bytes, MAX_DOWNLOAD_ATTACHMENT_BYTES);
-        let region_requested = region.is_some();
+        let region_requested = region.is_some() || element_requested;
         let labels = if region_requested {
             fit_labels_for_region_target(target, MAX_DOWNLOAD_ATTACHMENT_BYTES)
         } else {
@@ -1041,8 +1288,9 @@ async fn run_one_shot(
         } else {
             default_fit_labels()
         };
-        // A region uses the clipped, non-scrolling sink; ordinary captures retain the document
-        // band/fallback mechanics. Both sinks speak the same `CaptureSink` ladder contract.
+        // Region and element requests use the single-image clipped path. Element measurement
+        // owns its instant scrolling inside `capture_element`; ordinary captures retain the
+        // document band/fallback mechanics. Both sinks speak the same `CaptureSink` contract.
         let sink = match region {
             Some(region) => {
                 // Read the selected page's origin once, after settlement and immediately before
@@ -1057,12 +1305,19 @@ async fn run_one_shot(
                     scroll_y,
                 ))
             }
-            None => ScreenshotCapturer::Band(BandCapturer::new(
-                session.as_ref(),
-                viewport,
-                full_page,
-                profile_labels.fit_failure.clone(),
-            )),
+            None => match selector {
+                Some(selector) => ScreenshotCapturer::Element(ElementCapturer::with_timeout(
+                    session.as_ref(),
+                    selector,
+                    timeout_ms,
+                )),
+                None => ScreenshotCapturer::Band(BandCapturer::new_owned(
+                    Arc::clone(&session),
+                    viewport,
+                    full_page,
+                    profile_labels.fit_failure.clone(),
+                )),
+            },
         };
         let fitted = fit_screenshot_best_effort(
             &sink,
@@ -1070,7 +1325,7 @@ async fn run_one_shot(
             MAX_DOWNLOAD_ATTACHMENT_BYTES,
             measured.width,
             measured.height,
-            full_page,
+            full_page && !element_requested,
             &labels,
             &profile_labels,
         )
@@ -1083,6 +1338,47 @@ async fn run_one_shot(
     session.close().await;
 
     outcome
+}
+
+/// Resolve the selected live page without changing the primary. The caller repeats this lookup
+/// after acquiring the entry operation so `selectPage` cannot change the page under that lookup.
+async fn resolve_live_session<L: InstanceLauncher>(
+    host: Option<&Arc<dyn BrowserHost>>,
+    registry: Option<&BrowserRegistry<L>>,
+    id: &str,
+    page: Option<&str>,
+) -> Result<Arc<dyn BrowserSession>, String> {
+    // The registry's own unknown-id sentence (TS `requireEntry(input.id, 'screenshot')`):
+    // an id this harness never issued is a FAILURE, never a fall-through to the one-shot
+    // path, which would render a different page and report it as if it were the instance.
+    // An explicit page is resolved ONLY through the core `session_for_page` adapter in this
+    // live-capture path; one-shot captures never consult it.
+    if let Some(page_id) = page {
+        let registry = registry.ok_or_else(|| {
+            "screenshot page selection requires the calling session's browser registry.".to_string()
+        })?;
+        if registry.session(id).is_none() {
+            return Err(format!(
+                "screenshot has no live instance \"{id}\"; action \"start\" opens one, action \"list\" reports the live ids."
+            ));
+        }
+        registry
+            .session_for_page(id, page_id)
+            .await
+            .map_err(|error| error.0)
+    } else {
+        host.and_then(|host| host.instance(id))
+            .or_else(|| registry.and_then(|registry| registry.session(id)))
+            .ok_or_else(|| {
+                if host.is_none() && registry.is_none() {
+                    HOST_NONE.to_owned()
+                } else {
+                    format!(
+                        "screenshot has no live instance \"{id}\"; action \"start\" opens one, action \"list\" reports the live ids."
+                    )
+                }
+            })
+    }
 }
 
 /// The live `browserId` capture (TS `instances.ts:773-815` + `index.ts:637-682`): the SAME
@@ -1101,103 +1397,110 @@ async fn run_live_inner<L: InstanceLauncher>(
     delay_ms: u64,
     full_page: bool,
     region: Option<Clip>,
+    selector: Option<String>,
     max_bytes: u64,
 ) -> Result<Value, String> {
-    // The registry's own unknown-id sentence (TS `requireEntry(input.id, 'screenshot')`):
-    // an id this harness never issued is a FAILURE, never a fall-through to the one-shot
-    // path, which would render a different page and report it as if it were the instance.
-    // An explicit page is resolved ONLY through the core `session_for_page` adapter in this
-    // live-capture path; one-shot captures never consult it.
-    let session = if let Some(page_id) = page {
-        let registry = registry.ok_or_else(|| {
-            "screenshot page selection requires the calling session's browser registry.".to_string()
-        })?;
-        if registry.session(id).is_none() {
-            return Err(format!(
-                "screenshot has no live instance \"{id}\"; action \"start\" opens one, action \"list\" reports the live ids."
-            ));
-        }
-        registry
-            .session_for_page(id, page_id)
+    let initial = resolve_live_session(host, registry, id, page).await?;
+    let operation = initial
+        .live_capture_operation()
+        .or_else(|| registry.and_then(|registry| registry.live_capture_operation(id).ok()));
+
+    // THE COMPLETE OPERATION GUARD: settlement, geometry reads, every fit rung, band fallback
+    // resize/scroll/restore, and the final image choice all share this one entry/page window.
+    // The guard is owned by this future and releases on success, error, timeout, or caller drop.
+    let _operation_guard = match &operation {
+        Some(operation) => Some(operation.lock_owned().await),
+        None => None,
+    };
+
+    // Re-resolve under the guard when a registry-backed operation is available. This closes the
+    // selection race while preserving host-first behavior for legacy third-party sessions.
+    let session = if operation.is_some() {
+        resolve_live_session(host, registry, id, page).await?
+    } else {
+        initial
+    };
+
+    let work = async {
+        session
+            .settle(&SettleRequest {
+                wait_for_selector,
+                delay_ms,
+            })
             .await
-            .map_err(|error| error.0)?
-    } else {
-        host.and_then(|host| host.instance(id))
-            .or_else(|| registry.and_then(|registry| registry.session(id)))
-            .ok_or_else(|| {
-                if host.is_none() && registry.is_none() {
-                    HOST_NONE.to_owned()
-                } else {
-                    format!(
-                        "screenshot has no live instance \"{id}\"; action \"start\" opens one, action \"list\" reports the live ids."
-                    )
+            .map_err(|error| error.0)?;
+
+        // Read the selected page's actual emulated geometry. This keeps band fallback restoration
+        // truthful after `browser action \"resize\"`; region and fit ladder mechanics are unchanged.
+        let viewport = session.current_viewport().await.map_err(|error| error.0)?;
+        let element_requested = selector.is_some();
+        let measured = if full_page && !element_requested {
+            session.measure().await.map_err(|error| error.0)?
+        } else {
+            DocumentSize {
+                width: u64::from(viewport.width),
+                height: u64::from(viewport.height),
+            }
+        };
+
+        let target = clamp_target(max_bytes, browser.max_bytes, MAX_DOWNLOAD_ATTACHMENT_BYTES);
+        // `browserId` forbids `viewport` in this call. The live labels name fullPage, maxBytes,
+        // and the kill/restart lifecycle instead of recommending an argument this call rejects.
+        let labels = if region.is_some() || element_requested {
+            fit_labels_for_live_region_target(target, MAX_DOWNLOAD_ATTACHMENT_BYTES)
+        } else {
+            fit_labels_for_live(target, MAX_DOWNLOAD_ATTACHMENT_BYTES)
+        };
+        let sink = match region {
+            Some(region) => {
+                // The live session is the selected page: read its main-frame origin once, after
+                // settlement and immediately before the first clipped rung. No scroll mutation or
+                // fallback resize is permitted; the trait's zero default serves legacy handles.
+                let (scroll_x, scroll_y) =
+                    session.scroll_offset().await.map_err(|error| error.0)?;
+                ScreenshotCapturer::Region(RegionCapturer::with_scroll_offset(
+                    session.as_ref(),
+                    region,
+                    scroll_x,
+                    scroll_y,
+                ))
+            }
+            None => match selector {
+                Some(selector) => {
+                    ScreenshotCapturer::Element(ElementCapturer::new(session.as_ref(), selector))
                 }
-            })?
+                None => ScreenshotCapturer::Band(BandCapturer::new_owned(
+                    Arc::clone(&session),
+                    viewport,
+                    full_page,
+                    labels.fit_failure.clone(),
+                )),
+            },
+        };
+        let fitted = fit_screenshot_best_effort(
+            &sink,
+            target,
+            MAX_DOWNLOAD_ATTACHMENT_BYTES,
+            measured.width,
+            measured.height,
+            full_page && !element_requested,
+            &labels,
+            &labels,
+        )
+        .await?;
+
+        // The image IS the result — no summary, no url, no title (the live page's url and title
+        // are the `browser` tool's to report, through action "list").
+        Ok(media_envelope(&fitted.images, fitted.quality_reduced))
     };
 
-    session
-        .settle(&SettleRequest {
-            wait_for_selector,
-            delay_ms,
-        })
-        .await
-        .map_err(|error| error.0)?;
-
-    // Read the selected page's actual emulated geometry. This keeps band fallback restoration
-    // truthful after `browser action \"resize\"`; region and fit ladder mechanics are unchanged.
-    let viewport = session.current_viewport().await.map_err(|error| error.0)?;
-    let measured = if full_page {
-        session.measure().await.map_err(|error| error.0)?
+    // Task-local scope lets each nested HandleSession rung borrow the guard above rather than
+    // attempting a second acquisition of Tokio's non-reentrant operation mutex.
+    if let Some(operation) = operation {
+        operation.scope(work).await
     } else {
-        DocumentSize {
-            width: u64::from(viewport.width),
-            height: u64::from(viewport.height),
-        }
-    };
-
-    let target = clamp_target(max_bytes, browser.max_bytes, MAX_DOWNLOAD_ATTACHMENT_BYTES);
-    // `browserId` forbids `viewport` in this call. The live labels name fullPage, maxBytes,
-    // and the kill/restart lifecycle instead of recommending an argument this call rejects.
-    let labels = if region.is_some() {
-        fit_labels_for_live_region_target(target, MAX_DOWNLOAD_ATTACHMENT_BYTES)
-    } else {
-        fit_labels_for_live(target, MAX_DOWNLOAD_ATTACHMENT_BYTES)
-    };
-    let sink = match region {
-        Some(region) => {
-            // The live session is the selected page: read its main-frame origin once, after
-            // settlement and immediately before the first clipped rung. No scroll mutation or
-            // fallback resize is permitted; the trait's zero default serves legacy handles.
-            let (scroll_x, scroll_y) = session.scroll_offset().await.map_err(|error| error.0)?;
-            ScreenshotCapturer::Region(RegionCapturer::with_scroll_offset(
-                session.as_ref(),
-                region,
-                scroll_x,
-                scroll_y,
-            ))
-        }
-        None => ScreenshotCapturer::Band(BandCapturer::new(
-            session.as_ref(),
-            viewport,
-            full_page,
-            labels.fit_failure.clone(),
-        )),
-    };
-    let fitted = fit_screenshot_best_effort(
-        &sink,
-        target,
-        MAX_DOWNLOAD_ATTACHMENT_BYTES,
-        measured.width,
-        measured.height,
-        full_page,
-        &labels,
-        &labels,
-    )
-    .await?;
-
-    // The image IS the result — no summary, no url, no title (the live page's url and title
-    // are the `browser` tool's to report, through action "list").
-    Ok(media_envelope(&fitted.images, fitted.quality_reduced))
+        work.await
+    }
 }
 
 /// Run the complete live settle/measure/fit/capture/report path under ONE public per-call
@@ -1215,6 +1518,7 @@ async fn run_live<L: InstanceLauncher>(
     delay_ms: u64,
     full_page: bool,
     region: Option<Clip>,
+    selector: Option<String>,
     max_bytes: u64,
 ) -> Result<Value, String> {
     tokio::time::timeout(
@@ -1229,6 +1533,7 @@ async fn run_live<L: InstanceLauncher>(
             delay_ms,
             full_page,
             region,
+            selector,
             max_bytes,
         ),
     )
@@ -1262,11 +1567,12 @@ async fn capture_inner<L: InstanceLauncher>(
             delay_ms,
             full_page,
             region,
+            selector,
             max_bytes,
         } => tokio::select! {
             biased;
             () = signal.cancelled() => Err(format!("screenshot of {id} was cancelled.")),
-            outcome = run_live(host, registry, browser, &id, page.as_deref(), timeout_ms, wait_for_selector, delay_ms, full_page, region, max_bytes) => outcome,
+            outcome = run_live(host, registry, browser, &id, page.as_deref(), timeout_ms, wait_for_selector, delay_ms, full_page, region, selector, max_bytes) => outcome,
         },
         Parsed::OneShot {
             source,
@@ -1278,11 +1584,12 @@ async fn capture_inner<L: InstanceLauncher>(
             delay_ms,
             full_page,
             region,
+            selector,
             max_bytes,
         } => tokio::select! {
             biased;
             () = signal.cancelled() => Err(CANCELLED.to_owned()),
-            outcome = run_one_shot(host, browser, source, viewport, wait_until, color_scheme, timeout_ms, wait_for_selector, delay_ms, full_page, region, max_bytes) => outcome,
+            outcome = run_one_shot(host, browser, source, viewport, wait_until, color_scheme, timeout_ms, wait_for_selector, delay_ms, full_page, region, selector, max_bytes) => outcome,
         },
     }
 }

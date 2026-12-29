@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<!-- D1/D2 repro: the button centre is in view, but a fixed overlay owns the hit test. -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Actionability overlay</title>
+<style>
+  body { margin: 0; font-family: sans-serif; }
+  #covered { position: absolute; left: 40px; top: 40px; width: 240px; height: 48px; }
+  #overlay { position: fixed; inset: 0; z-index: 10; background: rgba(255, 255, 255, 0.85); }
+</style>
+</head>
+<body>
+<button id="covered">covered button</button>
+<div id="overlay">overlay</div>
+</body>
+</html>

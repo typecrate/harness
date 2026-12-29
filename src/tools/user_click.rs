@@ -27,6 +27,7 @@ use crate::tools::surface::{
     self, read_boolean, read_dialog_policy, read_enum, read_number, read_selector,
 };
 
+use super::browser_gap_fixes::read_modifiers;
 use super::browser_tool::{current_page, current_popup_opened, page_interaction_receipt};
 
 const BUTTONS: [&str; 3] = ["left", "right", "middle"];
@@ -72,6 +73,8 @@ pub async fn click<L: InstanceLauncher>(
         "left",
     )?;
     let double_click = read_boolean("userClick", object.get("doubleClick"), "doubleClick", false)?;
+    // Modifier bits travel alongside, never inside, the pressed mouse-button mask.
+    let modifiers = read_modifiers("userClick", object.get("modifiers"))?;
     // S4: the policy belongs to THIS click only. The core resets its slot at the next
     // operation, so an accept/prompt choice can never wedge a later call.
     let dialog = read_dialog_policy("userClick", object.get("dialog"))?;
@@ -98,6 +101,7 @@ pub async fn click<L: InstanceLauncher>(
         selector,
         button,
         double_click,
+        modifiers,
         timeout_ms,
     };
 

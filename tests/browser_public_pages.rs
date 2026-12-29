@@ -1211,8 +1211,27 @@ fn public_logs_state_catalogue_bounds_and_final_docs() {
     assert_eq!(
         schema["properties"]["action"]["enum"],
         json!([
-            "start", "navigate", "list", "kill", "killAll", "snapshot", "scroll", "hover", "drag",
-            "pages", "back", "forward", "reload", "resize", "logs", "state"
+            "start",
+            "navigate",
+            "list",
+            "kill",
+            "killAll",
+            "snapshot",
+            "scroll",
+            "hover",
+            "drag",
+            "pages",
+            "back",
+            "forward",
+            "reload",
+            "resize",
+            "logs",
+            "state",
+            "openPage",
+            "wait",
+            "selectPage",
+            "selectOption",
+            "clickAt"
         ])
     );
     assert_eq!(

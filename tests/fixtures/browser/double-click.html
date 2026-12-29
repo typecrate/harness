@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Double-click event ledger</title></head>
+<body>
+  <button id="double-click-target" type="button">Double-click target</button>
+  <div id="double-click-ledger"></div>
+  <script>
+    // Record the browser's trusted mouse sequence and count click events independently of detail.
+    const events = [];
+    let clickCount = 0;
+    const target = document.getElementById('double-click-target');
+    const ledger = document.getElementById('double-click-ledger');
+    const publish = () => {
+      ledger.textContent = JSON.stringify({ clickCount, events });
+    };
+    for (const type of ['mousedown', 'mouseup', 'click', 'dblclick']) {
+      target.addEventListener(type, (event) => {
+        if (type === 'click') clickCount += 1;
+        events.push({
+          type: event.type,
+          detail: event.detail,
+          buttons: event.buttons,
+          isTrusted: event.isTrusted,
+        });
+        publish();
+      });
+    }
+    publish();
+  </script>
+</body>
+</html>

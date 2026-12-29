@@ -124,6 +124,33 @@ pub(super) fn strip_reserved_async(
     Ok(stripped)
 }
 
+/// Evaluate the small required-key/property subset used by catalogue `if`/`then` guards.
+/// This is deliberately not a general JSON-Schema evaluator; unsupported keywords are ignored
+/// just as they were before the browser action guards were added.
+fn matches_guard(schema: &Value, object: &Map<String, Value>) -> bool {
+    if let Some(required) = schema.get("required").and_then(Value::as_array)
+        && required
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|key| object.get(key).is_none_or(Value::is_null))
+    {
+        return false;
+    }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (key, guard) in properties {
+            let Some(value) = object.get(key) else {
+                continue;
+            };
+            if let Some(cases) = guard.get("enum").and_then(Value::as_array)
+                && !cases.contains(value)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// One object node: required members, declared properties, then the closed-object rule.
 fn check_object(
     tool: &str,
@@ -163,6 +190,32 @@ fn check_object(
                     tool,
                     format!("unknown property \"{}\"", join(prefix, key)),
                 ));
+            }
+        }
+    }
+
+    // Catalogue guards are intentionally limited to required-key alternatives and action-based
+    // if/then blocks. The body still owns the full per-action argument policy; this adds the
+    // schema-level refusal needed by direct callers without turning validate.rs into a full AJV.
+    if let Some(guards) = schema.get("allOf").and_then(Value::as_array) {
+        for guard in guards {
+            if let Some(alternatives) = guard.get("oneOf").and_then(Value::as_array) {
+                let matches = alternatives
+                    .iter()
+                    .filter(|alternative| matches_guard(alternative, object))
+                    .count();
+                if matches != 1 {
+                    return Err(schema_error(
+                        tool,
+                        "arguments must match exactly one required alternative".to_string(),
+                    ));
+                }
+            }
+            if let Some(condition) = guard.get("if")
+                && matches_guard(condition, object)
+                && let Some(then) = guard.get("then")
+            {
+                check_object(tool, prefix, then, object)?;
             }
         }
     }

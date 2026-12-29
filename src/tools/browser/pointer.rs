@@ -1,13 +1,42 @@
-//! Mouse observation and manipulation (S9): centre hover and bounded source→target drag plans.
-//! The plans carry explicit CDP button/buttons masks so a drag cannot leak a pressed button into
+//! Mouse observation and manipulation (S9): centre hover, bounded source→target drag plans, and
+//! direct viewport-coordinate clicks. The plans carry explicit CDP button/buttons masks so a drag
+//! cannot leak a pressed button into
 //! hover, and the final release always clears the left-button mask.
 
-use super::{EngineError, MouseButton};
+use super::{EngineError, KeyModifiers, MouseButton};
 
 /// Default number of mouseMoved steps from source centre to target centre (including the target).
 pub const DEFAULT_DRAG_STEPS: usize = 16;
 /// Hard ceiling for direct callers; prevents a slow renderer from producing an unbounded event flood.
 pub const MAX_DRAG_STEPS: usize = 64;
+/// Inclusive viewport-coordinate ceiling, matching the harness viewport dimension bound.
+pub const CLICK_COORDINATE_MAX: f64 = 4_096.0;
+
+/// One viewport-coordinate click. Unlike selector clicks, no actionability centre is resolved;
+/// the supplied CSS-pixel point is dispatched directly through the existing mouse plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClickAtSpec {
+    pub x: f64,
+    pub y: f64,
+    pub button: MouseButton,
+    pub double_click: bool,
+    /// Keyboard modifiers are CDP modifier bits, never the pressed `buttons` mask.
+    pub modifiers: KeyModifiers,
+}
+
+impl ClickAtSpec {
+    /// Reject non-finite and out-of-viewport coordinates before any mouse command is dispatched.
+    pub fn validate(&self) -> Result<(), EngineError> {
+        for (name, coordinate) in [("x", self.x), ("y", self.y)] {
+            if !coordinate.is_finite() || !(0.0..=CLICK_COORDINATE_MAX).contains(&coordinate) {
+                return Err(EngineError::new(format!(
+                    "browser clickAt \"{name}\" must be a finite CSS-pixel coordinate between 0 and {CLICK_COORDINATE_MAX}; received {coordinate}."
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Strict selector whose centre receives one hover move.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

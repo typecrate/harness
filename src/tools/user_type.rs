@@ -23,7 +23,9 @@ use crate::tools::browser::capture::{
 };
 use crate::tools::browser::instances::TypeSpec;
 use crate::tools::browser::{BrowserRegistry, InstanceLauncher, TypeTextSpec};
-use crate::tools::surface::{self, MAX_TEXT_CHARS, read_boolean, read_number, read_selector};
+use crate::tools::surface::{
+    self, MAX_TEXT_CHARS, read_boolean, read_dialog_policy, read_number, read_selector,
+};
 
 use super::browser_tool::{current_page, current_popup_opened, page_interaction_receipt};
 
@@ -88,6 +90,8 @@ pub async fn type_into<L: InstanceLauncher>(
         None
     };
     let press_enter = read_boolean("userType", object.get("pressEnter"), "pressEnter", false)?;
+    // Typing and the optional Enter leg share this one-operation policy and deadline.
+    let dialog = read_dialog_policy("userType", object.get("dialog"))?;
     let timeout_ms = read_number(
         "userType",
         object.get("timeoutMs"),
@@ -116,7 +120,7 @@ pub async fn type_into<L: InstanceLauncher>(
                     timeout_ms,
                 };
                 registry
-                    .type_into_page(&id, page_id, &spec)
+                    .type_into_page_with_dialog(&id, page_id, &spec, dialog.clone())
                     .await
                     .map_err(|error| error.0)
             }
@@ -132,7 +136,7 @@ pub async fn type_into<L: InstanceLauncher>(
                     "userType",
                     "",
                     timeout_ms,
-                    surface::SelectedPageOperation::TypeText(&spec, press_enter),
+                    surface::SelectedPageOperation::TypeText(&spec, press_enter, dialog.clone()),
                 )
                 .await
             }
@@ -144,7 +148,7 @@ pub async fn type_into<L: InstanceLauncher>(
                     timeout_ms,
                 };
                 registry
-                    .type_into(&id, &spec)
+                    .type_into_with_dialog(&id, &spec, dialog.clone())
                     .await
                     .map_err(|error| error.0)
             }
@@ -154,7 +158,7 @@ pub async fn type_into<L: InstanceLauncher>(
                     text: text.clone(),
                 };
                 registry
-                    .type_text_with_enter(&id, &spec, press_enter, timeout_ms)
+                    .type_text_with_enter_dialog(&id, &spec, press_enter, timeout_ms, dialog)
                     .await
                     .map_err(|error| error.0)
             }

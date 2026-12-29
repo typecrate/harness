@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<!-- Interaction surface + navigation + deliberate loopback link (D6, D7).
+     The loopback link must stay: nothing listens on 8099, the ADDRESS GATE refusing it is the test. -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Probe One</title>
+<style>
+  body { font-family: sans-serif; margin: 20px; }
+  .box { padding: 12px; margin: 8px 0; border: 1px solid #999; }
+  input, select, textarea { font-size: 16px; padding: 6px; }
+  #tall { height: 2400px; background: linear-gradient(#eef, #e9e9ff); }
+  label { display: block; margin-top: 10px; }
+</style>
+</head>
+<body>
+<h1 id="hdr">Probe One</h1>
+<div class="box" id="status">status: idle</div>
+
+<label>Text input <input id="name" type="text" placeholder="type here"></label>
+<label>Password <input id="pw" type="password"></label>
+<label>Checkbox <input id="chk" type="checkbox"></label>
+<label>Radio A <input id="r1" type="radio" name="r" value="a"></label>
+<label>Radio B <input id="r2" type="radio" name="r" value="b"></label>
+<label>Select
+  <select id="sel"><option value="">--</option><option value="x">X</option><option value="y">Y</option></select>
+</label>
+<label>Textarea <textarea id="ta" rows="3"></textarea></label>
+<label>Number <input id="num" type="number"></label>
+
+<button id="btn" onclick="document.getElementById('status').textContent='status: clicked ' + (window.n=(window.n||0)+1)">Click me</button>
+<button id="dbl" ondblclick="document.getElementById('status').textContent='status: double clicked'">Double click me</button>
+<button oncontextmenu="document.getElementById('status').textContent='status: right clicked';return false">Right click me</button>
+<button id="focusbtn">Focus me then type</button>
+
+<div class="box" id="keys">keys: none</div>
+<script>
+document.getElementById('name').addEventListener('keydown', function (e) {
+  var k = document.getElementById('keys');
+  k.textContent = 'keys: ' + (k.textContent.slice(6)) + '[' + e.key + ']';
+});
+document.getElementById('focusbtn').addEventListener('focus', function () {
+  document.getElementById('status').textContent = 'status: focus event fired';
+});
+document.addEventListener('keydown', function (e) {
+  // S3: unreachable today - there is no way to send Escape.
+  if (e.key === 'Escape') document.getElementById('status').textContent = 'status: escape seen';
+});
+</script>
+
+<a id="link2" href="page2.html">link to page 2</a><br>
+<a id="priv" href="http://127.0.0.1:8099/secret">link to loopback (should be blocked)</a><br>
+<a href="javascript:void(0)" onclick="document.getElementById('status').textContent='status: javascript href ran'">javascript link</a>
+
+<div class="box" id="scrolled">scroller marker</div>
+<script>
+window.addEventListener('scroll', function () {
+  document.getElementById('scrolled').textContent = 'scrolled to ' + Math.round(window.scrollY);
+});
+</script>
+<div id="tall">TALL REGION 2400px - if you can read this line, fullPage capture worked</div>
+</body>
+</html>

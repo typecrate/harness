@@ -627,7 +627,9 @@ async fn cap_pruned_soft_delete_keeps_the_roster_hidden_after_restart() {
         .thread_delete(&id, "", &retired, None)
         .expect("the host can soft-delete the terminal conversation");
     assert_eq!(deleted["removedThreadIds"], json!([retired.clone()]));
-    first.save(&first.lock()).expect("the soft delete is durable");
+    first
+        .save(&first.lock())
+        .expect("the soft delete is durable");
 
     // Seed 256 live rows directly so the route's live-row ceiling cannot stop the fixture. The
     // ordinary durable writer still runs cap_retired_thread_records over all 257 live-map rows.
@@ -650,7 +652,9 @@ async fn cap_pruned_soft_delete_keeps_the_roster_hidden_after_restart() {
         assert_eq!(state.threads.len(), 257);
 
         let document = state.durable_record();
-        let rows = document.core["threads"].as_array().expect("the capped roster");
+        let rows = document.core["threads"]
+            .as_array()
+            .expect("the capped roster");
         assert_eq!(rows.len(), 256, "the excess inactive row is pruned");
         assert!(
             rows.iter()
@@ -659,7 +663,9 @@ async fn cap_pruned_soft_delete_keeps_the_roster_hidden_after_restart() {
         );
         surviving
     };
-    first.save(&first.lock()).expect("the capped document is durable");
+    first
+        .save(&first.lock())
+        .expect("the capped document is durable");
 
     let persisted = persistence::read_harness_database(&fixture.directory)
         .expect("the database reads")
@@ -684,11 +690,8 @@ async fn cap_pruned_soft_delete_keeps_the_roster_hidden_after_restart() {
         "the durable document carries the deletion after its row was pruned"
     );
     assert!(
-        record
-            .turns
-            .iter()
-            .any(|turn| turn.id == receipt.turn_id
-                && turn.thread_id.as_deref() == Some(retired.as_str())),
+        record.turns.iter().any(|turn| turn.id == receipt.turn_id
+            && turn.thread_id.as_deref() == Some(retired.as_str())),
         "pruning the row does not hard-delete its identified turn"
     );
 

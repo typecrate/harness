@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<!-- Same-origin frame for D3. The assertion is this frame's OWN #fstat text changing. -->
+<html>
+<head><meta charset="utf-8"><title>Frame</title></head>
+<body style="font-family:sans-serif;margin:8px">
+<div id="fstat">frame: idle</div>
+<button id="fbtn" onclick="document.getElementById('fstat').textContent='frame: button clicked'; frameMark('frame-button-clicked')">Click me inside iframe</button>
+<input id="ffield" aria-label="frame input" oninput="frameMark('frame-typed-' + this.value)">
+<script>
+  // Markers live in the parent document so the Rust live test can observe frame effects
+  // through the existing top-level settle seam without adding a DOM-eval trait method.
+  function frameMark(id) {
+    const marker = parent.document.createElement('div');
+    marker.hidden = true;
+    marker.id = id;
+    marker.textContent = id;
+    parent.document.body.appendChild(marker);
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<!-- D1 repro: four buttons at increasing document-y against an 800x600 viewport.
+     Each appends to #log, which sits at the top so a fullPage capture reads the whole run.
+     Click markers let the ignored Rust live test observe effects without a DOM-eval seam. -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Depth</title>
+<style>
+  body { font-family: sans-serif; margin: 0; }
+  button { display: block; margin: 0 auto; width: 260px; height: 40px; }
+  .d { border-bottom: 1px solid #ddd; }
+  #log { padding: 8px; background: #fff; border-bottom: 2px solid #888; font-size: 15px; }
+</style>
+</head>
+<body>
+<div id="log">log: (empty)</div>
+<div class="d" style="height:100px"></div>
+<button id="at150" onclick="st('A~150', 'at150')">A at ~150px (in view)</button>
+<div class="d" style="height:500px"></div>
+<button id="at700" onclick="st('B~700', 'at700')">B at ~700px (just below fold)</button>
+<div class="d" style="height:500px"></div>
+<button id="at1250" onclick="st('C~1250', 'at1250')">C at ~1250px</button>
+<div class="d" style="height:1800px"></div>
+<button id="at3100" onclick="st('D~3100', 'at3100')">D at ~3100px</button>
+<div class="d" style="height:1200px"></div>
+<input id="deep-input" aria-label="below fold input"
+  oninput="mark('deep-input'); markValue(this.value); if (this.value.length === 2) { document.getElementById('deep-other').focus({ preventScroll: true }); }"
+  onkeydown="if (event.key === 'Enter') { mark('enter', window.scrollY === window.depthTypeY ? 'same-y' : 'moved-y'); } else if (window.depthTypeY === undefined) { window.depthTypeY = window.scrollY; }">
+<input id="deep-other" aria-label="focus moved by the second keystroke">
+<script>
+  var hits = [];
+  function mark(id, state) {
+    const marker = document.createElement('div');
+    marker.hidden = true;
+    marker.id = 'clicked-' + id + '-' + (state || (window.scrollY > 0 ? 'scrolled' : 'unscrolled'));
+    document.body.appendChild(marker);
+  }
+  function markValue(value) {
+    const marker = document.createElement('div');
+    marker.hidden = true;
+    marker.id = 'typed-' + value;
+    document.body.appendChild(marker);
+  }
+  function st(n, id) {
+    hits.push(n + '@y=' + Math.round(window.scrollY));
+    document.getElementById('log').textContent = 'log: ' + hits.join(' | ');
+    mark(id);
+  }
+</script>
+</body>
+</html>

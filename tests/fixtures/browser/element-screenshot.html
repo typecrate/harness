@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    html, body { margin: 0; padding: 0; background: #ffffff; }
+    #on-screen { position: absolute; left: 20px; top: 20px; width: 320px; height: 180px; background: #ff0000; }
+    #offscreen { position: absolute; left: 40px; top: 1200px; width: 240px; height: 120px; background: #00ff00; }
+    #frame { position: absolute; left: 70px; top: 1450px; width: 420px; height: 300px; border: 0; padding: 0; }
+    #oversize { position: absolute; left: 0; top: 1800px; width: 4097px; height: 20px; background: #0000ff; }
+    #zero { display: none; width: 100px; height: 100px; }
+    #zero-width { width: 0; height: 100px; }
+    .ambiguous { position: absolute; width: 10px; height: 10px; }
+    #cross { position: absolute; left: 0; top: 0; width: 10px; height: 10px; }
+  </style>
+</head>
+<body>
+  <div id="on-screen"></div>
+  <div id="offscreen"></div>
+  <iframe id="frame" srcdoc="<!doctype html><html><body style='margin:0;background:#0000ff'><div id='inner' style='position:absolute;left:10px;top:15px;width:120px;height:80px;background:#ff00ff'></div></body></html>"></iframe>
+  <iframe id="outer" style="position:absolute;left:500px;top:1450px;width:500px;height:350px;border:0" srcdoc='<!doctype html><html><body style="margin:0"><iframe id="inner" style="position:absolute;left:20px;top:30px;width:300px;height:200px;border:0"></iframe><script>const inner=document.getElementById("inner");inner.contentDocument.write("<!doctype html><html><body style=\"margin:0\"><div id=\"target\" style=\"position:absolute;left:7px;top:11px;width:90px;height:60px;background:#00ffff\"></div></body></html>");inner.contentDocument.close();</script></body></html>'></iframe>
+  <div id="oversize"></div>
+  <div id="zero"></div>
+  <div id="zero-width"></div>
+  <div class="ambiguous" style="left:0;top:0"></div>
+  <div class="ambiguous" style="left:20px;top:0"></div>
+  <iframe id="cross" src="https://example.com/cross.html"></iframe>
+</body>
+</html>

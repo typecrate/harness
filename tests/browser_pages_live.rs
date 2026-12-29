@@ -12,7 +12,7 @@ use typecrate_harness::tools::browser::chromium::ChromiumInstanceLauncher;
 use typecrate_harness::tools::browser::gate::GatePosture;
 use typecrate_harness::tools::browser::instances::{BrowserRegistry, InstanceRequest};
 use typecrate_harness::tools::browser::snapshot::{SnapshotMode, SnapshotSpec};
-use typecrate_harness::tools::browser::{InstanceHandle, PopupOpened, PopupPosture};
+use typecrate_harness::tools::browser::{InstanceHandle, PageSource, PopupOpened, PopupPosture};
 use typecrate_harness::tools::ssrf::Resolver;
 
 fn options() -> Option<BrowserOptions> {
@@ -53,7 +53,7 @@ fn options() -> Option<BrowserOptions> {
 fn fixture(name: &str) -> PathBuf {
     std::fs::canonicalize(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../tasks/fixtures/browser")
+            .join("tests/fixtures/browser")
             .join(name),
     )
     .expect("browser page fixture")
@@ -301,4 +301,116 @@ async fn default_popup_still_closes_and_history_resize_stay_live() {
     }
     assert!(geometry.contains("700x500@2"));
     assert!(geometry.contains("mobile"));
+}
+
+#[tokio::test]
+#[ignore = "requires Chromium; opt in with HARNESS_LIVE_BROWSER=1"]
+async fn popup_manager_survives_initial_page_kill_keep() {
+    let Some(options) = options() else { return };
+    let (base, server) = serve_fixtures().await;
+    let registry = start_url(
+        options,
+        format!("{base}/pages-start.html"),
+        PopupPosture::Keep,
+    )
+    .await;
+    for _ in 0..50 {
+        if registry.pages("browser-1").await.expect("pages").len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    registry
+        .kill_page("browser-1", "page-1")
+        .await
+        .expect("kill initial page");
+
+    registry
+        .navigate_page(
+            "browser-1",
+            "page-2",
+            InstanceRequest {
+                url: Some(format!("{base}/pages-start.html")),
+                timeout_ms: 10_000,
+                ..InstanceRequest::default()
+            },
+        )
+        .await
+        .expect("popup from surviving page");
+    for _ in 0..50 {
+        if registry
+            .popup_opened("browser-1")
+            .await
+            .expect("opened")
+            .len()
+            == 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(registry.pages("browser-1").await.expect("pages").len(), 2);
+    let opened = registry.popup_opened("browser-1").await.expect("opened");
+    assert_eq!(
+        opened.len(),
+        1,
+        "manager stopped with initial page: {opened:?}"
+    );
+    assert!(opened[0].url.ends_with("pages-popup.html"));
+    assert_ne!(opened[0].page_id, "page-2");
+    registry.dispose().await;
+    assert!(registry.list().await.is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires Chromium; opt in with HARNESS_LIVE_BROWSER=1"]
+async fn popup_manager_survives_initial_page_kill_close() {
+    let Some(options) = options() else { return };
+    let (base, server) = serve_fixtures().await;
+    let registry = start_url(
+        options,
+        format!("{base}/pages-start.html"),
+        PopupPosture::Close,
+    )
+    .await;
+    registry
+        .open_page(
+            "browser-1",
+            PageSource::Html {
+                html: String::new(),
+                base_url: None,
+            },
+            5_000,
+        )
+        .await
+        .expect("surviving second page");
+    registry
+        .kill_page("browser-1", "page-1")
+        .await
+        .expect("kill initial page");
+
+    let report = registry
+        .navigate_page(
+            "browser-1",
+            "page-2",
+            InstanceRequest {
+                url: Some(format!("{base}/pages-start.html")),
+                timeout_ms: 10_000,
+                ..InstanceRequest::default()
+            },
+        )
+        .await
+        .expect("close popup from surviving page");
+    assert!(
+        report
+            .popup_closed
+            .iter()
+            .any(|url| url.ends_with("pages-popup.html")),
+        "manager stopped with initial page: {report:?}"
+    );
+    assert_eq!(registry.pages("browser-1").await.expect("pages").len(), 1);
+    registry.dispose().await;
+    assert!(registry.list().await.is_empty());
+    server.abort();
 }
