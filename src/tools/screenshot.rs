@@ -102,7 +102,7 @@ const SELECTOR_FULL_PAGE_CONFLICT: &str = "screenshot \"selector\" and \"fullPag
 const SELECTOR_GRAMMAR: &str =
     "screenshot \"selector\" must contain non-empty, balanced CSS segments separated by \">>\".";
 const SELECTOR_EMPTY: &str = "screenshot \"waitForSelector\" must be a non-empty CSS selector.";
-const BROWSER_ID_SHAPE: &str = "screenshot \"browserId\" must be an instance id the browser tool reported, like \"browser-1\".";
+const BROWSER_ID_SHAPE: &str = "screenshot \"browserId\" must be an instance id the browser tool reported, like \"browser-<uuid>\".";
 const VIEWPORT_WITH_INSTANCE: &str = "screenshot \"viewport\" is not accepted with \"browserId\"; the instance keeps the viewport `browser` action \"start\" opened it with.";
 const LOAD_ARGS_WITH_INSTANCE: &str = "screenshot \"waitUntil\" and \"colorScheme\" describe a page being loaded and are not accepted with \"browserId\"; the instance is already on its page.";
 const PAGE_WITH_ONE_SHOT: &str = "screenshot \"page\" is only accepted with \"browserId\"; a one-shot render has no live page id.";
@@ -894,14 +894,10 @@ fn read_element_selector(value: Option<&Value>) -> Result<Option<String>, String
     Ok(Some(selector))
 }
 
-// The `browser-N` id grammar (TS `BROWSER_ID_EXPRESSION`): the prefix plus at least one
-// digit, nothing else.
+// Keep screenshot's duplicate validation on the same prefix-aware UUID/legacy grammar as the
+// surface router and browser door; `page-N` parsing is intentionally separate.
 fn is_browser_id(value: &str) -> bool {
-    let Some(rest) = value.strip_prefix("browser-") else {
-        return false;
-    };
-
-    !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
+    crate::tools::surface::is_browser_id(value)
 }
 
 // ---------------------------------------------------------------------------

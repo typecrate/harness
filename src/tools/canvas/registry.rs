@@ -1,11 +1,11 @@
-//! The canvas instance registry (TS `canvas/instances.ts`, the whole file): the `canvas-N`
-//! id counter, the cap, the retained scenes, the per-entry queue, the batch validation,
+//! The canvas instance registry (TS `canvas/instances.ts`, the whole file): UUID v4 ids,
+//! the cap, the retained scenes, the per-entry queue, the batch validation,
 //! and the render path `userView` runs through the renderer seam.
 //!
 //! WHY PER-HARNESS (PER SESSION HERE)
 //! ----------------------------------
 //! The browser family's doctrine, copied on purpose: an instance belongs to the harness
-//! that minted it. Two harnesses in one process each count from `canvas-1`, and one
+//! that minted it. Two harnesses in one process mint independent UUIDs, and one
 //! harness's `dispose()` drops exactly ITS scenes. A canvas is data, so there is no
 //! external resource to close and no process-wide door — dropping the scenes IS the
 //! teardown. This crate serves every conversation through one store, so the per-harness
@@ -33,7 +33,7 @@
 //! `text` op may carry, which colors are legal, the path charset, the coordinate bounds)
 //! are body rules so each refusal can name `ops[i].<field>`, the op type and the fix. The
 //! schema's `pattern` on an id is not enforced at all by the runtime door, so the shape of
-//! `canvas-N` is re-checked here too.
+//! the `canvas-<uuid>`/legacy `canvas-N` grammar is re-checked here too.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::BrowserOptions;
+use crate::tools::InstanceOwner;
 use crate::tools::browser::{CaptureSpec, CapturedImage, EngineError};
 use crate::tools::canvas::render::{
     CanvasRenderError, CanvasRenderRequest, CanvasRenderSession, CanvasRenderer,
@@ -139,13 +140,10 @@ fn detail_of(detail: &str) -> String {
 }
 
 /// The one place an id is checked, so every op reports the same two shapes of mistake:
-/// a value that is not a `canvas-N` at all, and one this harness never issued.
+/// a value that is not a `canvas-<uuid>` (or legacy `canvas-N`) at all, and one this harness
+/// never issued. Prefix-aware parsing is required because the UUID suffix has hyphens.
 fn is_canvas_id(id: &str) -> bool {
-    let Some(rest) = id.strip_prefix("canvas-") else {
-        return false;
-    };
-
-    !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
+    crate::ids::is_instance_id(id, "canvas-")
 }
 
 /// `capitalize` for the dimension lever sentence (`maxWidth`/`maxHeight`).
@@ -306,6 +304,8 @@ struct Entry {
     id: String,
     scene: Mutex<CanvasScene>,
     started_at: u64,
+    /// Original creator metadata; later draw/clear/render calls never replace it.
+    owner: InstanceOwner,
     queue: tokio::sync::Mutex<()>,
     dead: AtomicBool,
 }
@@ -378,6 +378,8 @@ pub struct CanvasSummary {
     pub ops: usize,
     /// Millis since the Unix epoch when the canvas started.
     pub started_at: u64,
+    /// Original creator metadata for the host inventory API; omitted from model receipts.
+    pub owner: InstanceOwner,
 }
 
 /// What `clear` answers.
@@ -465,6 +467,8 @@ pub struct CanvasRegistry {
     renderer: Mutex<Option<Arc<dyn CanvasRenderer>>>,
     /// The launch posture the default renderer builds its engine from.
     posture: BrowserOptions,
+    /// Hidden deterministic fixture mode; production registries always mint UUID ids.
+    legacy_ids: bool,
     state: Mutex<State>,
 }
 
@@ -477,10 +481,32 @@ impl CanvasRegistry {
         renderer: Option<Arc<dyn CanvasRenderer>>,
         posture: BrowserOptions,
     ) -> Self {
+        Self::new_mode(bounds, renderer, posture, false)
+    }
+
+    /// Deterministic numeric-id fixture for legacy transcript tests. Production host maps use
+    /// [`new`](Self::new), which emits only UUID v4 ids.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_legacy(
+        bounds: CanvasBounds,
+        renderer: Option<Arc<dyn CanvasRenderer>>,
+        posture: BrowserOptions,
+    ) -> Self {
+        Self::new_mode(bounds, renderer, posture, true)
+    }
+
+    fn new_mode(
+        bounds: CanvasBounds,
+        renderer: Option<Arc<dyn CanvasRenderer>>,
+        posture: BrowserOptions,
+        legacy_ids: bool,
+    ) -> Self {
         Self {
             bounds,
             renderer: Mutex::new(renderer),
             posture,
+            legacy_ids,
             state: Mutex::new(State {
                 entries: Vec::new(),
                 issued: 0,
@@ -509,7 +535,7 @@ impl CanvasRegistry {
 
         let Some(text) = id.as_str().filter(|text| is_canvas_id(text)) else {
             return Err(format!(
-                "canvas \"id\" must look like \"canvas-1\"; got {}; action \"start\" opens one, action \"list\" reports the live ids.",
+                "canvas \"id\" must look like \"canvas-<uuid>\"; got {}; action \"start\" opens one, action \"list\" reports the live ids.",
                 quoted(id)
             ));
         };
@@ -634,6 +660,16 @@ impl CanvasRegistry {
     ///
     /// The disposed sentence, the cap sentence, or a dimension/background refusal.
     pub fn start(&self, input: CanvasStartInput) -> Result<CanvasStartResult, String> {
+        self.start_owned(input, InstanceOwner::default())
+    }
+
+    /// Start with the creating tool call's ownership. The original `start` form remains the
+    /// unowned library/manual posture and is used by existing direct registry tests.
+    pub fn start_owned(
+        &self,
+        input: CanvasStartInput,
+        owner: InstanceOwner,
+    ) -> Result<CanvasStartResult, String> {
         let mut state = self.state.lock().expect("canvas registry state");
 
         if state.disposed {
@@ -665,20 +701,21 @@ impl CanvasRegistry {
             Some(value) => normalize_background(value).ok_or_else(|| background_sentence(value))?,
         };
 
-        // Monotonic for the life of THIS harness: a killed `canvas-2` means the next
-        // start is `canvas-3`, so a stale id in the agent's own transcript can never
-        // point at a different scene. The counter is per-harness AND in-memory, so a
-        // RESTORED harness re-mints `canvas-1` — which is fine, because a restored
-        // harness also has an empty map.
-        state.issued += 1;
-
-        let id = format!("canvas-{}", state.issued);
+        // UUID v4 prevents collisions across sessions and after registry restoration. The numeric
+        // counter is used only by the hidden legacy fixture constructor.
+        let id = if self.legacy_ids {
+            state.issued += 1;
+            format!("canvas-{}", state.issued)
+        } else {
+            format!("canvas-{}", crate::ids::new_id())
+        };
         let scene = CanvasScene::new(width, height, background.clone());
 
         state.entries.push(Arc::new(Entry {
             id: id.clone(),
             scene: Mutex::new(scene),
             started_at: now_ms(),
+            owner,
             queue: tokio::sync::Mutex::new(()),
             dead: AtomicBool::new(false),
         }));
@@ -717,6 +754,7 @@ impl CanvasRegistry {
                     revision: scene.revision,
                     ops: scene.ops.len(),
                     started_at: entry.started_at,
+                    owner: entry.owner.clone(),
                 }
             })
             .collect()
@@ -793,6 +831,30 @@ impl CanvasRegistry {
 
             ids
         })
+    }
+
+    /// Dispose only scenes created by the supplied thread ids. Each selected entry drains its
+    /// own queue through [`kill_entry`], preserving render/kill ordering; unowned and other
+    /// threads' scenes remain live.
+    pub async fn dispose_thread_ids(
+        &self,
+        thread_ids: &std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        let snapshot: Vec<Arc<Entry>> = self
+            .state
+            .lock()
+            .expect("canvas registry state")
+            .entries
+            .iter()
+            .filter(|entry| entry.owner.belongs_to(thread_ids))
+            .cloned()
+            .collect();
+
+        let ids: Vec<String> = snapshot.iter().map(|entry| entry.id.clone()).collect();
+
+        join_all(snapshot.iter().map(|entry| self.kill_entry(entry))).await;
+
+        ids
     }
 
     /// `dispose`: idempotent and total, NEVER throws. A canvas is data, so there is

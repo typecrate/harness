@@ -34,7 +34,7 @@ impl RealHost {
     fn new(options: BrowserOptions) -> Self {
         let engine = Arc::new(ChromiumEngine::new(options.clone()));
         let launcher = Arc::new(ChromiumInstanceLauncher::new(options));
-        let registry = BrowserRegistry::new(
+        let registry = BrowserRegistry::new_legacy(
             launcher,
             GatePosture {
                 allow_private_hosts: false,

@@ -50,7 +50,7 @@ fn offline_posture() -> GatePosture {
 
 fn stub_registry() -> (Arc<StubLauncher>, BrowserRegistry<StubLauncher>) {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = BrowserRegistry::new(Arc::clone(&launcher), offline_posture(), 4);
+    let registry = BrowserRegistry::new_legacy(Arc::clone(&launcher), offline_posture(), 4);
     (launcher, registry)
 }
 
@@ -116,7 +116,7 @@ impl Drop for Fixture {
 }
 
 fn stub_map_with(launcher: Arc<StubLauncher>) -> Arc<BrowserHostMap> {
-    Arc::new(BrowserHostMap::with_seams(
+    Arc::new(BrowserHostMap::with_seams_legacy(
         Arc::new(StubEngine::new(None, None, true)),
         HostLauncher::stub(launcher),
         offline_posture(),
@@ -1028,7 +1028,7 @@ async fn r9_new_doors_preserve_surface_and_unknown_id_errors() {
     .expect_err("missing id");
     assert_eq!(
         error,
-        "userPress \"browserId\" needs an instance id like \"browser-1\"; the browser tool's action \"list\" reports the live ids."
+        "userPress \"browserId\" needs an instance id like \"browser-<uuid>\"; the browser tool's action \"list\" reports the live ids."
     );
     let error = user_press::press(
         &registry,

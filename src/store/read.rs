@@ -133,7 +133,9 @@ impl SessionState {
         self.thread_order
             .iter()
             .filter_map(|id| self.threads.get(id))
-            .filter(|thread| thread.origin == "host")
+            // Retired rows remain durable for identified reads, but they no longer occupy a live
+            // host-roster slot. Session thread_count uses this same live collection as the roster.
+            .filter(|thread| thread.origin == "host" && thread.inactive != Some(true))
             .collect()
     }
 
@@ -506,6 +508,14 @@ pub(crate) fn inactive_thread_ids_of(state: &SessionState) -> Option<Vec<String>
                 .iter()
                 .filter_map(Value::as_str)
                 .filter(|id| !id.is_empty())
+                // ROW-FIRST REVIVAL: a live row overrides a stale durable ledger entry. Orphan
+                // ids have no row and remain represented; inactive rows are added below as well.
+                .filter(|id| {
+                    state
+                        .threads
+                        .get(*id)
+                        .is_none_or(|thread| thread.inactive == Some(true))
+                })
                 .map(str::to_owned),
         );
     }
@@ -597,7 +607,11 @@ pub fn session_definition_of(
     let live_revision = hub.revision("definition", Some(&definition.name));
     let session_revision = hub.revision("definition", Some(&state.record.id));
 
-    let card = crate::read::harness_card_of_revision(&definition, session_revision);
+    let card = crate::read::harness_card_of_revision_with_required(
+        &definition,
+        session_revision,
+        registry.is_required(&definition.name),
+    );
 
     // `instruction_summary` is emitted only when the frozen copy declares overrides
     // (`:1247`), and its `chars` is the length of the text the NEXT session on this definition runs

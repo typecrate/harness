@@ -36,7 +36,11 @@ fn posture() -> GatePosture {
 
 fn stub_registry() -> (Arc<StubLauncher>, Arc<BrowserRegistry<StubLauncher>>) {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = Arc::new(BrowserRegistry::new(Arc::clone(&launcher), posture(), 4));
+    let registry = Arc::new(BrowserRegistry::new_legacy(
+        Arc::clone(&launcher),
+        posture(),
+        4,
+    ));
     (launcher, registry)
 }
 
@@ -567,7 +571,7 @@ async fn custom_registry(
         log: Arc::clone(&log),
         mode,
     });
-    let registry = Arc::new(BrowserRegistry::new(launcher, posture(), 4));
+    let registry = Arc::new(BrowserRegistry::new_legacy(launcher, posture(), 4));
     registry
         .start(InstanceRequest::default())
         .await

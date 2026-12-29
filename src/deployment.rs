@@ -24,6 +24,8 @@
 //! `chat` is added to the effective required set automatically. Tombstones are trimmed and de-duplicated in input order,
 //! required names are removed from the tombstone list, and required descriptors survive restoration.
 //! `include_shipped:false` does not remove custom descriptors, including required custom ones.
+//! A durable deletion tombstone suppresses an ordinary custom manifest descriptor as well as a
+//! shipped one; an explicit registry recreate clears that tombstone and is the re-supply path.
 //!
 //! # Unknown fields and executable behavior
 //!
@@ -470,7 +472,8 @@ impl NativeDeploymentManifest {
     /// Compose presets and tombstones without starting a provider or listener.
     ///
     /// `deleted_builtins` uses A2 durable-registry semantics. Required names are never tombstoned;
-    /// custom descriptors remain eligible even when their name appears in an ordinary tombstone.
+    /// ordinary custom descriptors are suppressed by their tombstone too, so deletion wins over
+    /// manifest re-supply until an explicit recreate clears it.
     pub fn compose(
         &self,
         deleted_builtins: &[String],
@@ -510,6 +513,12 @@ pub struct NativeDeployment {
     pub required_presets: Vec<String>,
     /// Normalized durable tombstones after required-name filtering.
     pub deleted_builtins: Vec<String>,
+    /// Names supplied as ordinary (non-native-builtin) manifest descriptors.
+    ///
+    /// This origin list is compositional metadata, not a durable record field. It lets the host
+    /// registry distinguish a manifest card from an unrelated user-created saved row when it
+    /// decides which deletions need a restart tombstone.
+    pub manifest_custom: Vec<String>,
 }
 
 impl NativeDeployment {
@@ -607,18 +616,21 @@ impl NativeDeployment {
             })?;
         self.require_not_deleted(name)?;
         let removed = self.presets.remove(position);
-        if removed.descriptor.builtin
-            && !self.deleted_builtins.iter().any(|deleted| deleted == name)
-        {
+        let manifest_supplied = removed.descriptor.builtin || !removed.native_builtin;
+        if manifest_supplied && !self.deleted_builtins.iter().any(|deleted| deleted == name) {
             self.deleted_builtins.push(name.to_string());
         }
-        let tombstoned = removed.descriptor.builtin
-            && self.deleted_builtins.iter().any(|deleted| deleted == name);
+        let tombstoned =
+            manifest_supplied && self.deleted_builtins.iter().any(|deleted| deleted == name);
         Ok(DeleteHarnessResult {
             deleted: true,
             harness_name: name.to_string(),
             tombstoned,
-            restored_by_restart: false,
+            // This composition-only type has no durable root to commit its tombstone. Every
+            // re-seedable descriptor would return on a fresh no-tombstone composition unless the
+            // host persists `deleted_builtins`; the full registry route supplies that durable-root
+            // context and computes the final receipt after its save.
+            restored_by_restart: tombstoned,
         })
     }
 }
@@ -1626,9 +1638,17 @@ fn compose_manifest(
     deleted_builtins: &[String],
 ) -> Result<NativeDeployment, NativeDeploymentError> {
     let required = manifest.required_presets.clone();
-    let mut deleted = normalize_names(deleted_builtins)
+    let deleted = normalize_names(deleted_builtins)
         .into_iter()
         .filter(|name| !required.iter().any(|required| required == name))
+        .collect::<Vec<String>>();
+    // Keep origin metadata even for descriptors suppressed by a tombstone. The registry uses it
+    // after a restart to recognize the same manifest cards when an explicit recreate is requested.
+    let manifest_custom = manifest
+        .presets
+        .iter()
+        .filter(|preset| !preset.native_builtin)
+        .map(|preset| preset.descriptor.name.clone())
         .collect::<Vec<String>>();
     let shipped = presets::shipped_presets();
     let mut entries: Vec<NativePreset> = Vec::new();
@@ -1684,13 +1704,14 @@ fn compose_manifest(
             insert_or_replace(&mut entries, placeholder)?;
             continue;
         }
-        if preset.descriptor.builtin && deleted.contains(name) && !required_preset {
+        if (preset.descriptor.builtin || !preset.native_builtin)
+            && deleted.contains(name)
+            && !required_preset
+        {
+            // DELETE wins over manifest re-supply. A custom descriptor is not a saved-row update:
+            // its tombstone is the durable operator decision and must survive composition. An
+            // explicit POST /harnesses recreate clears that tombstone in HarnessRegistry::create.
             continue;
-        }
-        // A saved custom row re-creates a tombstoned name and clears its stale tombstone (A2
-        // create semantics). Native builtin placeholders above deliberately do not do this.
-        if !preset.descriptor.builtin {
-            deleted.retain(|deleted_name| deleted_name != name);
         }
         insert_or_replace(&mut entries, preset.clone())?;
     }
@@ -1710,5 +1731,6 @@ fn compose_manifest(
         plugins: manifest.plugins.clone(),
         required_presets: required,
         deleted_builtins: deleted,
+        manifest_custom,
     })
 }

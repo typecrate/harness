@@ -70,8 +70,8 @@ use typecrate_harness::tools::surface::{
     surface_capabilities, surface_kind_name,
 };
 use typecrate_harness::tools::{
-    CANVAS_ENABLED_HINT, CANVAS_UNCONFIGURED_HINT, CANVAS_VIEW_UNCONFIGURED_HINT, Options,
-    Registration, ToolRegistry, availability_of, catalogue, missing_capability_hint,
+    CANVAS_ENABLED_HINT, CANVAS_UNCONFIGURED_HINT, CANVAS_VIEW_UNCONFIGURED_HINT, InstanceOwner,
+    Options, Registration, ToolRegistry, availability_of, catalogue, missing_capability_hint,
     registration_of,
 };
 
@@ -121,7 +121,7 @@ fn registry_with_seams(
     renderer: Option<Arc<dyn CanvasRenderer>>,
     bounds: CanvasBounds,
 ) -> Arc<CanvasRegistry> {
-    Arc::new(CanvasRegistry::new(
+    Arc::new(CanvasRegistry::new_legacy(
         bounds,
         renderer,
         canvas_options().browser_options(),
@@ -1201,23 +1201,37 @@ fn the_text_geometry_estimates_the_advance_and_the_anchor_places_it() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_ids_mint_monotonically_and_are_never_reused() {
-    let registry = registry_with(None);
+async fn the_ids_are_uuid_v4_and_are_never_reused() {
+    let options = canvas_options();
+    let registry = Arc::new(CanvasRegistry::new(
+        bounds(),
+        None,
+        options.browser_options(),
+    ));
 
-    assert_eq!(default_start(&registry).id, "canvas-1");
-    assert_eq!(default_start(&registry).id, "canvas-2");
+    let first = default_start(&registry);
+    let second = default_start(&registry);
+    for id in [&first.id, &second.id] {
+        let suffix = id.strip_prefix("canvas-").expect("the canvas prefix");
+        let parsed = uuid::Uuid::parse_str(suffix).expect("the id suffix is a UUID");
+        assert_eq!(parsed.get_version_num(), 4);
+        assert_eq!(parsed.to_string(), suffix);
+    }
+    assert_ne!(first.id, second.id);
 
-    // A killed id stays gone: the next start is a NEW number, so a stale id in the
+    // A killed id stays gone: the next start is a NEW UUID, so a stale id in the
     // agent's transcript can never point at a different scene.
     assert_eq!(
         registry
-            .kill(&json!("canvas-1"))
+            .kill(&json!(first.id.clone()))
             .await
-            .expect("kill canvas-1"),
-        "canvas-1"
+            .expect("kill the first canvas"),
+        first.id
     );
 
-    assert_eq!(default_start(&registry).id, "canvas-3");
+    let third = default_start(&registry);
+    assert_ne!(third.id, first.id);
+    assert_ne!(third.id, second.id);
 
     let listed: Vec<String> = registry
         .list()
@@ -1225,7 +1239,7 @@ async fn the_ids_mint_monotonically_and_are_never_reused() {
         .map(|summary| summary.id)
         .collect();
 
-    assert_eq!(listed, vec!["canvas-2", "canvas-3"]);
+    assert_eq!(listed, vec![second.id, third.id]);
 }
 
 #[test]
@@ -2044,7 +2058,7 @@ async fn dispose_is_idempotent_and_the_disposed_harness_does_not_respawn() {
 #[test]
 fn the_host_map_mints_per_session_and_disposes_on_delete_only() {
     let options = canvas_options();
-    let hosts = CanvasHostMap::with_seams(
+    let hosts = CanvasHostMap::with_seams_legacy(
         None,
         CanvasBounds::from_options(&options),
         options.browser_options(),
@@ -2262,7 +2276,7 @@ async fn the_canvas_door_reports_list_kill_and_clear() {
         canvas_door(&registry, &json!({"action": "kill", "id": 7}))
             .await
             .expect_err("the numeric id refuses"),
-        "canvas \"id\" must look like \"canvas-1\"; got 7; action \"start\" opens one, action \"list\" reports the live ids."
+        "canvas \"id\" must look like \"canvas-<uuid>\"; got 7; action \"start\" opens one, action \"list\" reports the live ids."
     );
 
     assert_eq!(
@@ -2332,7 +2346,7 @@ async fn user_draw_checks_the_kind_first_and_answers_the_registry_sentences() {
         )
         .await
         .expect_err("the numeric id refuses"),
-        "a surface id must look like \"browser-1\", \"canvas-1\" or \"game-1\"; got 42."
+        "a surface id must look like \"browser-<uuid>\", \"canvas-<uuid>\" or \"game-1\"; got 42."
     );
 
     // The canvas leg: the receipt (text only — the full shape is pinned in the receipt
@@ -2818,11 +2832,11 @@ fn the_router_resolves_the_three_kinds_and_its_own_sentences() {
         router
             .resolve(&json!("canvas_x"))
             .expect_err("canvas_x refuses"),
-        "a surface id must look like \"browser-1\", \"canvas-1\" or \"game-1\"; got \"canvas_x\"."
+        "a surface id must look like \"browser-<uuid>\", \"canvas-<uuid>\" or \"game-1\"; got \"canvas_x\"."
     );
     assert_eq!(
         router.resolve(&json!(null)).expect_err("null refuses"),
-        "a surface id must look like \"browser-1\", \"canvas-1\" or \"game-1\"; got null."
+        "a surface id must look like \"browser-<uuid>\", \"canvas-<uuid>\" or \"game-1\"; got null."
     );
 
     // The UNCONFIGURED verdict: no canvas registered.
@@ -3218,7 +3232,7 @@ async fn the_dispatch_refuses_with_the_one_string_when_absent() {
 async fn the_dispatch_runs_the_family_over_the_stub_seam() {
     let renderer = ScriptedRenderer::new(Script::Image);
     let options = canvas_options();
-    let hosts = Arc::new(CanvasHostMap::with_seams(
+    let hosts = Arc::new(CanvasHostMap::with_seams_legacy(
         Some(renderer.clone()),
         CanvasBounds::from_options(&options),
         options.browser_options(),
@@ -3401,7 +3415,7 @@ async fn the_store_reset_keeps_scenes_and_the_delete_disposes_them() {
     );
 
     let options = canvas_options();
-    let hosts = Arc::new(CanvasHostMap::with_seams(
+    let hosts = Arc::new(CanvasHostMap::with_seams_legacy(
         None,
         CanvasBounds::from_options(&options),
         options.browser_options(),
@@ -3461,4 +3475,64 @@ async fn the_store_reset_keeps_scenes_and_the_delete_disposes_them() {
     assert_eq!(after_delete.size(), 0, "the delete disposes the scenes");
 
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn uuid_canvas_ids_and_original_owner_survive_later_use() {
+    let options = canvas_options();
+    let registry = Arc::new(CanvasRegistry::new(
+        bounds(),
+        None,
+        options.browser_options(),
+    ));
+    let owner = InstanceOwner {
+        thread_id: "thread-a".to_owned(),
+        call_id: "call-a".to_owned(),
+        run_scope: "run-a".to_owned(),
+    };
+
+    let started = typecrate_harness::tools::canvas::doors::canvas_owned(
+        &registry,
+        &json!({ "action": "start" }),
+        owner.clone(),
+    )
+    .await
+    .expect("the UUID canvas start succeeds");
+    let id = started["id"].as_str().expect("the emitted id").to_owned();
+    let suffix = id.strip_prefix("canvas-").expect("the canvas prefix");
+    let parsed = uuid::Uuid::parse_str(suffix).expect("the id suffix is a UUID");
+    assert_eq!(parsed.get_version_num(), 4);
+    assert_eq!(parsed.to_string(), suffix);
+    assert!(typecrate_harness::tools::surface::is_surface_id(&id));
+    assert!(typecrate_harness::tools::surface::is_surface_id("canvas-1"));
+    assert!(typecrate_harness::tools::surface::is_surface_id("game-1"));
+    assert!(!typecrate_harness::tools::surface::is_surface_id(
+        "game-123e4567-e89b-42d3-a456-426614174000"
+    ));
+
+    typecrate_harness::tools::canvas::doors::canvas_owned(
+        &registry,
+        &json!({ "action": "clear", "id": id }),
+        InstanceOwner {
+            thread_id: "thread-b".to_owned(),
+            call_id: "call-b".to_owned(),
+            run_scope: "run-b".to_owned(),
+        },
+    )
+    .await
+    .expect("a later clear keeps the original entry");
+
+    let summaries = registry.list();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].owner.clone(), owner);
+
+    let manual = Arc::new(CanvasRegistry::new(
+        bounds(),
+        None,
+        options.browser_options(),
+    ));
+    canvas_door(&manual, &json!({ "action": "start" }))
+        .await
+        .expect("the manual canvas start succeeds");
+    assert_eq!(manual.list()[0].owner.clone(), InstanceOwner::default());
 }

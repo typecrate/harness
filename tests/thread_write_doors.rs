@@ -29,7 +29,7 @@ use typecrate_harness::contract::{
     ThreadOrigin, TurnOutcome,
 };
 use typecrate_harness::events::EventHub;
-use typecrate_harness::persistence::{HarnessThreadRecord, SessionTurn};
+use typecrate_harness::persistence::{self, HarnessThreadRecord, SessionTurn};
 use typecrate_harness::plugin::context::PluginRuntime;
 use typecrate_harness::ports::{
     AgentIdentity, AgentRunKind, AgentRunOutcome, AgentRunStart, AgentRunStatus, AgentRuns,
@@ -1908,6 +1908,155 @@ async fn the_branch_cascade_takes_the_fork_with_the_conversation_that_ownes_it()
     assert!(state.branch_record_of("branch-1").is_none());
     assert!(!state.threads.contains_key("branch-1"));
     assert!(state.branch_threads.is_empty());
+}
+
+#[tokio::test]
+async fn rest_delete_retains_branch_rows_as_inactive_audit_records() {
+    let fixture = Fixture::new("rest-delete-branch-retention");
+    let id = fixture.session().await;
+    let owner = fixture.thread(&id, "instruct", ThreadOrigin::Host, None, None);
+    {
+        let mut inner = fixture.store.lock();
+        let state = inner.session_mut(&id).unwrap();
+        seed_branch(state, "branch-1", &owner, "completed");
+        state
+            .threads
+            .get_mut("branch-1")
+            .expect("the branch roster row")
+            .messages = vec![user("branch transcript")];
+    }
+
+    let receipt = fixture
+        .store
+        .delete_thread(&id, &owner)
+        .await
+        .expect("REST soft delete retains the branch audit row");
+    assert_eq!(
+        receipt["releasedThreadIds"],
+        json!([owner.clone(), "branch-1"]),
+        "the owner and retained branch are both released"
+    );
+
+    {
+        let inner = fixture.store.lock();
+        let state = inner.session(&id).unwrap();
+        let branch = state
+            .threads
+            .get("branch-1")
+            .expect("the branch row survives REST deletion");
+        assert_eq!(branch.inactive, Some(true));
+        assert!(branch.inactive_at.is_some());
+        assert_eq!(branch.messages, vec![user("branch transcript")]);
+        assert!(state.branch_record_of("branch-1").is_none());
+        assert!(!state.branch_threads.contains("branch-1"));
+        assert!(!state.thread_order.contains(&owner));
+        assert!(!state.thread_order.contains(&"branch-1".to_owned()));
+        assert!(!state.thread_labels.contains_key(&owner));
+        assert!(!state.thread_labels.contains_key("branch-1"));
+    }
+
+    fixture
+        .store
+        .save(&fixture.store.lock())
+        .expect("the ledger commits");
+    let document = persistence::read_harness_database(&fixture.directory)
+        .expect("the database reads")
+        .expect("the fixture persists");
+    let record = document
+        .sessions
+        .iter()
+        .find(|record| record.id == id)
+        .expect("the session shard");
+    assert_eq!(
+        record.extra.get("inactiveThreads"),
+        Some(&json!(["branch-1", owner])),
+        "the branch and owner ids survive even when their roster rows are filtered"
+    );
+}
+
+#[tokio::test]
+async fn rest_delete_retains_nested_branch_rows_as_inactive_audit_records() {
+    let fixture = Fixture::new("rest-delete-nested-branches");
+    let id = fixture.session().await;
+    let owner = fixture.thread(&id, "instruct", ThreadOrigin::Host, None, None);
+    {
+        let mut inner = fixture.store.lock();
+        let state = inner.session_mut(&id).unwrap();
+        seed_branch(state, "branch-1", &owner, "completed");
+        seed_branch(state, "branch-2", "branch-1", "completed");
+        for branch_id in ["branch-1", "branch-2"] {
+            state
+                .threads
+                .get_mut(branch_id)
+                .expect("the branch roster row")
+                .messages = vec![user("branch transcript")];
+        }
+        state
+            .branch_records
+            .iter_mut()
+            .find(|branch| branch.branch_id == "branch-2")
+            .expect("the nested branch ledger row")
+            .source_branch_id = Some("branch-1".to_owned());
+    }
+
+    let receipt = fixture
+        .store
+        .delete_thread(&id, &owner)
+        .await
+        .expect("the whole nested branch family is retained");
+    assert_eq!(
+        receipt["releasedThreadIds"],
+        json!([owner.clone(), "branch-1", "branch-2"])
+    );
+
+    {
+        let inner = fixture.store.lock();
+        let state = inner.session(&id).unwrap();
+        assert!(state.branch_records.is_empty());
+        assert!(state.branch_threads.is_empty());
+        for branch_id in ["branch-1", "branch-2"] {
+            let branch = state
+                .threads
+                .get(branch_id)
+                .expect("the branch row survives");
+            assert_eq!(branch.inactive, Some(true));
+            assert!(branch.inactive_at.is_some());
+            assert_eq!(branch.messages, vec![user("branch transcript")]);
+            assert!(!state.thread_order.contains(&branch_id.to_owned()));
+            assert!(!state.thread_labels.contains_key(branch_id));
+        }
+        assert!(!state.thread_order.contains(&owner));
+    }
+
+    fixture
+        .store
+        .save(&fixture.store.lock())
+        .expect("the nested branch ledger commits");
+    let document = persistence::read_harness_database(&fixture.directory)
+        .expect("the database reads")
+        .expect("the fixture persists");
+    let record = document
+        .sessions
+        .iter()
+        .find(|record| record.id == id)
+        .expect("the session shard");
+    let persisted_family = record.core["threads"]
+        .as_array()
+        .expect("the durable thread rows")
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .filter(|thread_id| [owner.as_str(), "branch-1", "branch-2"].contains(thread_id))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        persisted_family,
+        vec![owner.as_str(), "branch-1", "branch-2"],
+        "the durable writer retains every inactive branch transcript"
+    );
+    assert_eq!(
+        record.extra.get("inactiveThreads"),
+        Some(&json!(["branch-1", "branch-2", owner])),
+        "the nested branch ids survive in the restart ledger"
+    );
 }
 
 #[tokio::test]

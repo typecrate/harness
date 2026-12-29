@@ -27,6 +27,36 @@ pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// Whether `value` is the canonical lowercase, hyphenated UUID v4 spelling emitted by
+/// [`new_id`]. Parse first so punctuation and hex digits are validated, require the RFC 4122
+/// variant used by the catalogue grammar, then compare the canonical form to reject uppercase,
+/// simple, and non-hyphenated aliases.
+#[must_use]
+pub fn is_uuid_v4(value: &str) -> bool {
+    let Ok(parsed) = uuid::Uuid::parse_str(value) else {
+        return false;
+    };
+
+    parsed.get_version_num() == 4
+        && parsed.get_variant() == uuid::Variant::RFC4122
+        && value == parsed.to_string()
+}
+
+/// The accepted grammar for one browser/canvas surface id. New ids use a UUID v4 suffix;
+/// the numeric suffix remains accepted so stored transcripts and already-open surfaces keep
+/// working after the id-minting change. The prefix is part of the id, never inferred by
+/// splitting at the last hyphen (a UUID contains several hyphens).
+#[must_use]
+pub fn is_instance_id(value: &str, prefix: &str) -> bool {
+    let Some(suffix) = value.strip_prefix(prefix) else {
+        return false;
+    };
+
+    let legacy = !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit());
+
+    legacy || is_uuid_v4(suffix)
+}
+
 /// A turn id (`TurnResource.id`, `TaskReceipt.turn_id`).
 #[must_use]
 pub fn new_turn_id() -> String {

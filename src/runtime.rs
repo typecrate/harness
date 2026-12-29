@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use crate::agents::AgentCatalogue;
 use crate::config::{self, HarnessRuntimeSettings, ServerConfig};
-use crate::contract::RunnerSettingsInput;
+use crate::contract::{DeleteHarnessResult, RunnerSettingsInput};
 use crate::deployment::{
     CHAT_ASSISTANT_DEPLOYMENT_MANIFEST, NativeDeployment, NativeDeploymentManifest,
 };
@@ -399,7 +399,8 @@ pub struct HarnessRuntime {
     /// older host members after it, erasing a completed host write.
     ///
     /// Lock order is unchanged: this gate is taken OUTSIDE the three host locks and the store lock,
-    /// and no path takes it while holding either. `save`/`sync_store` are its only takers.
+    /// and no path takes it while holding either. `save`/`sync_store`/harness deletion are its
+    /// publication takers; deletion additionally holds the registry write lock before the store.
     save_gate: Mutex<()>,
 }
 
@@ -1714,6 +1715,58 @@ impl HarnessRuntime {
         drop(guard);
 
         self.sync_store();
+    }
+
+    /// Deletes one harness definition as a single store transaction.
+    ///
+    /// LOCK ORDER: `save_gate` -> registry write lock -> `StoreInner` mutex. Session creation takes
+    /// only the store mutex and resolves its definition from `StoreInner::host_registry`; therefore
+    /// the ownership check, registry replacement, and durable document write cannot observe a
+    /// session created on either side of the delete. No host lock is acquired while the store guard
+    /// is held, which preserves the store's host -> store locking rule.
+    ///
+    /// The candidate registry is deleted first so unknown and deployment-required refusals keep
+    /// their existing precedence. A non-zero ownership count then refuses the candidate without
+    /// changing either live view. On a durable-write failure the previous store host view is put
+    /// back before returning; the runtime registry was never changed.
+    pub fn delete_harness(&self, name: &str) -> Result<DeleteHarnessResult, ApiError> {
+        let _gate = self
+            .save_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut registry = self
+            .registry
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inner = self.store.lock();
+
+        let previous = Arc::clone(&inner.host_registry);
+        let mut candidate = registry.clone();
+        let mut removed = candidate.delete(name)?;
+
+        let owned = inner.session_ownership_count(name);
+        if owned > 0 {
+            let noun = if owned == 1 { "session" } else { "sessions" };
+            return Err(ApiError::conflict(format!(
+                "Harness \"{name}\" still owns {owned} {noun}. Delete it first; a harness can only be deleted after all of its sessions are deleted."
+            )));
+        }
+
+        inner.host_registry = Arc::new(candidate.clone());
+        if let Err(error) = self.store.save(&inner) {
+            inner.host_registry = previous;
+            return Err(ApiError::internal(error.message));
+        }
+
+        // Publish the same candidate to both host views before releasing either lock. The store
+        // copy is what the next session create reads; the runtime copy is what catalogue reads read.
+        *registry = candidate;
+
+        // A memory root cannot durably persist its tombstone. A built-in or manifest-supplied card
+        // will consequently be re-seeded on the next start; a user-created saved row will not.
+        removed.restored_by_restart = self.store.is_memory() && removed.tombstoned;
+
+        Ok(removed)
     }
 
     /// A snapshot of the registry, for a route that needs an undo point before mutating.

@@ -1090,6 +1090,21 @@ async fn the_definition_catalogue_is_listed_read_and_described() {
         SHIPPED_HARNESSES,
         "the shipped catalogue, in `presets.ts:529-538` order"
     );
+    let chat_row = page.body["items"]
+        .as_array()
+        .expect("catalogue rows")
+        .iter()
+        .find(|row| row["name"] == "chat")
+        .expect("required chat row");
+    assert_eq!(chat_row["required"], true);
+    let general_row = page.body["items"]
+        .as_array()
+        .expect("catalogue rows")
+        .iter()
+        .find(|row| row["name"] == "general")
+        .expect("ordinary general row");
+    assert_eq!(general_row["required"], false);
+
     // Eight rows on one page, and `limit` echoes the EFFECTIVE size - the served count, not
     // the requested cap (`api-paging.ts:142-153`).
     assert_eq!(page.body["limit"], 8);
@@ -1142,6 +1157,7 @@ async fn the_definition_catalogue_is_listed_read_and_described() {
     assert_eq!(harness["title"], "Instruct");
     assert_eq!(harness["entry"], "instruct");
     assert_eq!(harness["builtin"], true);
+    assert_eq!(harness["required"], false);
     assert_eq!(harness["requires_endpoint"], true);
     assert_eq!(harness["definition_revision"], 0);
     // The roster is DECLARATION order - the subject, then the other specialists WITHOUT the
@@ -1190,12 +1206,16 @@ async fn the_definition_catalogue_is_listed_read_and_described() {
     assert_eq!(harness["instruction_summary"][0]["source"], "catalogue");
     assert_eq!(
         instruct.keys().cloned().collect::<Vec<_>>().len(),
-        // Ten card members, plus the three only a DEFINITION read adds: `agent_models`,
+        // Eleven card members, plus the three only a DEFINITION read adds: `agent_models`,
         // `agent_instructions`, and the preset-history map `agent_prefixes` - the field this build
         // moved onto the definition so a read can tell a seeded band from an operator band.
-        13,
-        "a card's ten members, plus the three only a definition read adds"
+        14,
+        "a card's eleven members, plus the three only a definition read adds"
     );
+
+    let required_card = Reply::send(client().get(server.url("/v1/harness/harnesses/chat"))).await;
+    assert_eq!(required_card.status, StatusCode::OK);
+    assert_eq!(required_card.body["harness"]["required"], true);
 
     // The instruction index and one member's text (`api.ts:1646-1678`).
     let index =
@@ -1695,6 +1715,158 @@ async fn a_harness_write_round_trips_persists_and_deletes() {
     );
 
     restarted.stop().await;
+}
+
+#[tokio::test]
+async fn harness_delete_waits_for_live_and_restored_session_ownership() {
+    let root = Root::new("harness-delete-ownership");
+    let server = TestServer::start(&root).await;
+    let created = Reply::send(
+        client()
+            .post(server.url("/v1/harness/sessions"))
+            .json(&json!({
+                "harness": "general",
+                "settings": {
+                    "base_url": "http://127.0.0.1:1",
+                    "api_key": "isolated-test-key",
+                    "model": "mock/one"
+                }
+            })),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let session_id = created.body["session"]["id"]
+        .as_str()
+        .expect("the created session id")
+        .to_owned();
+
+    let blocked = Reply::send(client().delete(server.url("/v1/harness/harnesses/general"))).await;
+    assert_eq!(blocked.status, StatusCode::CONFLICT);
+    assert_eq!(
+        blocked.message(),
+        "Harness \"general\" still owns 1 session. Delete it first; a harness can only be deleted after all of its sessions are deleted."
+    );
+
+    // A session owned by another harness does not participate in this ownership count.
+    let other = Reply::send(client().delete(server.url("/v1/harness/harnesses/instruct"))).await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.body);
+
+    server.stop().await;
+    runtime::evict_runtime(&root.path);
+    let server = TestServer::start(&root).await;
+
+    let restored = Reply::send(client().delete(server.url("/v1/harness/harnesses/general"))).await;
+    assert_eq!(restored.status, StatusCode::CONFLICT);
+    assert_eq!(restored.message(), blocked.message());
+
+    // Simulate the row-removed/disposal-in-flight window deterministically. The marker alone must
+    // still block, and the id set must not count the row and marker as two owners.
+    let runtime = runtime::cached_runtime(&root.path).expect("the isolated runtime is cached");
+    let state = {
+        let mut inner = runtime.store.lock();
+        let state = inner.remove(&session_id).expect("the restored row exists");
+        inner
+            .session_removals
+            .insert(session_id.clone(), "general".to_owned());
+        assert_eq!(inner.session_ownership_count("general"), 1);
+        state
+    };
+    let in_flight = Reply::send(client().delete(server.url("/v1/harness/harnesses/general"))).await;
+    assert_eq!(in_flight.status, StatusCode::CONFLICT);
+    assert_eq!(in_flight.message(), blocked.message());
+    {
+        let mut inner = runtime.store.lock();
+        inner.insert(state);
+        inner.session_removals.remove(&session_id);
+    }
+
+    let removed =
+        Reply::send(client().delete(server.url(&format!("/v1/harness/sessions/{session_id}"))))
+            .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    let deleted = Reply::send(client().delete(server.url("/v1/harness/harnesses/general"))).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn failed_harness_delete_restores_the_previous_registry_view() {
+    let root = Root::new("harness-delete-write-rollback");
+    let rt = runtime::runtime_for_with(&root.path, ServerConfig::default())
+        .expect("the isolated runtime boots");
+    rt.save().expect("the initial document is committed");
+
+    // A directory at the index path makes the atomic rename fail without depending on permissions.
+    fs::remove_file(root.state_file()).expect("the initial index is removed");
+    fs::create_dir(root.state_file()).expect("the index path becomes a directory");
+
+    let error = rt.delete_harness("general").expect_err("the save refuses");
+    assert_eq!(error.status, 500);
+    assert!(
+        rt.registry
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get("general")
+            .is_some(),
+        "the runtime catalogue was not changed"
+    );
+    assert!(
+        rt.store.lock().registry().get("general").is_some(),
+        "the store host view was rolled back with the failed write"
+    );
+
+    runtime::evict_runtime(&root.path);
+}
+
+#[tokio::test]
+async fn session_create_and_harness_delete_share_one_store_transaction() {
+    for iteration in 0..4 {
+        let root = Root::new(&format!("harness-delete-create-race-{iteration}"));
+        let server = TestServer::start(&root).await;
+        let client = client();
+        let create = Reply::send(
+            client
+                .post(server.url("/v1/harness/sessions"))
+                .json(&json!({
+                    "harness": "general",
+                    "settings": {
+                        "base_url": "http://127.0.0.1:1",
+                        "api_key": "isolated-test-key",
+                        "model": "mock/one"
+                    }
+                })),
+        );
+        let delete = Reply::send(client.delete(server.url("/v1/harness/harnesses/general")));
+        let (created, deleted) = tokio::join!(create, delete);
+
+        match (created.status, deleted.status) {
+            (StatusCode::CREATED, StatusCode::CONFLICT) => {
+                assert_eq!(
+                    deleted.message(),
+                    "Harness \"general\" still owns 1 session. Delete it first; a harness can only be deleted after all of its sessions are deleted."
+                );
+                let session_id = created.body["session"]["id"].as_str().expect("session id");
+                let still_live = Reply::send(
+                    client.get(server.url(&format!("/v1/harness/sessions/{session_id}"))),
+                )
+                .await;
+                assert_eq!(still_live.status, StatusCode::OK);
+            }
+            (StatusCode::NOT_FOUND, StatusCode::OK) => {
+                assert_eq!(created.message(), "Unknown harness \"general\".");
+            }
+            (created_status, deleted_status) => {
+                panic!(
+                    "the store transaction produced an impossible pair: create={created_status}, delete={deleted_status}; create={}, delete={}",
+                    created.body, deleted.body
+                );
+            }
+        }
+
+        server.stop().await;
+        runtime::evict_runtime(&root.path);
+    }
 }
 
 // ---------------------------------------------------------------------------

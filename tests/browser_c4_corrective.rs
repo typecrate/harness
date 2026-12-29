@@ -57,7 +57,11 @@ async fn start() -> (
     Arc<StubHandle>,
 ) {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = Arc::new(BrowserRegistry::new(Arc::clone(&launcher), posture(), 4));
+    let registry = Arc::new(BrowserRegistry::new_legacy(
+        Arc::clone(&launcher),
+        posture(),
+        4,
+    ));
     registry
         .start(InstanceRequest::default())
         .await

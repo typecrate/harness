@@ -50,7 +50,7 @@ use typecrate_harness::tools::browser::{
 };
 use typecrate_harness::tools::surface::SurfaceRouter;
 use typecrate_harness::tools::{
-    Options, ToolRegistry, browser_tool, catalogue, user_click, user_type,
+    InstanceOwner, Options, ToolRegistry, browser_tool, catalogue, user_click, user_type,
 };
 
 // ---------------------------------------------------------------------------
@@ -96,7 +96,7 @@ fn offline_posture() -> GatePosture {
 
 fn stub_registry() -> (Arc<StubLauncher>, BrowserRegistry<StubLauncher>) {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = BrowserRegistry::new(Arc::clone(&launcher), offline_posture(), 4);
+    let registry = BrowserRegistry::new_legacy(Arc::clone(&launcher), offline_posture(), 4);
 
     (launcher, registry)
 }
@@ -226,7 +226,7 @@ async fn dispatch_call_in(
 /// THE W4b MAP OVER STUB SEAMS: the deployment-global pool is a `StubEngine`, every
 /// per-session registry launches through the one stub launcher.
 fn stub_map_with(launcher: Arc<StubLauncher>, max_instances: usize) -> Arc<BrowserHostMap> {
-    Arc::new(BrowserHostMap::with_seams(
+    Arc::new(BrowserHostMap::with_seams_legacy(
         Arc::new(StubEngine::new(None, None, true)),
         HostLauncher::stub(launcher),
         offline_posture(),
@@ -452,11 +452,11 @@ async fn the_navigate_table_moves_the_instance_and_refuses_the_rest() {
     let cases: [(Value, &str); 6] = [
         (
             json!({ "action": "navigate", "url": "http://example.com/b" }),
-            "browser \"id\" needs an instance id like \"browser-1\"; the browser tool's action \"list\" reports the live ids.",
+            "browser \"id\" needs an instance id like \"browser-<uuid>\"; the browser tool's action \"list\" reports the live ids.",
         ),
         (
             json!({ "action": "navigate", "id": "browser-x", "url": "http://example.com/b" }),
-            "browser \"id\" must be an instance id this harness issued, like \"browser-1\"; the browser tool's action \"list\" reports the live ids.",
+            "browser \"id\" must be an instance id this harness issued, like \"browser-<uuid>\"; the browser tool's action \"list\" reports the live ids.",
         ),
         (
             json!({ "action": "navigate", "id": "browser-1" }),
@@ -999,7 +999,7 @@ async fn the_user_click_refusal_families_word_their_sentences_exactly() {
 
     assert_eq!(
         error,
-        "a surface id must look like \"browser-1\", \"canvas-1\" or \"game-1\"; got \"canvas_x\"."
+        "a surface id must look like \"browser-<uuid>\", \"canvas-<uuid>\" or \"game-1\"; got \"canvas_x\"."
     );
 
     // The CANVAS refusal: the point/path sentence (the router's kind answer).
@@ -1042,7 +1042,7 @@ async fn the_user_click_refusal_families_word_their_sentences_exactly() {
 
     assert_eq!(
         error,
-        "userClick was built without a surface router, so \"surfaceId\" can only name a browser instance like \"browser-1\"; \"canvas-1\" needs the harness that configures the other surface kinds."
+        "userClick was built without a surface router, so \"surfaceId\" can only name a browser instance like \"browser-<uuid>\"; \"canvas-1\" needs the harness that configures the other surface kinds."
     );
 
     // NEITHER id: the pre-alias `readInstanceId` wording.
@@ -1052,7 +1052,7 @@ async fn the_user_click_refusal_families_word_their_sentences_exactly() {
 
     assert_eq!(
         error,
-        "userClick \"browserId\" needs an instance id like \"browser-1\"; the browser tool's action \"list\" reports the live ids."
+        "userClick \"browserId\" needs an instance id like \"browser-<uuid>\"; the browser tool's action \"list\" reports the live ids."
     );
 
     // A malformed browserId: the identity sentence.
@@ -1066,7 +1066,7 @@ async fn the_user_click_refusal_families_word_their_sentences_exactly() {
 
     assert_eq!(
         error,
-        "userClick \"browserId\" must be an instance id this harness issued, like \"browser-1\"; the browser tool's action \"list\" reports the live ids."
+        "userClick \"browserId\" must be an instance id this harness issued, like \"browser-<uuid>\"; the browser tool's action \"list\" reports the live ids."
     );
 
     // The registry's own unknown-id sentence under the `userClick` label.
@@ -1384,7 +1384,7 @@ async fn the_user_type_refusal_families_word_their_sentences_exactly() {
 
     assert_eq!(
         error,
-        "a surface id must look like \"browser-1\", \"canvas-1\" or \"game-1\"; got \"canvas_1\"."
+        "a surface id must look like \"browser-<uuid>\", \"canvas-<uuid>\" or \"game-1\"; got \"canvas_1\"."
     );
 
     let error = type_via(
@@ -1410,7 +1410,7 @@ async fn the_user_type_refusal_families_word_their_sentences_exactly() {
 
     assert_eq!(
         error,
-        "userType was built without a surface router, so \"surfaceId\" can only name a browser instance like \"browser-1\"; \"canvas-1\" needs the harness that configures the other surface kinds."
+        "userType was built without a surface router, so \"surfaceId\" can only name a browser instance like \"browser-<uuid>\"; \"canvas-1\" needs the harness that configures the other surface kinds."
     );
 
     let error = type_via(&registry, json!({ "selector": "#q" }), true)
@@ -1419,7 +1419,7 @@ async fn the_user_type_refusal_families_word_their_sentences_exactly() {
 
     assert_eq!(
         error,
-        "userType \"browserId\" needs an instance id like \"browser-1\"; the browser tool's action \"list\" reports the live ids."
+        "userType \"browserId\" needs an instance id like \"browser-<uuid>\"; the browser tool's action \"list\" reports the live ids."
     );
 
     let error = type_via(
@@ -2522,6 +2522,7 @@ fn public_start_summary_projection_includes_operation_news() {
         url: "http://example.com/start".to_string(),
         title: String::new(),
         started_at: 42,
+        owner: Default::default(),
         blocked_navigation: Some("allowedHosts".to_string()),
         dialog_dismissed: vec![DialogRecord::new(
             "alert",
@@ -2688,4 +2689,63 @@ async fn public_interaction_selector_limits_are_exact() {
         error,
         "userType \"selector\" must be at most 512 characters."
     );
+}
+
+#[tokio::test]
+async fn uuid_browser_ids_and_original_owner_survive_later_use() {
+    let launcher = Arc::new(StubLauncher::default());
+    let registry = BrowserRegistry::new(Arc::clone(&launcher), offline_posture(), 4);
+    let owner = InstanceOwner {
+        thread_id: "thread-a".to_owned(),
+        call_id: "call-a".to_owned(),
+        run_scope: "run-a".to_owned(),
+    };
+
+    let started = browser_tool::run_owned(
+        &registry,
+        &json!({ "action": "start" }),
+        Path::new("."),
+        &token().await,
+        owner.clone(),
+    )
+    .await
+    .expect("the UUID start succeeds");
+    let id = started["id"].as_str().expect("the emitted id").to_owned();
+    let suffix = id.strip_prefix("browser-").expect("the browser prefix");
+    let parsed = uuid::Uuid::parse_str(suffix).expect("the id suffix is a UUID");
+    assert_eq!(parsed.get_version_num(), 4);
+    assert_eq!(parsed.to_string(), suffix);
+    assert!(typecrate_harness::tools::surface::is_browser_id(&id));
+    assert!(typecrate_harness::tools::surface::is_browser_id(
+        "browser-1"
+    ));
+
+    browser_tool::run_owned(
+        &registry,
+        &json!({ "action": "navigate", "id": id, "url": "http://example.com/next" }),
+        Path::new("."),
+        &token().await,
+        InstanceOwner {
+            thread_id: "thread-b".to_owned(),
+            call_id: "call-b".to_owned(),
+            run_scope: "run-b".to_owned(),
+        },
+    )
+    .await
+    .expect("a later use keeps the original entry");
+
+    let summaries = registry.list().await;
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].owner, owner);
+
+    let manual = BrowserRegistry::new(Arc::new(StubLauncher::default()), offline_posture(), 4);
+    browser_tool::run(
+        &manual,
+        &json!({ "action": "start" }),
+        Path::new("."),
+        &token().await,
+    )
+    .await
+    .expect("the manual start succeeds");
+    assert_eq!(manual.list().await[0].owner, InstanceOwner::default());
 }

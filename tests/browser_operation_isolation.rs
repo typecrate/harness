@@ -380,7 +380,7 @@ impl InstanceHandle for TestHandle {
 }
 
 fn make_registry(launcher: &Arc<TestLauncher>) -> BrowserRegistry<TestLauncher> {
-    BrowserRegistry::new(Arc::clone(launcher), offline_posture(), 4)
+    BrowserRegistry::new_legacy(Arc::clone(launcher), offline_posture(), 4)
 }
 
 async fn start(registry: &BrowserRegistry<TestLauncher>) {

@@ -39,7 +39,7 @@ fn posture() -> GatePosture {
 
 fn registry() -> (Arc<StubLauncher>, BrowserRegistry<StubLauncher>) {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = BrowserRegistry::new(Arc::clone(&launcher), posture(), 4);
+    let registry = BrowserRegistry::new_legacy(Arc::clone(&launcher), posture(), 4);
     (launcher, registry)
 }
 
@@ -267,7 +267,7 @@ async fn public_start_keep_lists_pages_and_projects_bounded_popup_opened() {
     let launcher = Arc::new(PopupLauncher {
         inner: Arc::clone(&inner),
     });
-    let registry = BrowserRegistry::new(launcher, posture(), 4);
+    let registry = BrowserRegistry::new_legacy(launcher, posture(), 4);
     let started = browser_tool::run(
         &registry,
         &json!({"action":"start","popups":"keep"}),

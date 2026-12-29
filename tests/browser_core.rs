@@ -1047,7 +1047,7 @@ async fn stub_session_and_handle_expose_snapshot_scroll_keyboard_and_upload_cont
 #[tokio::test]
 async fn registry_handle_session_delegates_new_observation_and_scroll_verbs() {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = BrowserRegistry::new(Arc::clone(&launcher), offline_posture(), 2);
+    let registry = BrowserRegistry::new_legacy(Arc::clone(&launcher), offline_posture(), 2);
     registry.start(Default::default()).await.expect("start");
     let handle = launcher
         .last_handle
@@ -1098,7 +1098,7 @@ async fn budget_registry() -> (
     Arc<StubHandle>,
 ) {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = BrowserRegistry::new(Arc::clone(&launcher), offline_posture(), 2);
+    let registry = BrowserRegistry::new_legacy(Arc::clone(&launcher), offline_posture(), 2);
     registry.start(Default::default()).await.expect("start");
     let handle = launcher
         .last_handle

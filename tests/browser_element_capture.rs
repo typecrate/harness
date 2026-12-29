@@ -254,7 +254,7 @@ async fn legacy_sessions_receive_an_explicit_unsupported_element_refusal() {
 
 fn stub_registry() -> (Arc<BrowserRegistry<StubLauncher>>, Arc<StubLauncher>) {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = Arc::new(BrowserRegistry::new(
+    let registry = Arc::new(BrowserRegistry::new_legacy(
         launcher.clone(),
         GatePosture {
             allow_private_hosts: false,

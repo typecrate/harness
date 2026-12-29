@@ -198,13 +198,24 @@ impl SessionStore {
 
         // A conversation the caller named must exist (`sessions.ts:6370-6374`): an honest "no such
         // conversation" beats silently opening a new one.
-        if let Some(thread_id) = wanted_thread.as_deref()
-            && !state.threads.contains_key(thread_id)
-            && !state.invalid_threads.contains_key(thread_id)
-        {
-            return Err(ApiError::not_found(format!(
-                "Unknown thread \"{thread_id}\"."
-            )));
+        if let Some(thread_id) = wanted_thread.as_deref() {
+            // A soft-deleted row is retained for audit reads, not a new execution target. Refuse it
+            // instead of silently recreating its lane and running a turn behind the deletion ledger.
+            if state
+                .threads
+                .get(thread_id)
+                .is_some_and(|thread| thread.inactive == Some(true))
+            {
+                return Err(store::threads::unknown_thread(thread_id));
+            }
+
+            if !state.threads.contains_key(thread_id)
+                && !state.invalid_threads.contains_key(thread_id)
+            {
+                return Err(ApiError::not_found(format!(
+                    "Unknown thread \"{thread_id}\"."
+                )));
+            }
         }
 
         // STEERING (`sessions.ts:6359-6504`): a submit addressed to a RUNNING conversation lands at
@@ -312,6 +323,15 @@ impl SessionStore {
             .unwrap_or(Value::Null);
         let session_patch =
             json!({ "session": store::read::session_state_patch_of(state, &self.hub) });
+
+        // An unfocused submit mints a host conversation as part of this accepted write. Publish its
+        // idle row BEFORE the queued turn, so the input can name a real roster entry as soon as the
+        // turn frame arrives. Existing-thread submits do not emit a creation event.
+        if created_thread.is_some()
+            && let Some(thread_id) = target_thread.as_deref()
+        {
+            self.publish_thread_status(state, id, thread_id);
+        }
 
         // Upsert first, so a listener that receives it can already count this turn as queued, then
         // start (or join) the pump.
@@ -778,6 +798,7 @@ impl SessionStore {
                 // queues the work, so an inserted lane is never mid-pump.
                 pumping: false,
                 stop_requested: false,
+                pump_generation: 0,
             })
     }
 
@@ -842,6 +863,11 @@ impl SessionStore {
     /// record's status OR the lane's active turn).
     #[must_use]
     pub(crate) fn thread_is_running(&self, state: &SessionState, thread_id: &str) -> bool {
+        // The lane is the authority while a turn is claimed, including a PAUSED or STOPPED record:
+        // the run still owns a live steering boundary until settlement clears it. The record's
+        // `running` spelling covers the small claim window before the lane is installed. A paused
+        // thread with no active lane is NOT running for host submit; its model-door mailbox behavior
+        // is intentionally separate and unchanged.
         state
             .lanes
             .get(thread_id)
@@ -850,6 +876,31 @@ impl SessionStore {
                 .threads
                 .get(thread_id)
                 .is_some_and(|thread| thread.status == "running")
+    }
+
+    /// Publishes the complete roster row after a thread creation or an effective running transition.
+    /// The free `store::publish` owner bumps `threads` and this conversation's `thread` counter
+    /// before fanning out, so a subscriber re-reading either resource sees the new revision.
+    fn publish_thread_status(&self, state: &SessionState, session_id: &str, thread_id: &str) {
+        let Some(row) = read::thread_row_of(state, thread_id) else {
+            return;
+        };
+        let key = store::thread_key(session_id, thread_id);
+        let resources = vec![
+            ("threads".to_owned(), Some(session_id.to_owned())),
+            ("thread".to_owned(), Some(key)),
+        ];
+
+        store::publish(
+            &self.hub,
+            "thread.upsert",
+            &resources,
+            Some(session_id),
+            Some(thread_id),
+            None,
+            json!({ "thread": row }),
+            Vec::new(),
+        );
     }
 
     /// Starts (or joins) one lane's pump (`sessions.ts:6655-6657`). `lane_key` is the conversation
@@ -871,16 +922,20 @@ impl SessionStore {
 
         // The flag is set SYNCHRONOUSLY before the spawn, so a concurrent submit never starts a
         // second worker for this lane (`sessions.ts:6656-6657`).
-        let pumping = if lane_key.is_empty() {
-            &mut state.legacy_pumping
+        let (pumping, pump_generation) = if lane_key.is_empty() {
+            (&mut state.legacy_pumping, 0)
         } else {
-            &mut Self::lane_of(state, lane_key).pumping
+            let lane = Self::lane_of(state, lane_key);
+            let generation = lane.pump_generation;
+            (&mut lane.pumping, generation)
         };
 
         if *pumping {
             return;
         }
 
+        // Capture the generation with the flag: a revival can replace a stale lane while this pump
+        // is being spawned, and the old pump must not clear the new lane's flag on exit.
         *pumping = true;
 
         // `Store` is `Clone` through `Arc` members, which is the cheap "strong handle" a detached task
@@ -893,7 +948,9 @@ impl SessionStore {
         // The handle is deliberately NOT retained: `shutting_down` plus each run's cancellation token are
         // the cooperative stop, and a pump always exits by itself once its lane is empty. Keeping the
         // `JoinHandle` would make the store own a task that owns the store.
-        tokio::spawn(async move { Self::pump_loop(store, session_id, lane_key, epoch).await });
+        tokio::spawn(async move {
+            Self::pump_loop(store, session_id, lane_key, epoch, pump_generation).await
+        });
     }
 
     /// Compares message content and flags while ignoring the durable message id. A request-only
@@ -990,9 +1047,17 @@ impl SessionStore {
     /// emits `thread.idle` when the conversation really came to rest. Those four events are exactly
     /// the hooks `ContextCompactionPlugin` registers, which is what makes the keep/revert half of
     /// its lane machine reachable in production too.
-    async fn pump_loop(store: SessionStore, session_id: String, lane_key: String, epoch: u64) {
+    async fn pump_loop(
+        store: SessionStore,
+        session_id: String,
+        lane_key: String,
+        epoch: u64,
+        pump_generation: u64,
+    ) {
         loop {
-            let Some(mut plan) = store.claim_next_turn(&session_id, &lane_key, epoch) else {
+            let Some(mut plan) =
+                store.claim_next_turn(&session_id, &lane_key, epoch, pump_generation)
+            else {
                 break;
             };
 
@@ -1248,7 +1313,7 @@ impl SessionStore {
             }
         }
 
-        store.end_pump(&session_id, &lane_key, epoch);
+        store.end_pump(&session_id, &lane_key, epoch, pump_generation);
     }
 
     /// Emits one production `turn.before` round for a claimed run and applies what it decided.
@@ -1547,7 +1612,13 @@ impl SessionStore {
     /// Returns `None` when the lane is empty, the session is gone, the session was disposed, or the
     /// store is closing - in every one of those cases the pump exits and the lane flag is cleared by
     /// [`SessionStore::end_pump`].
-    fn claim_next_turn(&self, session_id: &str, lane_key: &str, epoch: u64) -> Option<RunPlan> {
+    fn claim_next_turn(
+        &self,
+        session_id: &str,
+        lane_key: &str,
+        epoch: u64,
+        pump_generation: u64,
+    ) -> Option<RunPlan> {
         let mut inner = self.lock();
 
         if inner.shutting_down || current_session_epoch(session_id) != Some(epoch) {
@@ -1564,6 +1635,17 @@ impl SessionStore {
             let state = inner.sessions.get(session_id)?;
 
             if state.disposed {
+                return None;
+            }
+
+            // A revival replaces a stale between-turn lane with a new generation. The old pump
+            // must not claim the replacement lane's requeued work or clear its single-flight flag.
+            if !lane_key.is_empty()
+                && state
+                    .lanes
+                    .get(lane_key)
+                    .is_some_and(|lane| lane.pump_generation != pump_generation)
+            {
                 return None;
             }
 
@@ -1604,6 +1686,13 @@ impl SessionStore {
         } else {
             Some(lane_key.to_string())
         };
+        let running_before = thread_id
+            .as_deref()
+            .is_some_and(|id| self.thread_is_running(state, id));
+        let status_before = thread_id
+            .as_deref()
+            .and_then(|id| state.thread(id))
+            .map(|thread| thread.status.clone());
 
         let started_at = now_millis();
 
@@ -1860,6 +1949,16 @@ impl SessionStore {
                 lane.active_turn = None;
             }
 
+            // The claim never reached the executor. Do not leave a stale `running` roster status
+            // behind after the lane slot has been released; a plugin park remains paused.
+            if let Some(thread_id) = thread_id.as_deref()
+                && state
+                    .thread(thread_id)
+                    .is_some_and(|thread| thread.status == "running")
+            {
+                state.set_thread_status(thread_id, contract::ThreadLifecycle::Idle);
+            }
+
             // The row is read BEFORE the second write, because the write needs the guard on its own:
             // `save` serializes every session, and no session reference may be alive under it.
             let row = state
@@ -1869,6 +1968,15 @@ impl SessionStore {
                 .unwrap_or(Value::Null);
 
             let _ = self.save(&inner);
+            let state = inner.sessions.get(session_id)?;
+
+            if let Some(thread_id) = thread_id.as_deref() {
+                let effective_changed = self.thread_is_running(state, thread_id) != running_before
+                    || state.thread(thread_id).map(|thread| thread.status.clone()) != status_before;
+                if effective_changed {
+                    self.publish_thread_status(state, session_id, thread_id);
+                }
+            }
 
             store::publish(
                 &self.hub,
@@ -1903,6 +2011,16 @@ impl SessionStore {
             .map(TurnState::row)
             .unwrap_or(Value::Null);
         let patch = json!({ "session": store::read::session_state_patch_of(state, &self.hub) });
+
+        // The claim is durable before this frame. Publish the running roster row before the turn
+        // row so a UI never observes a running turn attached to an idle/missing conversation.
+        if let Some(thread_id) = thread_id.as_deref() {
+            let effective_changed = self.thread_is_running(state, thread_id) != running_before
+                || state.thread(thread_id).map(|thread| thread.status.clone()) != status_before;
+            if effective_changed {
+                self.publish_thread_status(state, session_id, thread_id);
+            }
+        }
 
         store::publish(
             &self.hub,
@@ -1945,7 +2063,7 @@ impl SessionStore {
 
     /// Releases one lane's pump flag and announces the drain when the whole session settled
     /// (`sessions.ts:6688-6698` `pumpLane`'s `finally`).
-    fn end_pump(&self, session_id: &str, lane_key: &str, epoch: u64) {
+    fn end_pump(&self, session_id: &str, lane_key: &str, epoch: u64, pump_generation: u64) {
         let mut inner = self.lock();
 
         // DELETE retires the epoch before the old pump's final cleanup. If a same-id session has
@@ -1961,6 +2079,18 @@ impl SessionStore {
             cleanup_session_releases(session_id, Some(epoch));
             return;
         };
+
+        // A replacement generation owns the lane now. The stale pump has no active turn (revival
+        // only replaces a between-turn lane), so it must not clear the replacement's flag or drain
+        // the replacement's waiters.
+        if !lane_key.is_empty()
+            && state
+                .lanes
+                .get(lane_key)
+                .is_some_and(|lane| lane.pump_generation != pump_generation)
+        {
+            return;
+        }
 
         if lane_key.is_empty() {
             state.legacy_pumping = false;
@@ -2047,6 +2177,11 @@ impl SessionStore {
             cleanup_session_releases(session_id, Some(epoch));
             return false;
         }
+
+        let running_before = thread_id.is_some_and(|id| self.thread_is_running(state, id));
+        let status_before = thread_id
+            .and_then(|id| state.thread(id))
+            .map(|thread| thread.status.clone());
 
         // A completed, non-empty error is authoritative even when the shared run token becomes
         // cancelled before this settlement. `TurnOutcome::cancelled == true` remains the deliberate
@@ -2277,6 +2412,17 @@ impl SessionStore {
             .get(turn_id)
             .map(TurnState::row)
             .unwrap_or(Value::Null);
+
+        // Settlement releases the lane before this frame. Publish the resulting idle/paused/stopped
+        // row whenever the effective running state or the durable status changed, so paused lanes
+        // and stop/cancel transitions cannot leave the UI stuck on the previous steering verdict.
+        if let Some(thread_id) = thread_id {
+            let effective_changed = self.thread_is_running(state, thread_id) != running_before
+                || state.thread(thread_id).map(|thread| thread.status.clone()) != status_before;
+            if effective_changed {
+                self.publish_thread_status(state, session_id, thread_id);
+            }
+        }
 
         store::publish(
             &self.hub,

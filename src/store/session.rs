@@ -42,6 +42,19 @@ pub const EMPTY_TASK_MESSAGE: &str = "A task cannot be empty.";
 pub const COMMAND_ATTACHMENT_MESSAGE: &str = "A slash command cannot carry attachments.";
 pub const COMMAND_REFERENCE_MESSAGE: &str = "A slash command cannot carry result references.";
 
+/// Clears the in-flight ownership marker on every return path, including an error or a cancelled
+/// async deletion. The guard is created only after the session and its canonical owner are known.
+struct SessionRemovalGuard<'a> {
+    store: &'a SessionStore,
+    session_id: &'a str,
+}
+
+impl Drop for SessionRemovalGuard<'_> {
+    fn drop(&mut self) {
+        self.store.lock().session_removals.remove(self.session_id);
+    }
+}
+
 impl SessionStore {
     // -----------------------------------------------------------------------
     // Create
@@ -414,6 +427,24 @@ impl SessionStore {
     /// dropped from the map (so the persisted state matches the answer), and a failed write puts the
     /// session back.
     pub async fn delete_session(&self, id: &str) -> Result<Value, ApiError> {
+        // Mark ownership BEFORE the first cancellation pass. A harness delete takes the same store
+        // mutex, so it either sees this row or this marker; no interleaving can slip between them.
+        let _removal = {
+            let mut inner = self.lock();
+            // A second DELETE for the same id joins the existing removal rather than replacing its
+            // marker. Once that removal settles, the ordinary unknown-session 404 applies.
+            if inner.session_removals.contains_key(id) {
+                return Err(ApiError::not_found(format!("Unknown session \"{id}\".")));
+            }
+            let state = require_session(&inner, id)?;
+            let harness = state.harness().to_owned();
+            inner.session_removals.insert(id.to_owned(), harness);
+            SessionRemovalGuard {
+                store: self,
+                session_id: id,
+            }
+        };
+
         let (mut aborted_turns, mut dropped_queued, journal_dir) = {
             let inner = self.lock();
             let state = require_session(&inner, id)?;
@@ -531,7 +562,7 @@ impl SessionStore {
 
         // W4b: the session's browser instances die with it (TS harness `dispose()` on
         // teardown): the registry leaves the map and kills its live instances. A session
-        // re-created under this id mints a fresh empty registry (`browser-1` again).
+        // re-created under this id mints a fresh empty registry (`browser-<uuid>` again).
         self.dispose_browser_instances(id).await;
 
         // W11/T22: the session's canvas scenes die with it too — the DELETE hook is the
@@ -644,6 +675,9 @@ impl SessionStore {
             state.record.turn_invocations = None;
             state.record.invocation_threads = None;
             state.record.invalid_threads = None;
+            // The reset also discards every retained turn, so the old soft-delete ledger must not
+            // survive to label the next conversation's recycled ids as inactive after a restart.
+            state.record.extra.remove("inactiveThreads");
             state.record.label_seeds = None;
             state.record.turn_instruction_sources = None;
             state.record.thread_sequence = None;
@@ -852,6 +886,7 @@ impl SessionStore {
                 for thread_id in state.thread_ids() {
                     if let Some(thread) = state.thread_mut(&thread_id)
                         && thread.origin == store::origin_str(contract::ThreadOrigin::Host)
+                        && thread.inactive != Some(true)
                     {
                         let stopped_now = thread.status
                             != store::lifecycle_str(contract::ThreadLifecycle::Stopped);

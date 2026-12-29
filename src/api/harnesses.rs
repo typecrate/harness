@@ -295,30 +295,11 @@ pub async fn patch_harness(ctx: &mut Ctx) -> ApiResult {
 /// `DELETE {root}/harnesses/{harness_name}` (`api.ts:1618-1644`).
 pub async fn delete_harness(ctx: &mut Ctx) -> ApiResult {
     let name = ctx.param("harness_name").to_owned();
-    let undo = ctx.runtime.registry_snapshot();
 
-    let removed = {
-        let mut registry = ctx
-            .runtime
-            .registry
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        registry.delete(&name)
-    }
-    .inspect_err(|_| {
-        // The registry mutation happened and the response is a refusal, so the snapshot taken
-        // before it goes back in place (`api.ts:1536-1552`'s rollback).
-        ctx.runtime.restore_registry(undo.clone());
-    });
-
-    let removed = removed?;
-
-    if let Err(error) = ctx.runtime.save() {
-        ctx.runtime.restore_registry(undo);
-
-        return Err(ApiError::internal(error.message));
-    }
+    // The runtime owns the transaction: it checks live/restored sessions and in-flight removals
+    // under the store mutex, replaces the host registry, and saves the durable document before
+    // this route publishes the catalogue event.
+    let removed = ctx.runtime.delete_harness(&name)?;
 
     // The collection counter moves with the row counter; only the row figure is a header.
 
@@ -459,17 +440,25 @@ fn source_of(source: &registry::MemberInstructionSource) -> InstructionSource {
 /// The `{harness: HarnessDefinition}` envelope for one resolved definition, stamped with the
 /// current counters (`definitionResponseOf`, `api.ts:1474-1486`).
 fn definition_of(ctx: &Ctx, definition: &HarnessDescriptor) -> Value {
+    // Take each host lock separately: the projection needs the required policy from the same
+    // registry generation as the response, while the agent catalogue is only a read snapshot.
+    let required = ctx
+        .runtime
+        .registry
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_required(&definition.name);
     let agents = ctx
         .runtime
         .agents
         .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
 
-    let built = read::harness_definition_of(definition, &ctx.runtime.hub, &agents);
+    let built =
+        read::harness_definition_of_with_required(definition, &ctx.runtime.hub, &agents, required);
 
     let response = HarnessDefinitionResponse { harness: built };
-
-    drop(agents);
 
     serde_json::to_value(response).unwrap_or_else(|_| json!({"harness": {}}))
 }

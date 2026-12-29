@@ -25,7 +25,7 @@ fn posture() -> GatePosture {
 }
 
 fn make_registry(launcher: Arc<StubLauncher>) -> BrowserRegistry<StubLauncher> {
-    BrowserRegistry::new(launcher, posture(), 4)
+    BrowserRegistry::new_legacy(launcher, posture(), 4)
 }
 
 fn url(value: &str) -> PageSource {

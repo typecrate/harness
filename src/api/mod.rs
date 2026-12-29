@@ -12,10 +12,10 @@
 //! WHAT THIS FILE IS THE SINGLE OWNER OF
 //! -------------------------------------
 //! 1. **The route table.** `HARNESS_PATH_TEMPLATES` (`shared/harness-api.ts:54-108`) declares
-//!    **55** path templates and the `routes` object of `api.ts:6792-6868` declares **77** operations
-//!    over them (GET 42 / POST 17 / PATCH 11 / DELETE 6 / PUT 1). This crate mounts **all of them**,
-//!    plus four Typecrate knowledge extensions: `ROUTES` below is 59 templates and 81 operations
-//!    (GET 43 / POST 20 / PATCH 11 / DELETE 6 / PUT 1), and the held-back set `tests/routes.rs` pins
+//!    **57** path templates and the `routes` object of `api.ts:6792-6868` declares **79** operations
+//!    over them (GET 43 / POST 17 / PATCH 11 / DELETE 7 / PUT 1). This crate mounts **all of them**,
+//!    plus four Typecrate knowledge extensions: `ROUTES` below is 61 templates and 83 operations
+//!    (GET 44 / POST 20 / PATCH 11 / DELETE 7 / PUT 1), and the held-back set `tests/routes.rs` pins
 //!    is EMPTY. The last three to arrive were T27's regenerate + the two sample routes - they needed
 //!    the crate's OWN turn engine (the preview-run seam: a history-free sibling brain over
 //!    `AgentExecutor`, `store/turns.rs` `preview_turn_input`) plus the SSE writer this module grew
@@ -77,6 +77,7 @@ use crate::stream;
 
 pub mod actions;
 pub mod agents;
+pub mod background_instances;
 pub mod config;
 pub mod harnesses;
 pub mod knowledge;
@@ -594,11 +595,11 @@ pub struct Route {
     pub operations: &'static [(&'static str, Operation)],
 }
 
-/// The 81 operations this crate mounts, one variant each - every operation the contract's `routes`
+/// The 83 operations this crate mounts, one variant each - every operation the contract's `routes`
 /// table declares (`api.ts:6792-6868`), plus the four native knowledge controls. The last three to arrive were T27's
 /// regenerate + the two sample routes, described in this module's header.
 ///
-/// An enum rather than 81 function pointers so the table stays `static` (an `async fn`'s future
+/// An enum rather than 83 function pointers so the table stays `static` (an `async fn`'s future
 /// type cannot be named) while the call site stays one exhaustive `match` that cannot silently miss
 /// an operation when a variant is added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -673,6 +674,9 @@ pub enum Operation {
     DeleteSessionTool,
     GetSessionToolSource,
     PostSessionToolExecution,
+    // ---- session background instances (browser + canvas inventory) -------------
+    GetSessionBackgroundInstances,
+    DeleteSessionBackgroundInstance,
     // ---- session plugins (R1: the session-scoped trio) --------------------------
     // The same catalogue at session scope (`SessionState::plugins`), and the three operations that
     // closed the C2 gap: `GET .../plugins`, `GET .../plugins/{plugin_id}`, and its PATCH
@@ -819,6 +823,12 @@ impl Operation {
             Operation::PostSessionToolExecution => {
                 (Some("SessionToolExecutionRequest"), Some("ToolCallResult"))
             }
+            Operation::GetSessionBackgroundInstances => {
+                (None, Some("BackgroundInstanceListResponse"))
+            }
+            Operation::DeleteSessionBackgroundInstance => {
+                (None, Some("DeleteBackgroundInstanceResult"))
+            }
             Operation::GetSessionPlugins => (None, Some("PluginSummaryPage")),
             Operation::GetSessionPlugin => (None, Some("PluginDetailResponse")),
             Operation::PatchSessionPlugin => {
@@ -872,12 +882,12 @@ const fn operations(
     items
 }
 
-/// The route table: all 55 generated templates, four native knowledge templates, and all 81 operations.
+/// The route table: all 57 generated templates, four native knowledge templates, and all 83 operations.
 ///
 /// ORDER IS LOAD-BEARING: `matchRoute` (`api.ts:657-687`) returns the FIRST pattern whose segment
 /// count and literal segments fit, in template-table order, so an ambiguous pair resolves the way
 /// the generated table lists it. The table below is in that exact order.
-pub static ROUTES: [Route; 59] = [
+pub static ROUTES: [Route; 61] = [
     Route {
         id: "root",
         template: contract::HARNESS_API_ROOT,
@@ -1122,6 +1132,16 @@ pub static ROUTES: [Route; 59] = [
         id: "sessionsBySessionIdToolsByToolIdExecutions",
         template: "/v1/harness/sessions/{session_id}/tools/{tool_id}/executions",
         operations: operations(&[("POST", Operation::PostSessionToolExecution)]),
+    },
+    Route {
+        id: "sessionsBySessionIdBackgroundInstances",
+        template: "/v1/harness/sessions/{session_id}/background-instances",
+        operations: operations(&[("GET", Operation::GetSessionBackgroundInstances)]),
+    },
+    Route {
+        id: "sessionsBySessionIdBackgroundInstancesByKindByInstanceId",
+        template: "/v1/harness/sessions/{session_id}/background-instances/{kind}/{instance_id}",
+        operations: operations(&[("DELETE", Operation::DeleteSessionBackgroundInstance)]),
     },
     // R1 (the C2 gap, closed): the session-scoped plugin pair. Same generated row schema as the two
     // global plugin routes above, one different scope - `SessionState::plugins` instead of
@@ -1817,6 +1837,13 @@ async fn dispatch_operation(operation: Operation, ctx: &mut Ctx) -> ApiOutcome {
         Operation::PostSessionToolExecution => {
             ApiOutcome::Json(self::session_tools::post_session_tool_execution(ctx).await)
         }
+
+        Operation::GetSessionBackgroundInstances => ApiOutcome::Json(
+            self::background_instances::get_session_background_instances(ctx).await,
+        ),
+        Operation::DeleteSessionBackgroundInstance => ApiOutcome::Json(
+            self::background_instances::delete_session_background_instance(ctx).await,
+        ),
 
         // R1: the session-scoped plugin trio. Same handlers' rules as the two global plugin routes,
         // against THIS session's store (`api/plugins.rs`'s session section for the three differences:

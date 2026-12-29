@@ -188,62 +188,62 @@ pub async fn get_session_thread(ctx: &mut Ctx) -> ApiResult {
     Ok(api::with_revision(200, body, revision))
 }
 
+/// The DELETE guard is deliberately wider than `requireThread`: a legacy hard-detach can leave
+/// turn records for an id whose roster row is gone. Those turns are precisely what the orphan
+/// cleanup must be able to retire; every other route keeps the original row/invalid-transcript
+/// existence rule.
+fn require_delete_thread(ctx: &Ctx, session_id: &str, thread_id: &str) -> Result<(), ApiError> {
+    let store = ctx.runtime.store.as_ref();
+    let inner = store.lock();
+    let state = inner
+        .session(session_id)
+        .ok_or_else(|| store.unknown_session(session_id))?;
+
+    let orphan = state.thread(thread_id).is_none();
+    let has_orphan_turns = orphan && crate::store::threads::orphan_has_turns(state, thread_id);
+
+    if !orphan || state.invalid_threads.contains_key(thread_id) || has_orphan_turns {
+        return Ok(());
+    }
+
+    Err(api::missing_in("thread", thread_id, session_id))
+}
+
 /// `DELETE {root}/sessions/{session_id}/threads/{thread_id}` (`api.ts:3464-3503`).
 ///
-/// The cascade is the part a client must report, so both figures are counted off the roster BEFORE
-/// the removal (`api.ts:3470-3475`): descendants are the host rows whose owner chain reaches this
-/// conversation, and removed turns are the rows addressed to it.
+/// The store performs the shared soft delete and returns the retired-set counts alongside its
+/// internal receipt. The wire shape stays the generated `DeleteThreadResult`: no new response
+/// field is introduced, and `revision` remains the roster counter.
 pub async fn delete_session_thread(ctx: &mut Ctx) -> ApiResult {
     let session_id = session_of(ctx);
     let thread_id = ctx.param("thread_id").to_owned();
 
     require_session(ctx, &session_id)?;
-    require_thread(ctx, &session_id, &thread_id)?;
-
-    // The counts come first, from the live state, because afterwards the rows are gone and the
-    // receipt could only guess.
-    let (descendants, removed_turns) = {
-        let store = ctx.runtime.store.as_ref();
-        let inner = store.lock();
-        let state = inner
-            .session(&session_id)
-            .ok_or_else(|| store.unknown_session(&session_id))?;
-
-        let descendants = state
-            .thread_ids()
-            .into_iter()
-            .filter(|candidate| candidate != &thread_id)
-            .filter(|candidate| {
-                state.thread(candidate).is_some_and(|thread| {
-                    thread.origin == crate::store::origin_str(contract::ThreadOrigin::Host)
-                }) && is_descendant(state, candidate, &thread_id)
-            })
-            .count();
-
-        let turns = state
-            .turn_ids()
-            .into_iter()
-            .filter(|turn_id| {
-                state.turn(turn_id).is_some_and(|turn| {
-                    turn.record.thread_id.as_deref() == Some(thread_id.as_str())
-                })
-            })
-            .count();
-
-        (
-            u64::try_from(descendants).unwrap_or(u64::MAX),
-            u64::try_from(turns).unwrap_or(u64::MAX),
-        )
-    };
+    require_delete_thread(ctx, &session_id, &thread_id)?;
 
     let store = ctx.runtime.store.as_ref();
-    let _deleted = store.delete_thread(&session_id, &thread_id).await?;
+    let deleted = store
+        .delete_thread(&session_id, &thread_id)
+        .await
+        .map_err(|error| {
+            if error.status == 404 && error.message == format!("Unknown thread \"{thread_id}\".") {
+                api::missing_in("thread", &thread_id, &session_id)
+            } else {
+                error
+            }
+        })?;
 
-    // `api.ts:3485` quotes the roster counter the store's `thread.removed` signal just moved, and
-    // `:3483` bumps the session row - which this port's store already does inside the same commit
-    // (`store/threads.rs:431`), so the route does not bump it a second time.
+    let descendants = deleted
+        .get("removedDescendants")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let removed_turns = deleted
+        .get("removedTurns")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    // The store bumped this counter in the same commit as the inactive ledger and roster events.
     let revision = ctx.revision("threads", Some(&session_id));
-
     let result = contract::DeleteThreadResult {
         deleted: true,
         thread_id,
@@ -299,33 +299,6 @@ pub async fn post_thread_cancel(ctx: &mut Ctx) -> ApiResult {
     let _ = store.bump_session(&session_id);
 
     Ok(api::with_revision(200, body, revision))
-}
-
-/// `isDescendant` (`api.ts:3505-3520`): true when `candidate`'s owner chain reaches `ancestor`.
-///
-/// The walk is bounded at 64 hops, exactly as TS bounds it, because a document written by hand could
-/// name an owner cycle and this read runs inside the store guard.
-fn is_descendant(state: &crate::store::SessionState, candidate: &str, ancestor: &str) -> bool {
-    let mut current = state
-        .thread(candidate)
-        .and_then(|thread| thread.owner_thread_id.clone());
-    let mut depth = 0;
-
-    while let Some(owner) = current
-        && depth < 64
-    {
-        if owner == ancestor {
-            return true;
-        }
-
-        current = state
-            .thread(&owner)
-            .and_then(|thread| thread.owner_thread_id.clone());
-
-        depth += 1;
-    }
-
-    false
 }
 
 /// The enum form of one `status` filter value. `api::enum_param` already proved the spelling is one

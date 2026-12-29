@@ -313,7 +313,7 @@ async fn registry_page_selection_shares_instance_logs_and_context_state() {
     let fixture = Fixture::new();
     let path = fixture.path("selection.json");
     let launcher = Arc::new(StubLauncher::default());
-    let registry = BrowserRegistry::new(launcher.clone(), posture(), 2);
+    let registry = BrowserRegistry::new_legacy(launcher.clone(), posture(), 2);
     registry
         .start(InstanceRequest {
             url: Some("https://example.test/login".to_string()),

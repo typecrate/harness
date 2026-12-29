@@ -47,7 +47,7 @@ fn options() -> Option<BrowserOptions> {
 }
 
 fn registry(options: BrowserOptions) -> Arc<BrowserRegistry<ChromiumInstanceLauncher>> {
-    Arc::new(BrowserRegistry::new(
+    Arc::new(BrowserRegistry::new_legacy(
         Arc::new(ChromiumInstanceLauncher::new(options)),
         GatePosture {
             allow_private_hosts: true,

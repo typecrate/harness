@@ -146,13 +146,40 @@ fn deleting_required_chat_is_a_conflict_without_a_tombstone() {
 }
 
 #[test]
-fn custom_saved_row_recreates_and_clears_an_ordinary_tombstone() {
+fn deleted_custom_manifest_descriptor_stays_tombstoned() {
     let manifest = parse(document());
     let deployment = manifest
         .compose(&strings(&["extra", "general"]))
-        .expect("custom row is newer than its tombstone");
-    assert!(deployment.descriptor("extra").is_some());
-    assert_eq!(deployment.deleted_builtins, strings(&["general"]));
+        .expect("the durable deletion tombstones compose");
+    assert!(deployment.descriptor("extra").is_none());
+    assert_eq!(deployment.deleted_builtins, strings(&["extra", "general"]));
+    assert_eq!(
+        deployment.manifest_custom,
+        strings(&["pure", "extra"]),
+        "origin metadata survives even when the descriptor is suppressed"
+    );
+}
+
+#[test]
+fn deleting_a_custom_manifest_descriptor_records_its_restart_tombstone() {
+    let manifest = parse(document());
+    let mut deployment = composed(document());
+    let receipt = deployment.delete("pure").expect("pure is deletable");
+
+    assert!(receipt.deleted);
+    assert!(receipt.tombstoned);
+    assert!(
+        receipt.restored_by_restart,
+        "a composition-only custom delete has no durable root of its own"
+    );
+    assert!(!deployment.names().contains(&"pure".to_string()));
+    assert_eq!(deployment.deleted_builtins, strings(&["pure"]));
+
+    let restarted = manifest
+        .compose(&deployment.deleted_builtins)
+        .expect("the tombstone composes on a fresh process");
+    assert!(!restarted.names().contains(&"pure".to_string()));
+    assert!(restarted.descriptor("extra").is_some());
 }
 
 #[test]

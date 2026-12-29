@@ -1114,7 +1114,7 @@ fn make_registry(
     launcher: Arc<StubLauncher>,
     max_instances: usize,
 ) -> BrowserRegistry<StubLauncher> {
-    BrowserRegistry::new(launcher, offline_posture(), max_instances)
+    BrowserRegistry::new_legacy(launcher, offline_posture(), max_instances)
 }
 
 fn request() -> InstanceRequest {
@@ -1122,25 +1122,27 @@ fn request() -> InstanceRequest {
 }
 
 #[tokio::test]
-async fn ids_are_monotonic_per_harness_and_never_reused() {
+async fn ids_are_uuid_v4_and_never_reused() {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = make_registry(Arc::clone(&launcher), 4);
+    let registry = BrowserRegistry::new(Arc::clone(&launcher), offline_posture(), 4);
 
     let first = registry.start(request()).await.expect("must start");
-    assert_eq!(first.id, "browser-1");
-
-    // Kill it, start again: the counter does NOT rewind.
-    assert_eq!(
-        registry.kill("browser-1").await.expect("must kill"),
-        "browser-1"
-    );
+    assert_eq!(registry.kill(&first.id).await.expect("must kill"), first.id);
     let second = registry.start(request()).await.expect("must start");
-    assert_eq!(second.id, "browser-2");
 
-    // A restored harness is a NEW registry: it re-mints `browser-1` (in-memory only).
-    let restored = make_registry(Arc::new(StubLauncher::default()), 4);
+    // A restored harness is a NEW registry and cannot resurrect an earlier random id.
+    let restored = BrowserRegistry::new(Arc::new(StubLauncher::default()), offline_posture(), 4);
     let fresh = restored.start(request()).await.expect("must start");
-    assert_eq!(fresh.id, "browser-1");
+
+    for id in [&first.id, &second.id, &fresh.id] {
+        let suffix = id.strip_prefix("browser-").expect("the browser prefix");
+        let parsed = uuid::Uuid::parse_str(suffix).expect("the id suffix is a UUID");
+        assert_eq!(parsed.get_version_num(), 4);
+        assert_eq!(parsed.to_string(), suffix);
+    }
+    assert_ne!(first.id, second.id);
+    assert_ne!(first.id, fresh.id);
+    assert_ne!(second.id, fresh.id);
 }
 
 #[tokio::test]
@@ -2605,7 +2607,7 @@ async fn start_live_registry(
     fixture: &str,
 ) -> BrowserRegistry<ChromiumInstanceLauncher> {
     let launcher = Arc::new(ChromiumInstanceLauncher::new(options));
-    let registry = BrowserRegistry::new(launcher, offline_posture(), 4);
+    let registry = BrowserRegistry::new_legacy(launcher, offline_posture(), 4);
     let mut input = InstanceRequest::default();
     input.file = Some(live_fixture_path(fixture));
     input.viewport = live_viewport();
@@ -2713,7 +2715,7 @@ async fn run_live_popup_and_html_swap(options: BrowserOptions) {
 
     // Starting an HTML source swaps in a fresh internal target; it is not a popup receipt.
     let launcher = Arc::new(ChromiumInstanceLauncher::new(options));
-    let registry = BrowserRegistry::new(launcher, offline_posture(), 4);
+    let registry = BrowserRegistry::new_legacy(launcher, offline_posture(), 4);
     let mut input = InstanceRequest::default();
     input.html = Some((
         "<html><head><title>Internal</title></head><body>ok</body></html>".to_string(),

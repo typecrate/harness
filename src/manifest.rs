@@ -7,7 +7,7 @@
 //! `src/bin/server.rs` writes this document to a file or to stdout.
 //!
 //! IT IS RENDERED, NOT MAINTAINED. Every value below comes from one of three places the dispatcher
-//! itself reads: `api::ROUTES` (the 59 native templates x 81 operations `src/api/mod.rs` owns), `contract`
+//! itself reads: `api::ROUTES` (the 61 native templates x 83 operations `src/api/mod.rs` owns), `contract`
 //! (the mount, the stream path, the service name), and `listen`/`static_files` (the
 //! delivery surface). There is no second copy of any list, so the manifest cannot claim an operation
 //! the router does not mount - which is the same argument `api.ts:623-625` gives for compiling its own
@@ -236,8 +236,8 @@ mod tests {
         assert_eq!(document["api_root"], json!("/v1/harness"));
         assert_eq!(document["stream_path"], json!("/v1/harness/stream"));
         assert_eq!(document["version"], json!(crate::version()));
-        assert_eq!(document["counts"]["templates"], json!(59));
-        assert_eq!(document["counts"]["operations"], json!(81));
+        assert_eq!(document["counts"]["templates"], json!(61));
+        assert_eq!(document["counts"]["operations"], json!(83));
 
         // The verb split, in the contract's split order.
         assert_eq!(
@@ -251,7 +251,7 @@ mod tests {
                     row["operations"].as_u64().expect("a count")
                 ))
                 .collect::<Vec<String>>(),
-            vec!["GET=43", "POST=20", "PATCH=11", "DELETE=6", "PUT=1"]
+            vec!["GET=44", "POST=20", "PATCH=11", "DELETE=7", "PUT=1"]
         );
     }
 
@@ -262,7 +262,7 @@ mod tests {
         let document = manifest_document(None);
         let routes = document["routes"].as_array().expect("a route list");
 
-        assert_eq!(routes.len(), 59);
+        assert_eq!(routes.len(), 61);
         assert_eq!(
             routes.first().expect("the first row"),
             &json!({
@@ -371,7 +371,7 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(operations.len(), 81);
+        assert_eq!(operations.len(), 83);
         for operation in &operations {
             let row = operation.as_object().expect("operation object");
             assert!(row.contains_key("request"), "missing request mapping");

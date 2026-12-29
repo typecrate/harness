@@ -1715,9 +1715,9 @@ async fn the_manifest_subcommand_writes_the_table_the_router_mounts() {
 
     // The counts are the dispatcher's own, from the table `src/api/mod.rs` owns. T27 mounted the
     // last three held-back operations (regenerate, sample, sample/stream). The TypeScript contract
-    // remains 55/77; the native manifest adds exactly four knowledge controls for 59/81.
-    assert_eq!(parsed["counts"]["templates"], Value::Number(59.into()));
-    assert_eq!(parsed["counts"]["operations"], Value::Number(81.into()));
+    // remains 57/79; the native manifest adds exactly four knowledge controls for 61/83.
+    assert_eq!(parsed["counts"]["templates"], Value::Number(61.into()));
+    assert_eq!(parsed["counts"]["operations"], Value::Number(83.into()));
     assert_eq!(parsed["api_root"], Value::String("/v1/harness".to_owned()));
     assert_eq!(
         parsed["version"],
@@ -1759,6 +1759,8 @@ async fn the_manifest_subcommand_writes_the_table_the_router_mounts() {
         parsed["delivery_surface"]["not_found"]["body"],
         Value::String(PLAIN_BODY.to_owned())
     );
+    // Generic standalone harness policy is 5181 (`listen::DEFAULT_PORT`); chat 5182 and the
+    // services gateway 8000 are independent listeners, not this manifest's default.
     assert_eq!(parsed["listen"]["default_port"], Value::Number(5181.into()));
     assert_eq!(
         parsed["listen"]["default_host"],
@@ -1773,7 +1775,7 @@ async fn the_manifest_subcommand_writes_the_table_the_router_mounts() {
     assert_eq!(
         serde_json::from_str::<Value>(&String::from_utf8_lossy(&stdout_form.stdout))
             .expect("stdout carries the same document")["counts"]["templates"],
-        Value::Number(59.into())
+        Value::Number(61.into())
     );
 
     // And the library's own document is the one the bin wrote: no second table anywhere.
@@ -2074,6 +2076,21 @@ async fn native_manifest_restart_preserves_sessions_and_unrelated_tombstones() {
             }
         })
     );
+    // Delete both ordinary custom manifest cards while this process is still alive. The durable
+    // tombstones, not the saved-row projection alone, must keep them gone in the next process.
+    for name in ["pure", "extra"] {
+        let deleted = client
+            .delete(format!("{base}/v1/harness/harnesses/{name}"))
+            .send()
+            .await
+            .expect("the custom manifest deletion completes");
+        assert_eq!(deleted.status(), StatusCode::OK);
+        let receipt: Value = deleted.json().await.expect("the deletion receipt is JSON");
+        assert_eq!(receipt["deleted"], true);
+        assert_eq!(receipt["tombstoned"], true);
+        assert_eq!(receipt["restored_by_restart"], false);
+    }
+
     let (_status, native_drained) = terminate(&mut native).await;
     assert_eq!(
         native_drained.lines().last(),
@@ -2085,7 +2102,10 @@ async fn native_manifest_restart_preserves_sessions_and_unrelated_tombstones() {
             .expect("the native checkpoint is readable"),
     )
     .expect("the native checkpoint is JSON");
-    assert_eq!(document["deleted"], serde_json::json!(["general"]));
+    assert_eq!(
+        document["deleted"],
+        serde_json::json!(["general", "pure", "extra"])
+    );
     let registry_names: Vec<String> = document["registry"]
         .as_array()
         .expect("the checkpoint has registry rows")
@@ -2097,10 +2117,7 @@ async fn native_manifest_restart_preserves_sessions_and_unrelated_tombstones() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(
-        registry_names,
-        vec!["chat".to_owned(), "pure".to_owned(), "extra".to_owned()]
-    );
+    assert_eq!(registry_names, vec!["chat".to_owned()]);
 
     let mut restarted = chat_child(&fixture.database, &args)
         .env("CHAT_ASSISTANT_DEPLOYMENT_MANIFEST", DEFAULT_A9)
@@ -2136,10 +2153,7 @@ async fn native_manifest_restart_preserves_sessions_and_unrelated_tombstones() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(
-        restarted_names,
-        vec!["chat".to_owned(), "pure".to_owned(), "extra".to_owned()]
-    );
+    assert_eq!(restarted_names, vec!["chat".to_owned()]);
     let (_status, restarted_drained) = terminate(&mut restarted).await;
     assert_eq!(
         restarted_drained.lines().last(),

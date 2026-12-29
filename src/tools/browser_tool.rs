@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::tools::InstanceOwner;
 use crate::tools::browser::BrowserRegistry;
 use crate::tools::browser::capture::{
     DEFAULT_INTERACTION_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, FILE_EXTENSIONS, TIMEOUT_MS_MAX,
@@ -662,6 +663,18 @@ pub async fn run<L: InstanceLauncher>(
     cwd: &Path,
     signal: &CancellationToken,
 ) -> Result<Value, String> {
+    run_owned(registry, arguments, cwd, signal, InstanceOwner::default()).await
+}
+
+/// The dispatch-owned form: only a `start` action consumes `owner`; every later action resolves
+/// the existing entry and therefore retains its original creator.
+pub async fn run_owned<L: InstanceLauncher>(
+    registry: &BrowserRegistry<L>,
+    arguments: &Value,
+    cwd: &Path,
+    signal: &CancellationToken,
+    owner: InstanceOwner,
+) -> Result<Value, String> {
     // A non-object argument reaches the body only as the empty object (the dispatch gate
     // refuses other shapes first); TS's `argumentRecord` maps the same input to `{}`.
     let empty = serde_json::Map::new();
@@ -781,10 +794,11 @@ pub async fn run<L: InstanceLauncher>(
             let outcome = tokio::select! {
                 biased;
                 () = signal.cancelled() => Err("browser start was cancelled.".to_string()),
-                outcome = registry.start_with_navigation_options(
+                outcome = registry.start_with_navigation_options_owned(
                     request,
                     popup_posture,
                     navigation,
+                    owner,
                 ) => outcome.map_err(|error| error.0),
             }?;
             let opened = registry

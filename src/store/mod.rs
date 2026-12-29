@@ -608,6 +608,9 @@ pub struct ThreadLane {
     /// cancel does not throw away the backlog of a CONVERSATION the operator did not name
     /// (`sessions.ts:7530 stopRequested`).
     pub stop_requested: bool,
+    /// Identifies the pump generation that owns this lane. Reviving a deleted row can retire a stale
+    /// between-turn pump without letting that pump clear the replacement pump's flag.
+    pub pump_generation: u64,
 }
 
 /// A run this store is executing right now (`ActiveThreadRun`, `sessions.ts:642`).
@@ -744,6 +747,12 @@ pub struct StoreInner {
     /// (`sessions.ts:946`), the `Map`'s insertion order, NOT `createdAt` descending. Keeping the order in
     /// its own list is what lets a delete remove one entry without renumbering the rest.
     pub session_order: Vec<String>,
+    /// Session id -> canonical harness name while that session's DELETE is still in flight.
+    ///
+    /// The row is removed before the asynchronous browser/canvas disposal finishes. Keeping the
+    /// marker beside the row (rather than in the durable document) lets a concurrent harness
+    /// DELETE refuse until disposal has settled, without counting that same id twice.
+    pub session_removals: BTreeMap<String, String>,
     /// Tombstones of sessions dropped on idle or eviction.
     pub expired: Vec<ExpiredSession>,
     /// Per-session journals. They live HERE and not on [`SessionState`] because a [`HarnessJournal`] owns
@@ -935,6 +944,29 @@ impl StoreInner {
         self.sessions.values_mut()
     }
 
+    /// The number of distinct sessions that still own `harness`.
+    ///
+    /// Restored and live sessions share `sessions`, so one map scan covers both. A removing session
+    /// can already have been removed from that map; its marker closes that gap. The id set makes
+    /// the count stable while the marker and the row overlap during the first deletion pass.
+    #[must_use]
+    pub fn session_ownership_count(&self, harness: &str) -> usize {
+        let mut ids = HashSet::new();
+        ids.extend(
+            self.sessions
+                .iter()
+                .filter(|(_, state)| state.harness() == harness)
+                .map(|(id, _)| id.as_str()),
+        );
+        ids.extend(
+            self.session_removals
+                .iter()
+                .filter(|(_, owner)| owner.as_str() == harness)
+                .map(|(id, _)| id.as_str()),
+        );
+        ids.len()
+    }
+
     /// Every collection empty, the host view NOT included: the three host fields have no sane
     /// default of their own (a registry needs the deployment settings), so [`Store::open`] supplies
     /// them and this fills the rest. It replaces the `Default` derive the T3 port used while the
@@ -944,6 +976,7 @@ impl StoreInner {
         Self {
             sessions: BTreeMap::new(),
             session_order: Vec::new(),
+            session_removals: BTreeMap::new(),
             expired: Vec::new(),
             journals: BTreeMap::new(),
             diagnostics: Vec::new(),
@@ -1893,7 +1926,7 @@ impl Store {
 
     /// Dispose ONE session's browser instances (W4b; TS harness `dispose()` on teardown):
     /// the session's registry leaves the map and kills its live instances. The session's
-    /// NEXT use mints a fresh EMPTY registry — a restored session re-mints `browser-1` (no
+    /// NEXT use mints a fresh EMPTY registry — a restored session re-mints `browser-<uuid>` (no
     /// persistence, no resurrection).
     pub async fn dispose_browser_instances(&self, session_id: &str) {
         if let Some(hosts) = self.browser_hosts.get() {
@@ -1912,12 +1945,58 @@ impl Store {
     /// session-delete hook runs this and the RESET path deliberately does not — a reset
     /// keeps its canvases (TS `harness.ts:7771`: "`harness.dispose()` clears the scenes,
     /// and `reset()` does not"). The session's NEXT use mints a fresh EMPTY registry — a
-    /// restored session re-mints `canvas-1`. Synchronous: dropping the scenes IS the
+    /// restored session re-mints `canvas-<uuid>`. Synchronous: dropping the scenes IS the
     /// teardown.
     pub fn dispose_canvas_session(&self, session_id: &str) {
         if let Some(hosts) = self.canvas_hosts.get() {
             hosts.dispose_session(session_id);
         }
+    }
+
+    /// The deployment browser host map for session-scoped background-instance routes. This is a
+    /// lock-free collaborator accessor; callers must not hold the store inner guard while awaiting
+    /// browser operations.
+    #[must_use]
+    pub fn browser_instance_hosts(&self) -> Option<Arc<crate::tools::browser::BrowserHostMap>> {
+        self.browser_hosts.get().cloned()
+    }
+
+    /// The deployment canvas host map for the same inventory/disposal seam.
+    #[must_use]
+    pub fn canvas_instance_hosts(&self) -> Option<Arc<crate::tools::canvas::CanvasHostMap>> {
+        self.canvas_hosts.get().cloned()
+    }
+
+    /// Reusable post-commit thread-delete primitive. `thread_ids` is the caller's complete target
+    /// set (target + descendants + branches); only entries whose original creator is in that set
+    /// are closed. The returned tuple is `(browser_ids, canvas_ids)`. No store lock is held across
+    /// either asynchronous close, and unowned/other-thread entries survive.
+    pub async fn dispose_background_instances_for_threads(
+        &self,
+        session_id: &str,
+        thread_ids: &std::collections::HashSet<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let browser_hosts = self.browser_hosts.get().cloned();
+        let browser_ids = match browser_hosts {
+            Some(hosts) => {
+                hosts
+                    .dispose_session_thread_ids(session_id, thread_ids)
+                    .await
+            }
+            None => Vec::new(),
+        };
+
+        let canvas_hosts = self.canvas_hosts.get().cloned();
+        let canvas_ids = match canvas_hosts {
+            Some(hosts) => {
+                hosts
+                    .dispose_session_thread_ids(session_id, thread_ids)
+                    .await
+            }
+            None => Vec::new(),
+        };
+
+        (browser_ids, canvas_ids)
     }
 
     /// The provider trio the NEXT turn runs with, session override first
@@ -2152,7 +2231,7 @@ impl Store {
     /// store's host view IS the canonical whole-document source (it is what `set_host_view`/`sync_store`
     /// publish after every host write and what `build_runtime` seeds from the loaded document):
     /// `host_registry.to_records()` supplies every registry row (shipped and custom),
-    /// `deleted_names()` the built-in tombstones, and `host_config` the effective provider pair.
+    /// `deleted_names()` the durable tombstones, and `host_config` the effective provider pair.
     /// A session create or a toolbox commit therefore cannot win the file back from `PATCH /config`,
     /// `POST/PATCH/DELETE /harnesses`, or a delete tombstone.
     ///
@@ -2478,10 +2557,22 @@ impl SessionState {
         self.turns.get_mut(turn_id)
     }
 
-    /// Every conversation id in creation order.
+    /// Every conversation id in roster order, including retained inactive rows.
+    ///
+    /// `thread_order` contains only live roster members. Durable rows removed from that order are
+    /// appended by their durable sequence so lineage walks, model reads and the retirement ledger
+    /// can still find them without making them visible roster members.
     #[must_use]
     pub fn thread_ids(&self) -> Vec<String> {
-        self.thread_order.clone()
+        let mut ids = self.thread_order.clone();
+        let mut retained = self
+            .threads
+            .values()
+            .filter(|thread| !ids.contains(&thread.id))
+            .collect::<Vec<_>>();
+        retained.sort_by_key(|thread| thread.sequence);
+        ids.extend(retained.into_iter().map(|thread| thread.id.clone()));
+        ids
     }
 
     #[must_use]
@@ -2813,10 +2904,16 @@ impl SessionState {
         // so a restart can hide the retained turn even when its row is no longer in `core.threads`.
         // Existing ledger ids stay unioned: a later live row may revive through row-first precedence,
         // and a pruned row remains represented after this build's next save.
-        if let Some(inactive) = crate::store::read::inactive_thread_ids_of(self) {
-            record
-                .extra
-                .insert("inactiveThreads".into(), json!(inactive));
+        match crate::store::read::inactive_thread_ids_of(self) {
+            Some(inactive) => {
+                record
+                    .extra
+                    .insert("inactiveThreads".into(), json!(inactive));
+            }
+            // A revived live row (or a reset) must not leave an empty/stale ledger key behind.
+            None => {
+                record.extra.remove("inactiveThreads");
+            }
         }
 
         core.insert(
@@ -3055,10 +3152,16 @@ impl SessionState {
     /// The roster in creation order.
     #[must_use]
     pub fn thread_records_in_order(&self) -> Vec<&HarnessThreadRecord> {
-        self.thread_order
-            .iter()
-            .filter_map(|id| self.threads.get(id))
-            .collect()
+        // The live order and the retained inactive rows are two views of one durable map. Sorting
+        // the complete sequence keeps cap pruning and shard writes stable even after a soft delete
+        // removed the row from the live roster order.
+        let mut rows = self
+            .thread_ids()
+            .into_iter()
+            .filter_map(|id| self.threads.get(&id))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| row.sequence);
+        rows
     }
 
     /// The created-tool ledger in creation order.
@@ -4013,7 +4116,13 @@ impl Store {
 
         // 2b. Conversations, transcripts and labels.
         let threads: Vec<HarnessThreadRecord> = restore_threads(&core);
-        let thread_order: Vec<String> = threads.iter().map(|thread| thread.id.clone()).collect();
+        // Only live rows belong to the live roster order. Retained inactive rows remain in
+        // `threads_by_id`; `thread_ids()` appends them from the durable sequence for lineage reads.
+        let thread_order: Vec<String> = threads
+            .iter()
+            .filter(|thread| thread.inactive != Some(true))
+            .map(|thread| thread.id.clone())
+            .collect();
         let mut threads_by_id: HashMap<String, HarnessThreadRecord> = threads
             .into_iter()
             .map(|thread| (thread.id.clone(), thread))

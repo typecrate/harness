@@ -18,7 +18,7 @@ use typecrate_harness::tools::{catalogue, user_click};
 
 fn registry() -> (Arc<StubLauncher>, BrowserRegistry<StubLauncher>) {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = BrowserRegistry::new(
+    let registry = BrowserRegistry::new_legacy(
         Arc::clone(&launcher),
         GatePosture {
             allow_private_hosts: false,

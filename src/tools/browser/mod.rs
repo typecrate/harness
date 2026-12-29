@@ -37,21 +37,21 @@
 //! fallback — viewport set/restore and scroll — are on the trait, not hidden inside.
 //!
 //! **2. The registry** — [`BrowserRegistry`] is per-harness (one per harness instance,
-//! in-memory only, never restored: a restored harness re-mints `browser-1`). W4b: this
+//! in-memory only, never restored: a restored harness mints fresh UUID v4 ids). W4b: this
 //! crate serves every conversation through one store, so the store owns one registry per
 //! SESSION through [`hosts::BrowserHostMap`], and the harness's `dispose()` maps to the
 //! session-end disposal hook:
 //!
 //! ```text
 //! registry.start(StartInput { url | html | file, viewport, timeout_ms })
-//!     -> InstanceSummary { id: "browser-N", url, title (<=200 chars), started_at, blocked_navigation? }
+//!     -> InstanceSummary { id: "browser-<uuid>", url, title (<=200 chars), started_at, blocked_navigation? }
 //! registry.navigate(id, NavigateInput { url | html | file, timeout_ms }) -> InstanceSummary
 //! registry.list()  -> Vec<InstanceSummary>       // insertion order
 //! registry.kill(id) / registry.kill_all() / registry.dispose()
 //! ```
 //!
-//! ids are monotonic per harness and NEVER reused (a killed `browser-2` means the next
-//! start is `browser-3`); the cap (`max_instances`, default 4) counts in-flight launches;
+//! ids are random UUID v4 values and are never reused; the cap (`max_instances`, default 4)
+//! counts in-flight launches;
 //! one Chromium per instance, never shared, outside the pool; a disconnect evicts the
 //! entry; kill of an unknown id is a FAILURE, not a no-op; `kill_all` closes in parallel.
 //!

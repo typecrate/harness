@@ -93,9 +93,20 @@ pub fn global_config_document(config: &ServerConfig, hub: &EventHub) -> GlobalCo
 /// keeps a list row's shape unchanged.
 #[must_use]
 pub fn harness_card_of(definition: &HarnessDescriptor, hub: &EventHub) -> HarnessCard {
-    harness_card_of_revision(
+    harness_card_of_with_required(definition, hub, false)
+}
+
+/// Projects a card with the registry's deployment-required policy.
+#[must_use]
+pub fn harness_card_of_with_required(
+    definition: &HarnessDescriptor,
+    hub: &EventHub,
+    required: bool,
+) -> HarnessCard {
+    harness_card_of_revision_with_required(
         definition,
         hub.revision("definition", Some(&definition.name)),
+        required,
     )
 }
 
@@ -103,6 +114,16 @@ pub fn harness_card_of(definition: &HarnessDescriptor, hub: &EventHub) -> Harnes
 /// passes 0) or that already resolved the counter.
 #[must_use]
 pub fn harness_card_of_revision(definition: &HarnessDescriptor, revision: u64) -> HarnessCard {
+    harness_card_of_revision_with_required(definition, revision, false)
+}
+
+/// The same projection with an explicit deployment-required flag.
+#[must_use]
+pub fn harness_card_of_revision_with_required(
+    definition: &HarnessDescriptor,
+    revision: u64,
+    required: bool,
+) -> HarnessCard {
     HarnessCard {
         name: definition.name.clone(),
         title: definition.title.clone(),
@@ -119,6 +140,7 @@ pub fn harness_card_of_revision(definition: &HarnessDescriptor, revision: u64) -
         // `default_model` exactly like the override map it sits beside).
         default_model: definition.default_model.clone(),
         builtin: definition.builtin,
+        required,
         definition_revision: revision,
     }
 }
@@ -132,10 +154,22 @@ pub fn harness_definition_of(
     hub: &EventHub,
     agents: &AgentCatalogue,
 ) -> HarnessDefinition {
-    harness_definition_of_revision(
+    harness_definition_of_with_required(definition, hub, agents, false)
+}
+
+/// The identified read with the registry's deployment-required policy.
+#[must_use]
+pub fn harness_definition_of_with_required(
+    definition: &HarnessDescriptor,
+    hub: &EventHub,
+    agents: &AgentCatalogue,
+    required: bool,
+) -> HarnessDefinition {
+    harness_definition_of_revision_with_required(
         definition,
         hub.revision("definition", Some(&definition.name)),
         agents,
+        required,
     )
 }
 
@@ -146,8 +180,19 @@ pub fn harness_definition_of_revision(
     revision: u64,
     agents: &AgentCatalogue,
 ) -> HarnessDefinition {
+    harness_definition_of_revision_with_required(definition, revision, agents, false)
+}
+
+/// The identified read with an explicit revision and deployment-required flag.
+#[must_use]
+pub fn harness_definition_of_revision_with_required(
+    definition: &HarnessDescriptor,
+    revision: u64,
+    agents: &AgentCatalogue,
+    required: bool,
+) -> HarnessDefinition {
     HarnessDefinition {
-        card: harness_card_of_revision(definition, revision),
+        card: harness_card_of_revision_with_required(definition, revision, required),
         core_tools: Some(definition.core_tools()),
         // Emitted only when the harness overrides something, so a card that changes nothing keeps
         // its exact pre-R9 shape (`api-reads.ts:1052-1054`).

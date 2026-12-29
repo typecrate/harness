@@ -72,7 +72,7 @@ async fn start(
     fixture_name: &str,
     popup: PopupPosture,
 ) -> BrowserRegistry<ChromiumInstanceLauncher> {
-    let registry = BrowserRegistry::new(
+    let registry = BrowserRegistry::new_legacy(
         std::sync::Arc::new(ChromiumInstanceLauncher::new(options)),
         posture(),
         4,
@@ -92,7 +92,7 @@ async fn start_url(
     url: String,
     popup: PopupPosture,
 ) -> BrowserRegistry<ChromiumInstanceLauncher> {
-    let registry = BrowserRegistry::new(
+    let registry = BrowserRegistry::new_legacy(
         std::sync::Arc::new(ChromiumInstanceLauncher::new(options)),
         posture(),
         4,

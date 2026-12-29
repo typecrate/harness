@@ -10,7 +10,7 @@
 //!     door's body: resolve, capability, kind, registry guard, the target clamp, the
 //!     render, and the `toolMedia` tail;
 //!   * `src/engine/tools/browser/media.ts` `attachmentFor` (:91-108) — the attachment
-//!     tail with the canvas id as the file stem (`canvas-1.png` / `canvas-1-2.png`; the
+//!     tail with the canvas id as the file stem (`canvas-<uuid>.png` / `canvas-<uuid>-2.png`; the
 //!     `shot-` id prefix stays for every caller);
 //!   * `src/engine/tools/runtime/{canvas,userDraw,userView}.tool.ts` — the rows'
 //!     registration contracts (session-bound, searchable, `activation: canvas`).
@@ -36,6 +36,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 
 use crate::config::CanvasOptions;
 use crate::contract::{AttachmentKind, HarnessAttachment};
+use crate::tools::InstanceOwner;
 use crate::tools::browser::CapturedImage;
 use crate::tools::canvas::registry::{
     CanvasDrawInput, CanvasRegistry, CanvasRenderInput, CanvasStartInput, view_cancelled_message,
@@ -112,6 +113,16 @@ const CANVAS_ARGUMENT_NAMES: [&str; 4] = ["id", "width", "height", "background"]
 ///
 /// The action-table refusal or the registry's sentence, verbatim.
 pub async fn canvas(registry: &CanvasRegistry, arguments: &Value) -> Result<Value, String> {
+    canvas_owned(registry, arguments, InstanceOwner::default()).await
+}
+
+/// The dispatch-owned canvas door. Ownership is consumed only by `start`; list/kill/clear keep
+/// their existing model-facing receipts and later operations never reassign the entry owner.
+pub async fn canvas_owned(
+    registry: &CanvasRegistry,
+    arguments: &Value,
+    owner: InstanceOwner,
+) -> Result<Value, String> {
     let object = argument_record(arguments);
 
     // A missing `action` is "start", the same default `browser` gives its first action:
@@ -154,11 +165,14 @@ pub async fn canvas(registry: &CanvasRegistry, arguments: &Value) -> Result<Valu
                 );
             }
 
-            let result = registry.start(CanvasStartInput {
-                width: object.get("width").cloned(),
-                height: object.get("height").cloned(),
-                background: object.get("background").cloned(),
-            })?;
+            let result = registry.start_owned(
+                CanvasStartInput {
+                    width: object.get("width").cloned(),
+                    height: object.get("height").cloned(),
+                    background: object.get("background").cloned(),
+                },
+                owner,
+            )?;
 
             Ok(json!({
                 "id": result.id,
@@ -421,8 +435,8 @@ fn read_max_bytes(value: Option<&Value>) -> Result<Option<u64>, String> {
 }
 
 /// One fitted image → one validated attachment: `shot-N` ids (the prefix stays for every
-/// caller), `[Image N]` markers, the CANVAS id as the file stem (`canvas-1.png` first,
-/// then `canvas-1-2.png`), the decoded byte length as `size`, and the canonical base64
+/// caller), `[Image N]` markers, the CANVAS id as the file stem (`canvas-<uuid>.png` first,
+/// then `canvas-<uuid>-2.png`), the decoded byte length as `size`, and the canonical base64
 /// of the same bytes as `data` (TS `attachmentFor` with the file stem).
 fn attachment_for(image: &CapturedImage, index: usize, stem: &str) -> HarnessAttachment {
     let at = index + 1;

@@ -50,7 +50,7 @@ fn shipped_named(name: &str) -> HarnessDescriptor {
 #[test]
 fn native_composition_replaces_host_cards_and_preserves_unrelated_durable_state() {
     let deployment = manifest(DEFAULT_A9)
-        .compose(&strings(&["general", "retired-card", "pure"]))
+        .compose(&strings(&["general", "retired-card"]))
         .expect("the default A9 deployment composes");
     assert_eq!(deployment.names(), strings(&["chat", "pure", "extra"]));
 
@@ -176,6 +176,52 @@ fn native_composition_replaces_host_cards_and_preserves_unrelated_durable_state(
             .extra["futureMetadata"],
         json!({ "preserved": true })
     );
+
+    // An unrelated user-created row still needs no tombstone: deleting its row is the whole decision.
+    let before = registry.deleted_names();
+    let user = registry
+        .delete("saved-user")
+        .expect("the unrelated saved row deletes");
+    assert!(!user.tombstoned);
+    assert!(!user.restored_by_restart);
+    assert_eq!(registry.deleted_names(), before);
+    assert!(registry.get("saved-user").is_none());
+}
+
+#[test]
+fn deleted_custom_manifest_cards_stay_gone_on_a_fresh_native_restore() {
+    let settings = ServerConfig::default().settings();
+    let agents = AgentCatalogue::builtin();
+    let deployment = manifest(DEFAULT_A9)
+        .compose_without_tombstones()
+        .expect("the native manifest composes");
+    let mut registry = HarnessRegistry::from_native(&settings, &deployment, Vec::new(), &agents)
+        .expect("the initial native registry restores");
+    // Keep the pre-delete rows deliberately: restore must honor the tombstones even if an older
+    // document still contains the rows that deletion would normally have removed.
+    let saved_rows = registry.to_records();
+
+    let pure = registry.delete("pure").expect("pure can be deleted");
+    let extra = registry.delete("extra").expect("extra can be deleted");
+    assert!(pure.tombstoned);
+    assert!(extra.tombstoned);
+    assert!(!pure.restored_by_restart);
+    assert!(!extra.restored_by_restart);
+    assert_eq!(registry.names(), strings(&["chat"]));
+    assert_eq!(registry.deleted_names(), strings(&["pure", "extra"]));
+
+    // A fresh composition reads the durable tombstones before from_native merges saved rows.
+    let restarted_deployment = manifest(DEFAULT_A9)
+        .compose(&registry.deleted_names())
+        .expect("the fresh native process composes with deletion tombstones");
+    let restarted =
+        HarnessRegistry::from_native(&settings, &restarted_deployment, saved_rows, &agents)
+            .expect("the fresh native registry restores");
+
+    assert_eq!(restarted.names(), strings(&["chat"]));
+    assert_eq!(restarted.deleted_names(), strings(&["pure", "extra"]));
+    assert!(restarted.get("pure").is_none());
+    assert!(restarted.get("extra").is_none());
 }
 
 #[test]
@@ -193,6 +239,22 @@ fn required_custom_card_survives_include_shipped_false_and_deletion_is_a_conflic
     )
     .expect("required custom registry restores");
     assert_eq!(registry.names(), strings(&["chat", "pure"]));
+    let cards = registry.cards();
+    assert!(
+        cards
+            .iter()
+            .find(|card| card.name == "chat")
+            .expect("chat card")
+            .required
+    );
+    assert!(
+        cards
+            .iter()
+            .find(|card| card.name == "pure")
+            .expect("pure card")
+            .required,
+        "required is deployment policy, not builtin provenance"
+    );
     assert_eq!(
         registry.required_presets().to_vec(),
         strings(&["chat", "pure"])
@@ -257,6 +319,28 @@ fn native_plugin_catalogue_is_explicit_and_default_catalogue_is_unchanged() {
             "chat-preload"
         ]
     );
+}
+
+#[tokio::test]
+async fn memory_delete_receipt_reports_manifest_restore() {
+    let _slot = RUNTIME_TEST_LOCK.lock().await;
+    harness_runtime::clear_runtime_cache();
+    let root = RuntimeRoot::memory_with_hint("Temp/r-c-memory-delete-receipt");
+    harness_runtime::prepare_chat_deployment_text(&root, DEFAULT_A9)
+        .expect("the manifest registers for the isolated memory root");
+    let rt = harness_runtime::runtime_for_chat_root(&root, ServerConfig::default())
+        .expect("the memory runtime builds");
+
+    let receipt = rt.delete_harness("pure").expect("pure deletes");
+    assert!(receipt.tombstoned);
+    assert!(
+        receipt.restored_by_restart,
+        "a memory root cannot durably retain the manifest tombstone"
+    );
+
+    harness_runtime::evict_runtime_root(&root);
+    drop(rt);
+    drop(root);
 }
 
 #[tokio::test]

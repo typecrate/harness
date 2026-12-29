@@ -174,7 +174,7 @@ async fn live_denied_downloads_are_attributed_without_saving_files() {
     });
 
     let launcher = Arc::new(ChromiumInstanceLauncher::new(options));
-    let registry = BrowserRegistry::new(
+    let registry = BrowserRegistry::new_legacy(
         launcher,
         GatePosture {
             allow_private_hosts: true,

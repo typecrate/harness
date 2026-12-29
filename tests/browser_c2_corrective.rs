@@ -40,7 +40,7 @@ fn options() -> BrowserOptions {
 
 fn registry() -> (Arc<StubLauncher>, Arc<BrowserRegistry<StubLauncher>>) {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = Arc::new(BrowserRegistry::new(
+    let registry = Arc::new(BrowserRegistry::new_legacy(
         Arc::clone(&launcher),
         GatePosture {
             allow_private_hosts: false,

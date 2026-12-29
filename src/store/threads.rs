@@ -41,6 +41,24 @@ pub fn unknown_thread(thread_id: &str) -> ApiError {
     ApiError::not_found(format!("Unknown thread \"{thread_id}\"."))
 }
 
+/// Maps the model door's string refusals onto the REST route's status contract without changing
+/// the model-facing sentences. Running work is a conflict, permanent defaults/branch addresses and
+/// ambiguous labels are bad requests, and an unknown target remains a 404.
+fn rest_delete_error(thread_id: &str, message: String) -> ApiError {
+    if message == thread_not_available(thread_id) {
+        unknown_thread(thread_id)
+    } else if message.contains("is running") || message.contains("still has live work") {
+        ApiError::conflict(message)
+    } else if message.contains("agent's own conversation")
+        || message.contains("fork record")
+        || message.contains("Thread label")
+    {
+        ApiError::bad_request(message)
+    } else {
+        ApiError::conflict(message)
+    }
+}
+
 /// The roster is full, as the ROSTER route answers it (`POST /sessions/{id}/threads`): **500** carrying
 /// the runtime's own remedy sentence, UNWRAPPED.
 ///
@@ -196,6 +214,7 @@ impl SessionState {
                 // A fresh lane is idle until `spawn_pump` takes the flag.
                 pumping: false,
                 stop_requested: false,
+                pump_generation: 0,
             });
 
         record
@@ -258,6 +277,7 @@ impl SessionState {
                 queue: Vec::new(),
                 pumping: false,
                 stop_requested: false,
+                pump_generation: 0,
             });
         self.branch_threads.insert(record.id.clone());
 
@@ -377,6 +397,7 @@ impl SessionState {
                 queue: Vec::new(),
                 pumping: false,
                 stop_requested: false,
+                pump_generation: 0,
             });
 
         default_id
@@ -437,10 +458,261 @@ impl SessionState {
         if self.active_thread.as_deref() == Some(thread_id) {
             // The default conversation is the next one in creation order, which is what TS's
             // `activeThreadId` falls back to after a delete (`sessions.ts:8372`).
-            self.active_thread = self.thread_ids().into_iter().next();
+            self.active_thread = self.thread_ids().into_iter().find(|candidate| {
+                self.threads
+                    .get(candidate)
+                    .is_some_and(|thread| thread.inactive != Some(true))
+            });
         }
 
         dropped
+    }
+}
+
+/// Clears the work that a released conversation can no longer execute.
+///
+/// The turn records themselves are durable and stay in `turns`; only their backlog positions and
+/// live steering channels are released. The returned ids are the queued turns that must be
+/// cancelled by the caller's common settlement pass.
+fn clear_thread_backlog(state: &mut SessionState, thread_id: &str) -> Vec<String> {
+    let mut dropped = Vec::new();
+
+    if let Some(lane) = state.lanes.get_mut(thread_id) {
+        dropped.extend(std::mem::take(&mut lane.queue));
+        // A pump between two turns still owns the lane flag. Keep that flag from admitting a new
+        // turn after the release; an idle lane is removed by `release_thread_resources`.
+        lane.stop_requested = true;
+    }
+
+    // The legacy queue is the pre-lane backlog. It can still name a turn whose roster row was
+    // detached by an older build, so the turn record (not the roster) is the authority here.
+    state.queue.retain(|turn_id| {
+        let addressed_here = state
+            .turns
+            .get(turn_id)
+            .and_then(|turn| turn.record.thread_id.as_deref())
+            .is_some_and(|owner| owner == thread_id);
+
+        if addressed_here {
+            dropped.push(turn_id.clone());
+        }
+
+        !addressed_here
+    });
+
+    if let Some(pending) = state.steer_mailbox.remove(thread_id) {
+        let count = u64::try_from(pending.len()).unwrap_or(u64::MAX);
+        state.steer_active = state.steer_active.saturating_sub(count);
+    }
+    state.steer_tx.remove(thread_id);
+
+    dropped
+}
+
+/// Releases the live roster handles while retaining the durable conversation row.
+///
+/// `thread_order` loses the id from the LIVE roster, while `threads` and the sequence-sorted
+/// durable projection retain the row and its transcript shard. Labels and idle lanes must not keep
+/// a deleted address or queue alive; an active pump is left as a single-flight tombstone until
+/// `end_pump` drains it.
+fn release_thread_resources(state: &mut SessionState, thread_id: &str) {
+    // Remove the id from the LIVE roster order. `thread_ids()` still appends this retained row
+    // from `threads` for lineage reads, and `thread_records_in_order` serializes it for durability.
+    state.thread_order.retain(|existing| existing != thread_id);
+    state.thread_labels.remove(thread_id);
+
+    if state.lanes.get(thread_id).is_some_and(|lane| !lane.pumping) {
+        state.lanes.remove(thread_id);
+    }
+
+    if state.active_thread.as_deref() == Some(thread_id) {
+        // Pick the first LIVE conversation, never another retained inactive row. If the family was
+        // the whole roster, the session correctly has no default conversation.
+        state.active_thread = state.thread_ids().into_iter().find(|candidate| {
+            state
+                .threads
+                .get(candidate)
+                .is_some_and(|thread| thread.inactive != Some(true))
+        });
+    }
+}
+
+/// Persists the deletion evidence even when a row was pruned or an older hard-detach left only
+/// turns behind. The reader unions this ledger with row markers, so both representations converge
+/// on the same sorted `inactive_thread_ids` after a restart.
+fn mark_inactive_ledger(state: &mut SessionState, thread_ids: &[String]) {
+    let mut ledger = read::inactive_thread_ids_of(state).unwrap_or_default();
+    ledger.extend(thread_ids.iter().cloned());
+    ledger.sort();
+    ledger.dedup();
+
+    state
+        .record
+        .extra
+        .insert("inactiveThreads".to_owned(), json!(ledger));
+}
+
+/// Undo data for host resume's revival of one soft-deleted row.
+///
+/// The whole live-order/label/active-thread projections are cheap bounded snapshots and make a
+/// failed resume write restore every revival side effect, not just the row's two marker fields.
+#[derive(Clone, Debug)]
+pub(crate) struct ThreadReactivationUndo {
+    inactive: Option<bool>,
+    inactive_at: Option<u64>,
+    order: Vec<String>,
+    labels: std::collections::BTreeMap<String, String>,
+    ledger: Option<Value>,
+    active_thread: Option<String>,
+    lane: Option<store::ThreadLane>,
+}
+
+/// Revives a soft-deleted conversation for the host resume route.
+///
+/// Returns `None` for an already-live row (the route's no-op case) or a missing row. A live row
+/// always wins over a stale ledger entry: the row marker is cleared, its original sequence position
+/// is restored, its label is rebound, and only this id is removed from the durable ledger.
+pub(crate) fn reactivate_thread(
+    state: &mut SessionState,
+    thread_id: &str,
+) -> Option<ThreadReactivationUndo> {
+    let (sequence, label) = {
+        let thread = state.threads.get(thread_id)?;
+        if thread.inactive != Some(true) {
+            return None;
+        }
+        (thread.sequence, thread.label.clone())
+    };
+
+    let undo = ThreadReactivationUndo {
+        inactive: state
+            .threads
+            .get(thread_id)
+            .and_then(|thread| thread.inactive),
+        inactive_at: state
+            .threads
+            .get(thread_id)
+            .and_then(|thread| thread.inactive_at),
+        order: state.thread_order.clone(),
+        labels: state.thread_labels.clone(),
+        ledger: state.record.extra.get("inactiveThreads").cloned(),
+        active_thread: state.active_thread.clone(),
+        lane: state.lanes.get(thread_id).cloned(),
+    };
+
+    if let Some(thread) = state.threads.get_mut(thread_id) {
+        thread.inactive = None;
+        thread.inactive_at = None;
+    }
+
+    // Restore creation order among LIVE rows. `thread_ids()` still appends retained inactive rows
+    // for lineage/durability, but this vector is the canonical visible roster order.
+    state.thread_order.retain(|existing| existing != thread_id);
+    let insertion = state
+        .thread_order
+        .iter()
+        .position(|existing| {
+            state
+                .threads
+                .get(existing)
+                .is_some_and(|thread| thread.sequence > sequence)
+        })
+        .unwrap_or(state.thread_order.len());
+    state.thread_order.insert(insertion, thread_id.to_owned());
+
+    if let Some(label) = label {
+        state.thread_labels.insert(thread_id.to_owned(), label);
+    }
+    clear_inactive_ledger(state, thread_id);
+
+    // If deletion left no usable default, the revived conversation is the new default. An existing
+    // live selection is left untouched when other conversations survive.
+    let active_is_missing = state.active_thread.as_deref().is_none_or(|active| {
+        state
+            .threads
+            .get(active)
+            .is_none_or(|thread| thread.inactive == Some(true))
+    });
+    if active_is_missing {
+        state.active_thread = Some(thread_id.to_owned());
+    }
+
+    // Deletion leaves a between-turn pump behind with `pumping = true` and `stop_requested = true`.
+    // A genuinely active pump must keep its generation: it will claim the requeued row after its
+    // current turn settles. A stale between-turn pump is instead fenced by a fresh generation, so it
+    // cannot claim or clear the replacement pump's single-flight flag.
+    let run_attached = state
+        .lanes
+        .get(thread_id)
+        .is_some_and(|lane| lane.active_turn.is_some())
+        || state.active.iter().any(|run| run.thread_id == thread_id);
+    if let Some(lane) = state.lanes.get_mut(thread_id) {
+        lane.stop_requested = false;
+        if !run_attached && lane.pumping {
+            let generation = lane.pump_generation.wrapping_add(1);
+            *lane = store::ThreadLane {
+                thread_id: thread_id.to_owned(),
+                active_turn: None,
+                // Deletion already dropped the old backlog. The resume route appends the one row it
+                // is requeueing after this reset; no cancelled queue entry may leak back.
+                queue: Vec::new(),
+                pumping: false,
+                stop_requested: false,
+                pump_generation: generation,
+            };
+        }
+    }
+
+    Some(undo)
+}
+
+/// Restores every projection changed by [`reactivate_thread`] after a failed resume write.
+pub(crate) fn rollback_thread_reactivation(
+    state: &mut SessionState,
+    thread_id: &str,
+    undo: &ThreadReactivationUndo,
+) {
+    if let Some(thread) = state.threads.get_mut(thread_id) {
+        thread.inactive = undo.inactive;
+        thread.inactive_at = undo.inactive_at;
+    }
+    state.thread_order = undo.order.clone();
+    state.thread_labels = undo.labels.clone();
+    state.active_thread = undo.active_thread.clone();
+
+    // The lane reset is part of the same undo transaction. Restoring the old generation also lets
+    // a still-draining pre-revival pump finish its own cleanup after a failed resume write.
+    if let Some(lane) = &undo.lane {
+        state.lanes.insert(thread_id.to_owned(), lane.clone());
+    } else {
+        state.lanes.remove(thread_id);
+    }
+
+    if let Some(ledger) = &undo.ledger {
+        state
+            .record
+            .extra
+            .insert("inactiveThreads".to_owned(), ledger.clone());
+    } else {
+        state.record.extra.remove("inactiveThreads");
+    }
+}
+
+/// Removes one revived id from the durable retirement ledger, dropping the key when empty.
+fn clear_inactive_ledger(state: &mut SessionState, thread_id: &str) {
+    let remove_key = if let Some(value) = state.record.extra.get_mut("inactiveThreads") {
+        if let Some(ids) = value.as_array_mut() {
+            ids.retain(|id| id.as_str() != Some(thread_id));
+            ids.is_empty()
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+
+    if remove_key {
+        state.record.extra.remove("inactiveThreads");
     }
 }
 
@@ -484,14 +756,17 @@ impl SessionStore {
         Ok(state.context_lane_of(Some(thread_id)))
     }
 
-    /// Whether one session still holds a conversation (`api.threads.getContextLane`'s lookup
+    /// Whether one session still holds a LIVE conversation (`api.threads.getContextLane`'s lookup
     /// half, hoisted so a plugin can drop an undo marker for a purged conversation without
-    /// inventing a write).
+    /// inventing a write). Soft-deleted rows remain readable by id for audit, but are not live
+    /// execution targets and must not keep plugin undo state alive.
     #[must_use]
     pub fn has_thread(&self, session_id: &str, thread_id: &str) -> bool {
-        self.lock()
-            .session(session_id)
-            .is_some_and(|state| state.thread(thread_id).is_some())
+        self.lock().session(session_id).is_some_and(|state| {
+            state
+                .thread(thread_id)
+                .is_some_and(|thread| thread.inactive != Some(true))
+        })
     }
 
     /// Moves one conversation's display lane (`setThreadContextLane`).
@@ -860,19 +1135,23 @@ impl SessionStore {
             .values()
             .filter(|thread| thread.inactive != Some(true))
             .count();
+        // The stream contract carries exactly one `thread` row (no roster `total` member). Keep the
+        // store's legacy create receipt total separate from the wire event payload.
+        let event_payload = json!({ "thread": row.clone() });
         let payload = json!({
             "thread": row,
             "total": u64::try_from(total).unwrap_or(u64::MAX),
         });
 
-        let mut outcome = store::CommitOutcome::default();
-        outcome
-            .bumps
-            .push(("threads".to_owned(), Some(id.to_owned())));
-        outcome
-            .bumps
-            .push(("session".to_owned(), Some(id.to_owned())));
-        outcome = outcome.with_event(read_thread_emit("thread.upsert", id, &thread_id, &payload));
+        // `with_event` owns the roster and conversation bumps; adding `threads` here as well would
+        // advance the roster twice for one create and make REST/stream revisions disagree.
+        let mut outcome = store::CommitOutcome::touch(id);
+        outcome = outcome.with_event(read_thread_emit(
+            "thread.upsert",
+            id,
+            &thread_id,
+            &event_payload,
+        ));
 
         let revision = self
             .commit(&inner, id, &mut outcome)
@@ -944,95 +1223,266 @@ impl SessionStore {
     /// A conversation with work in flight refuses, because the run would outlive the roster row its events
     /// address; its BACKLOG is dropped by the delete, which is what "cancelled" means here.
     pub async fn delete_thread(&self, id: &str, thread_id: &str) -> Result<Value, ApiError> {
-        let mut inner = self.lock();
-        let state = inner
-            .session_mut(id)
-            .ok_or_else(|| store::session_not_found(id))?;
+        let (
+            revision,
+            released_ids,
+            deleted_thread_ids,
+            descendants,
+            removed_turns,
+            dropped_queued,
+        ) = {
+            let mut inner = self.lock();
+            let state = inner
+                .session_mut(id)
+                .ok_or_else(|| store::session_not_found(id))?;
 
-        if state.thread(thread_id).is_none() {
-            return Err(unknown_thread(thread_id));
-        }
+            let orphan = state.thread(thread_id).is_none();
+            let has_orphan_turns = orphan && orphan_has_turns(state, thread_id);
 
-        if state.active_run_of(thread_id).is_some() {
-            return Err(ApiError::conflict(format!(
-                "Thread \"{thread_id}\" still has live work; wait for it to stop before deleting it."
-            )));
-        }
-
-        // A conversation the store is still pumping has a lane with an active turn even when the run
-        // itself has already been handed to the executor.
-        if state
-            .lanes
-            .get(thread_id)
-            .and_then(|lane| lane.active_turn.as_ref())
-            .is_some()
-        {
-            return Err(session_busy_error(id, "delete this conversation"));
-        }
-
-        let at = crate::events::now_millis();
-        let before = state.durable_record();
-
-        // A conversation's DESCENDANTS go with it: their owner chain reaches this row, and a child
-        // whose parent is gone is unreachable plumbing (`api.ts:2522-2560`, and the contract's
-        // `removed_descendants` figure at `harness-api.ts:1447` exists for exactly this cascade).
-        let removed: Vec<String> = {
-            let mut names = vec![thread_id.to_owned()];
-            names.extend(descendant_threads(state, thread_id));
-
-            names
-        };
-        let mut dropped: Vec<String> = Vec::new();
-        for name in &removed {
-            dropped.extend(state.detach_thread(name));
-        }
-        dropped.sort();
-        dropped.dedup();
-
-        let dropped_queued = u64::try_from(dropped.len()).unwrap_or(u64::MAX);
-
-        for turn_id in &dropped {
-            if let Some(turn) = state.turn_mut(turn_id) {
-                turn.record.status =
-                    store::turn_status_str(contract::SessionTurnStatus::Cancelled).to_owned();
+            // A row-less legacy branch is still a branch address, not a conversation to soft-delete.
+            if orphan && let Some(branch) = state.branch_record_of(thread_id) {
+                return Err(rest_delete_error(thread_id, branch_delete_refusal(branch)));
             }
-        }
 
-        state.touch_idle(at, self.config.idle_ms);
+            if state
+                .thread(thread_id)
+                .is_some_and(|thread| thread.inactive == Some(true))
+                || (orphan
+                    && (!has_orphan_turns
+                        || read::inactive_thread_ids_of(state)
+                            .is_some_and(|ids| ids.iter().any(|id| id == thread_id))))
+            {
+                // REST does not make an already-retired id idempotent: the protocol's 404 tells the
+                // caller that the conversation is no longer discoverable. The model door retains its
+                // separate idempotent receipt behavior.
+                return Err(unknown_thread(thread_id));
+            }
 
-        let payload = json!({
-            "threadId": thread_id,
-            "droppedTurns": dropped,
-        });
+            if orphan && !has_orphan_turns {
+                return Err(unknown_thread(thread_id));
+            }
 
-        let mut outcome = store::CommitOutcome::default();
-        outcome
-            .bumps
-            .push(("threads".to_owned(), Some(id.to_owned())));
-        outcome
-            .bumps
-            .push(("turns".to_owned(), Some(id.to_owned())));
-        outcome
-            .bumps
-            .push(("queue".to_owned(), Some(id.to_owned())));
-        outcome
-            .bumps
-            .push(("session".to_owned(), Some(id.to_owned())));
-        outcome = outcome.with_event(read_thread_emit("thread.removed", id, thread_id, &payload));
+            if state.active_run_of(thread_id).is_some() {
+                return Err(ApiError::conflict(format!(
+                    "Thread \"{thread_id}\" still has live work; wait for it to stop before deleting it."
+                )));
+            }
 
-        let revision = self
-            .commit(&inner, id, &mut outcome)
-            .inspect_err(|_error| {
-                self.rollback_state(&mut inner, id, &before);
-            })?;
+            // A conversation the store is still pumping has a lane with an active turn even when the run
+            // itself has already been handed to the executor.
+            if state
+                .lanes
+                .get(thread_id)
+                .and_then(|lane| lane.active_turn.as_ref())
+                .is_some()
+            {
+                return Err(session_busy_error(id, "delete this conversation"));
+            }
+
+            let at = crate::events::now_millis();
+            let before = state.durable_record();
+            let previous_lanes = state.lanes.clone();
+            let previous_steer_tx = state.steer_tx.clone();
+            let previous_branch_records = state.branch_records.clone();
+            let previous_branch_threads = state.branch_threads.clone();
+
+            // Count the retired set BEFORE the mutation. Turns are retained, so these are retirement
+            // counts rather than destruction counts; the family includes branches whose rows may have
+            // been detached by the legacy implementation.
+            let family = delete_family(state, thread_id);
+            let descendants = descendant_threads(state, thread_id)
+                .into_iter()
+                .filter(|candidate| {
+                    state.thread(candidate).is_some_and(|thread| {
+                        thread.origin == store::origin_str(contract::ThreadOrigin::Host)
+                    })
+                })
+                .count();
+            let removed_turns = state
+                .turn_ids()
+                .into_iter()
+                .filter(|turn_id| {
+                    state.turn(turn_id).is_some_and(|turn| {
+                        turn.record
+                            .thread_id
+                            .as_deref()
+                            .is_some_and(|owner| family.iter().any(|candidate| candidate == owner))
+                    })
+                })
+                .count();
+            let dropped_queued = state
+                .queue
+                .iter()
+                .chain(state.lanes.values().flat_map(|lane| lane.queue.iter()))
+                .filter(|turn_id| {
+                    state.turn(turn_id).is_some_and(|turn| {
+                        turn.record
+                            .thread_id
+                            .as_deref()
+                            .is_some_and(|owner| family.iter().any(|candidate| candidate == owner))
+                    })
+                })
+                .count();
+
+            // Both REST and the model door use the same soft-delete mutation. REST asks it to retain
+            // branch rows as inactive audit records instead of performing the model door's hard purge.
+            let receipt = if orphan {
+                delete_orphan_thread(state, thread_id, true)
+            } else {
+                delete_thread_with_options(state, thread_id, true)
+            }
+            .map_err(|message| rest_delete_error(thread_id, message))?;
+
+            let mut released_ids = receipt["removedThreadIds"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|value| value.as_str().map(str::to_owned))
+                .collect::<Vec<String>>();
+            released_ids.extend(
+                receipt["removedBranchIds"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|value| value.as_str().map(str::to_owned)),
+            );
+            if released_ids.is_empty() {
+                released_ids.push(thread_id.to_owned());
+            }
+            // The durable family and the receipt's actual cascade are both needed: legacy pruning can
+            // remove a row while invocation-linked branches still need their owned instances closed.
+            let deleted_thread_ids = collect_deleted_thread_ids(&family, thread_id, &receipt);
+
+            state.touch_idle(at, self.config.idle_ms);
+
+            // Publish one roster invalidation per released id. Retained rows carry their inactive
+            // marker in a contract-valid full `thread` payload; row-less legacy/branch orphans use the
+            // pure `thread.removed` invalidation. Bumps are explicit and unique per resource, so a
+            // cascaded delete cannot move the roster counter once per descendant.
+            let mut outcome = store::CommitOutcome::default();
+            outcome
+                .bumps
+                .push(("threads".to_owned(), Some(id.to_owned())));
+            outcome
+                .bumps
+                .push(("turns".to_owned(), Some(id.to_owned())));
+            outcome
+                .bumps
+                .push(("queue".to_owned(), Some(id.to_owned())));
+            outcome
+                .bumps
+                .push(("session".to_owned(), Some(id.to_owned())));
+
+            for released in &released_ids {
+                let key = store::thread_key(id, released);
+                outcome.bumps.push(("thread".to_owned(), Some(key)));
+
+                if let Some(row) = read::thread_row_of(state, released) {
+                    outcome.events.push(read_thread_emit(
+                        "thread.upsert",
+                        id,
+                        released,
+                        &json!({ "thread": row }),
+                    ));
+                } else {
+                    outcome.events.push(read_thread_emit(
+                        "thread.removed",
+                        id,
+                        released,
+                        &json!({ "thread_id": released }),
+                    ));
+                }
+            }
+
+            let descendants = u64::try_from(descendants).unwrap_or(u64::MAX);
+            let removed_turns = u64::try_from(removed_turns).unwrap_or(u64::MAX);
+            let dropped_queued = u64::try_from(dropped_queued).unwrap_or(u64::MAX);
+            let revision = self
+                .commit(&inner, id, &mut outcome)
+                .inspect_err(|_error| {
+                    // `rollback_state` deliberately preserves live lanes/channels from the current
+                    // state. Put the pre-delete handles back first so a failed write cannot lose an
+                    // idle lane or a live steering channel while rebuilding the durable record.
+                    if let Some(state) = inner.sessions.get_mut(id) {
+                        state.lanes = previous_lanes.clone();
+                        state.steer_tx = previous_steer_tx.clone();
+                    }
+                    self.rollback_state(&mut inner, id, &before);
+                    if let Some(state) = inner.sessions.get_mut(id) {
+                        state.lanes = previous_lanes.clone();
+                        state.steer_tx = previous_steer_tx.clone();
+                        state.branch_records = previous_branch_records.clone();
+                        state.branch_threads = previous_branch_threads.clone();
+                    }
+                })?;
+
+            (
+                revision,
+                released_ids,
+                deleted_thread_ids,
+                descendants,
+                removed_turns,
+                dropped_queued,
+            )
+        };
+
+        // POST-COMMIT CLEANUP: the scoped store guard is released before either host's asynchronous
+        // close. Awaiting here gives REST callers a completion guarantee: when DELETE returns,
+        // every browser/canvas entry owned by the deleted family has finished disposal. A commit
+        // failure returns above this seam, so rollback can never lose live instances.
+        let _disposed = self
+            .dispose_background_instances_for_threads(id, &deleted_thread_ids)
+            .await;
 
         Ok(json!({
             "deleted": true,
             "threadId": thread_id,
             "sessionId": id,
             "droppedQueued": dropped_queued,
+            "removedDescendants": descendants,
+            "removedTurns": removed_turns,
+            "releasedThreadIds": released_ids,
             "revision": revision,
         }))
+    }
+
+    /// Schedules the synchronous model door's post-commit host cleanup.
+    ///
+    /// REST deletion awaits the same primitive directly. `threadDelete` cannot await without
+    /// changing its public synchronous port, so it spawns onto the current Tokio runtime and
+    /// returns after the durable save; cleanup is therefore best-effort asynchronous from that
+    /// caller's perspective. Outside a runtime, a short-lived current-thread runtime on a dedicated
+    /// thread provides the same safe fallback instead of dropping the cleanup.
+    fn schedule_background_instance_disposal(
+        &self,
+        session_id: &str,
+        thread_ids: std::collections::HashSet<String>,
+    ) {
+        let session_id = session_id.to_owned();
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let store = self.clone();
+            handle.spawn(async move {
+                store
+                    .dispose_background_instances_for_threads(&session_id, &thread_ids)
+                    .await;
+            });
+            return;
+        }
+
+        let store = self.clone();
+        std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime
+                .block_on(store.dispose_background_instances_for_threads(&session_id, &thread_ids));
+        });
     }
 }
 
@@ -1087,6 +1537,127 @@ fn descendant_threads(state: &SessionState, root: &str) -> Vec<String> {
     }
 
     found
+}
+
+/// The complete persistent/branch family touched by a delete, including an orphan whose root row
+/// is already gone. Branch ownership is expanded to a fixed point so nested forks cannot escape
+/// the cascade merely because their immediate parent was detached by an older build.
+fn delete_family(state: &SessionState, root: &str) -> Vec<String> {
+    let mut family = vec![root.to_owned()];
+    family.extend(descendant_threads(state, root));
+
+    loop {
+        let before = family.len();
+        for branch in &state.branch_records {
+            let owned = branch
+                .thread_id
+                .as_deref()
+                .is_some_and(|owner| family.iter().any(|id| id == owner))
+                || branch
+                    .source_thread_id
+                    .as_deref()
+                    .is_some_and(|owner| family.iter().any(|id| id == owner))
+                || branch
+                    .source_branch_id
+                    .as_deref()
+                    .is_some_and(|owner| family.iter().any(|id| id == owner))
+                || family.contains(&branch.branch_id);
+
+            if owned && !family.contains(&branch.branch_id) {
+                family.push(branch.branch_id.clone());
+            }
+        }
+
+        if family.len() == before {
+            break;
+        }
+    }
+
+    family
+}
+
+/// The complete ownership set for background-instance disposal.
+///
+/// `family` is captured BEFORE the mutation (retained inactive rows and pruned legacy rows still
+/// matter), while the receipt supplies invocation-linked branch ids found during the actual cascade.
+/// The root is always included so a row-less turn-only orphan still closes its own entries.
+fn collect_deleted_thread_ids(
+    family: &[String],
+    root: &str,
+    receipt: &Value,
+) -> std::collections::HashSet<String> {
+    let mut ids: std::collections::HashSet<String> = family.iter().cloned().collect();
+    ids.insert(root.to_owned());
+
+    for key in ["removedThreadIds", "removedBranchIds", "releasedThreadIds"] {
+        if let Some(values) = receipt.get(key).and_then(Value::as_array) {
+            ids.extend(values.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
+    }
+
+    ids
+}
+
+/// Whether a row-less delete target owns work anywhere in its persistent or branch family.
+///
+/// The REST guard and the store share this predicate so a legacy hard-detach cannot hide a
+/// descendant's turns behind a false `Unknown thread` response. The family walk is bounded by the
+/// roster/branch maps themselves and is cycle-safe because ids are deduplicated.
+pub(crate) fn orphan_has_turns(state: &SessionState, thread_id: &str) -> bool {
+    let family = delete_family(state, thread_id);
+
+    state.turns.values().any(|turn| {
+        turn.record
+            .thread_id
+            .as_deref()
+            .is_some_and(|owner| family.iter().any(|candidate| candidate == owner))
+    })
+}
+
+/// Expands one conversation's branch cascade to a fixed point.
+///
+/// A fork can be created from another fork. Including each newly found branch in the linkage set
+/// makes the next pass claim its children through `thread_id`, `source_thread_id`, or
+/// `source_branch_id`, while the invocation predicates preserve the original defensive fallbacks.
+fn branch_cascade(state: &SessionState, root: &str, owned_invocations: &[String]) -> Vec<String> {
+    let mut family = vec![root.to_owned()];
+    let mut cascade = Vec::new();
+
+    loop {
+        let before = family.len();
+
+        for branch in &state.branch_records {
+            if cascade.contains(&branch.branch_id) {
+                continue;
+            }
+
+            let owned = branch.branch_id == root
+                || owned_invocations.contains(&branch.branch_id)
+                || branch
+                    .thread_id
+                    .as_deref()
+                    .is_some_and(|owner| family.iter().any(|id| id == owner))
+                || branch.source_thread_id.as_deref().is_some_and(|owner| {
+                    family.iter().any(|id| id == owner)
+                        || owned_invocations.iter().any(|id| id == owner)
+                })
+                || branch
+                    .source_branch_id
+                    .as_deref()
+                    .is_some_and(|owner| family.iter().any(|id| id == owner));
+
+            if owned {
+                family.push(branch.branch_id.clone());
+                cascade.push(branch.branch_id.clone());
+            }
+        }
+
+        if family.len() == before {
+            break;
+        }
+    }
+
+    cascade
 }
 
 impl SessionStore {
@@ -1200,25 +1771,32 @@ impl SessionStore {
 
         let dropped_queued_tasks = u64::try_from(dropped.len()).unwrap_or(u64::MAX);
 
-        // `api.ts:3502-3505`: the store signals `thread.upsert` with `status: stopped`, which moves the
-        // conversation and roster counters; the session counter is the REST-owned figure the handler adds.
-        let mut outcome = store::CommitOutcome::default();
+        // Every conversation in the stop cascade gets a full roster row, not a status-only hint.
+        // The row is read after all statuses are stamped, and each conversation counter is bumped
+        // once while the roster counter moves once for the whole commit.
+        let mut outcome = store::CommitOutcome::touch(id);
+        outcome
+            .bumps
+            .push(("threads".to_owned(), Some(id.to_owned())));
+        outcome
+            .bumps
+            .push(("turns".to_owned(), Some(id.to_owned())));
+        outcome
+            .bumps
+            .push(("queue".to_owned(), Some(id.to_owned())));
 
-        for (resource, key) in [
-            ("thread", Some(store::thread_key(id, thread_id))),
-            ("threads", Some(id.to_owned())),
-            ("turns", Some(id.to_owned())),
-            ("queue", Some(id.to_owned())),
-        ] {
-            outcome.bumps.push((resource.to_owned(), key));
+        for target in &stopped {
+            outcome
+                .bumps
+                .push(("thread".to_owned(), Some(store::thread_key(id, target))));
+            let row = read::thread_row_of(state, target).map_or(Value::Null, |row| json!(row));
+            outcome.events.push(read_thread_emit(
+                "thread.upsert",
+                id,
+                target,
+                &json!({ "thread": row }),
+            ));
         }
-
-        outcome = outcome.with_event(read_thread_emit(
-            "thread.upsert",
-            id,
-            thread_id,
-            &json!({ "thread_id": thread_id, "status": "stopped" }),
-        ));
 
         // T16: one `action.closed` per question this stop settled, each moving the `actions` counter
         // once (`api.ts:1126-1138`).
@@ -1269,9 +1847,11 @@ impl crate::ports::StreamExists for SessionStore {
     }
 
     fn has_thread(&self, session_id: &str, thread_id: &str) -> bool {
-        self.lock()
-            .session(session_id)
-            .is_some_and(|state| state.thread(thread_id).is_some())
+        self.lock().session(session_id).is_some_and(|state| {
+            state
+                .thread(thread_id)
+                .is_some_and(|thread| thread.inactive != Some(true))
+        })
     }
 
     fn has_turn(&self, session_id: &str, turn_id: &str) -> bool {
@@ -2399,45 +2979,78 @@ impl SessionStore {
             .session_mut(session_id)
             .ok_or_else(|| store::session_not_found(session_id).to_string())?;
 
-        // THE HOST VIEW (`harness.ts:10229`): a threadless caller may release any terminal
-        // conversation — the unscoped `deleteThread` below, no lineage gate.
-        if caller.is_empty() {
-            return delete_thread(state, target);
-        }
+        // Resolve the target and capture the complete family BEFORE mutation. The host view may
+        // release any terminal conversation; scoped callers still pass through the lineage gate.
+        let (target_id, family) = if caller.is_empty() {
+            let target_id = thread_address_of(state, target)?;
+            let family = delete_family(state, &target_id);
+            (target_id, family)
+        } else {
+            // Canonicalize once, up front (`harness.ts:10234`): the branch ledger, the owner-chain
+            // walk and every sentence below work in ids.
+            let target_id = thread_address_of(state, target)?;
 
-        // Canonicalize once, up front (`harness.ts:10234`): the branch ledger, the owner-chain
-        // walk and every sentence below work in ids.
-        let target_id = thread_address_of(state, target)?;
+            // The branch check BEFORE the thread table (`harness.ts:10243-10253`): the door still
+            // refuses, but with the truthful branch sentence — and the descendant gate is NOT
+            // laundered away by the branch ledger (a caller that does not own the fork's requester
+            // still gets the lineage refusal).
+            if let Some(branch) = state.branch_record_of(&target_id) {
+                if !owner_chain_reaches(state, caller, branch.thread_id.as_deref()) {
+                    return Err(thread_not_owned(&target_id, caller));
+                }
 
-        // The branch check BEFORE the thread table (`harness.ts:10243-10253`): the door still
-        // refuses, but with the truthful branch sentence — and the descendant gate is NOT
-        // laundered away by the branch ledger (a caller that does not own the fork's requester
-        // still gets the lineage refusal).
-        if let Some(branch) = state.branch_record_of(&target_id) {
-            if !owner_chain_reaches(state, caller, branch.thread_id.as_deref()) {
-                return Err(thread_not_owned(&target_id, caller));
+                return Err(branch_delete_refusal(branch));
             }
 
-            return Err(branch_delete_refusal(branch));
+            let record = state
+                .threads
+                .get(&target_id)
+                .ok_or_else(|| thread_not_available(&target_id))?;
+            let caller_record = state
+                .threads
+                .get(caller)
+                .ok_or_else(|| thread_not_available(caller))?;
+
+            // THE DESCENDANT GATE (`harness.ts:10258-10263`): the target's persistent owner chain
+            // must reach the caller — its own thread, an ancestor, a sibling and another agent's
+            // conversation are all refused with the reason.
+            if !owner_chain_reaches(state, caller, record.owner_thread_id.as_deref()) {
+                return Err(thread_not_owned(&target_id, caller_record.id.as_str()));
+            }
+
+            let family = delete_family(state, &target_id);
+            (target_id, family)
+        };
+
+        let before = state.durable_record();
+        let previous_lanes = state.lanes.clone();
+        let previous_steer_tx = state.steer_tx.clone();
+        let previous_branch_records = state.branch_records.clone();
+        let previous_branch_threads = state.branch_threads.clone();
+        let receipt = delete_thread(state, &target_id)?;
+
+        // The model door is synchronous, but its write is still durable before cleanup is
+        // scheduled. A failed save rolls back the mutation and leaves every instance alive.
+        if let Err(error) = self.save(&inner) {
+            if let Some(state) = inner.sessions.get_mut(session_id) {
+                state.lanes = previous_lanes.clone();
+                state.steer_tx = previous_steer_tx.clone();
+            }
+            self.rollback_state(&mut inner, session_id, &before);
+            if let Some(state) = inner.sessions.get_mut(session_id) {
+                state.lanes = previous_lanes;
+                state.steer_tx = previous_steer_tx;
+                state.branch_records = previous_branch_records;
+                state.branch_threads = previous_branch_threads;
+            }
+            return Err(error.message);
         }
 
-        let record = state
-            .threads
-            .get(&target_id)
-            .ok_or_else(|| thread_not_available(&target_id))?;
-        let caller_record = state
-            .threads
-            .get(caller)
-            .ok_or_else(|| thread_not_available(caller))?;
+        let deleted_thread_ids = collect_deleted_thread_ids(&family, &target_id, &receipt);
+        drop(inner);
+        self.schedule_background_instance_disposal(session_id, deleted_thread_ids);
 
-        // THE DESCENDANT GATE (`harness.ts:10258-10263`): the target's persistent owner chain
-        // must reach the caller — its own thread, an ancestor, a sibling and another agent's
-        // conversation are all refused with the reason.
-        if !owner_chain_reaches(state, caller, record.owner_thread_id.as_deref()) {
-            return Err(thread_not_owned(&target_id, caller_record.id.as_str()));
-        }
-
-        delete_thread(state, &target_id)
+        Ok(receipt)
     }
 }
 
@@ -2445,6 +3058,18 @@ impl SessionStore {
 /// The caller's scoping already happened (or the caller is the host); everything below is the
 /// unscoped release.
 fn delete_thread(state: &mut SessionState, thread_id: &str) -> Result<Value, String> {
+    // The model door retains its historical branch purge. REST opts into retained branch rows so
+    // the same soft-delete transaction can preserve their transcripts and turns as well.
+    delete_thread_with_options(state, thread_id, false)
+}
+
+/// The shared soft-delete mutation. `retain_branches` is the REST distinction: branch ledger
+/// entries still leave, but their ephemeral roster rows become inactive instead of being detached.
+fn delete_thread_with_options(
+    state: &mut SessionState,
+    thread_id: &str,
+    retain_branches: bool,
+) -> Result<Value, String> {
     // A BRANCH address is a refusal, not a delete (the host path's first gate).
     if let Some(branch) = state.branch_record_of(thread_id) {
         return Err(branch_delete_refusal(branch));
@@ -2453,11 +3078,22 @@ fn delete_thread(state: &mut SessionState, thread_id: &str) -> Result<Value, Str
     let id = thread_address_of(state, thread_id)?;
 
     let Some(record) = state.threads.get(&id) else {
+        // A legacy hard-detach removed the row but left its turn records. Those turns are still a
+        // real deletion target: retire the orphan family through the same ledger rather than
+        // reporting a false 404 and letting the rows reappear on every restore.
+        if orphan_has_turns(state, &id) {
+            return delete_orphan_thread(state, &id, retain_branches);
+        }
+
         return Err(thread_not_available(&id));
     };
 
-    // Agent defaults are permanent (`harness.ts:9968-9972`).
-    if record.origin == "agent" {
+    // Agent defaults are permanent (`harness.ts:9968-9972`). The model door rejects every
+    // agent-origin row; REST still accepts an ordinal row created through the store (the historical
+    // route's host projection normally supplies `host`), while the actual `agent:<name>` default is
+    // always permanent.
+    let default_agent = record.origin == "agent" && id == format!("agent:{}", record.agent);
+    if record.origin == "agent" && (!retain_branches || default_agent) {
         return Err(format!(
             "Thread \"{id}\" is the agent's own conversation and cannot be deleted; use reset() to \
              clear the session."
@@ -2636,37 +3272,9 @@ fn delete_thread(state: &mut SessionState, thread_id: &str) -> Result<Value, Str
     let mut dropped_turns: Vec<String> = Vec::new();
 
     for released in &releasing {
-        // PHASE A — the backlogs, before any record borrow: the lane queue and the legacy queue
-        // end `cancelled` exactly like the cancel/delete paths settle them, and the steer mailbox
-        // drops (guidance queued for a released conversation has no next turn to be applied to,
-        // and a restored session must not resurrect a message nobody can any longer see the
-        // target of).
-        let mut lane_dropped: Vec<String> = Vec::new();
-
-        if let Some(lane) = state.lanes.get_mut(released) {
-            lane_dropped = std::mem::take(&mut lane.queue);
-        }
-
-        state.queue.retain(|turn_id| {
-            let addressed_here = state
-                .turns
-                .get(turn_id)
-                .and_then(|turn| turn.record.thread_id.as_deref())
-                .is_some_and(|owner| owner == released.as_str());
-
-            if addressed_here {
-                lane_dropped.push(turn_id.clone());
-            }
-
-            !addressed_here
-        });
-
-        dropped_turns.extend(lane_dropped);
-
-        if let Some(pending) = state.steer_mailbox.remove(released) {
-            let count = u64::try_from(pending.len()).unwrap_or(u64::MAX);
-            state.steer_active = state.steer_active.saturating_sub(count);
-        }
+        // PHASE A — release the backlog through the same helper used by the orphan cleanup. The
+        // turn rows remain durable; only their queue positions and steering channels are released.
+        dropped_turns.extend(clear_thread_backlog(state, released));
 
         // PHASE B — THE MARK + THE INVALIDATION (`purgeThread`, `harness.ts:9881-9886`):
         // `inactive` + the wall clock, and the generation bump — which has no carrier here (see
@@ -2709,20 +3317,7 @@ fn delete_thread(state: &mut SessionState, thread_id: &str) -> Result<Value, Str
         // `removedBranchIds` is the one set genuinely removed, because a branch is a bounded
         // audit-ledger entry, not a conversation. The detach is a whole-state call, so it runs
         // after PHASE B's record borrow has ended.
-        let cascade: Vec<String> = state
-            .branch_records
-            .iter()
-            .filter(|branch| {
-                branch.thread_id.as_deref() == Some(released.as_str())
-                    || branch.branch_id == *released
-                    || owned_invocations.contains(&branch.branch_id)
-                    || branch
-                        .source_thread_id
-                        .as_deref()
-                        .is_some_and(|source| owned_invocations.iter().any(|owned| owned == source))
-            })
-            .map(|branch| branch.branch_id.clone())
-            .collect();
+        let cascade = branch_cascade(state, released, &owned_invocations);
 
         if !cascade.is_empty() {
             state
@@ -2730,11 +3325,36 @@ fn delete_thread(state: &mut SessionState, thread_id: &str) -> Result<Value, Str
                 .retain(|branch| !cascade.contains(&branch.branch_id));
 
             for branch_id in &cascade {
-                dropped_turns.extend(state.detach_thread(branch_id));
+                if retain_branches {
+                    // REST retains the branch row as an inactive audit record. Removing the
+                    // ephemeral marker lets the durable writer keep its transcript shard, while
+                    // the inactive roster filter hides it from every live listing.
+                    if let Some(branch) = state.threads.get_mut(branch_id) {
+                        branch.inactive = Some(true);
+                        branch.inactive_at = Some(now);
+                    }
+                    state.branch_threads.remove(branch_id);
+                    dropped_turns.extend(clear_thread_backlog(state, branch_id));
+                    release_thread_resources(state, branch_id);
+                } else {
+                    // The model door's historical branch purge remains a hard detach of the
+                    // ephemeral row and its ledger entry.
+                    dropped_turns.extend(state.detach_thread(branch_id));
+                }
                 removed_branch_ids.push(branch_id.clone());
             }
         }
+
+        // The persistent row leaves the live `thread_order`, but remains in `threads` for durability;
+        // its label and idle lane no longer admit work.
+        release_thread_resources(state, released);
     }
+
+    // Keep the ids even if the retirement cap later removes a row. This is also what makes a
+    // branch-only or legacy orphan deletion hide its retained turns after a restart.
+    let mut ledger_ids = removed_thread_ids.clone();
+    ledger_ids.extend(removed_branch_ids.iter().cloned());
+    mark_inactive_ledger(state, &ledger_ids);
 
     // The dropped turn rows settle `cancelled`, like every other path that ends a backlog.
     for turn_id in &dropped_turns {
@@ -2748,6 +3368,147 @@ fn delete_thread(state: &mut SessionState, thread_id: &str) -> Result<Value, Str
 
     Ok(delete_receipt(
         &id,
+        removed_thread_ids,
+        removed_invocation_ids,
+        removed_branch_ids,
+    ))
+}
+
+/// Retires a legacy row-less family. The old REST hard-detach left exactly this shape: turns and
+/// sometimes descendants/branches still name an id that no longer has a roster row. There is no
+/// record to mark, so the durable inactive ledger is the deletion marker and the turns stay intact.
+fn delete_orphan_thread(
+    state: &mut SessionState,
+    thread_id: &str,
+    retain_branches: bool,
+) -> Result<Value, String> {
+    let family = delete_family(state, thread_id);
+    let has_turns = family.iter().any(|candidate| {
+        state
+            .turns
+            .values()
+            .any(|turn| turn.record.thread_id.as_deref() == Some(candidate.as_str()))
+    });
+
+    if !has_turns {
+        return Err(thread_not_available(thread_id));
+    }
+
+    // Apply the same whole-family live-work guard as the record-backed path before mutating any
+    // row. Queued turns are backlog, not live work, and are cancelled below.
+    for candidate in &family {
+        let branch = state.branch_threads.contains(candidate)
+            || state
+                .branch_records
+                .iter()
+                .any(|record| record.branch_id == *candidate);
+        let running = !branch
+            && state
+                .threads
+                .get(candidate)
+                .is_some_and(|thread| thread.status == "running")
+            || state
+                .lanes
+                .get(candidate)
+                .is_some_and(|lane| lane.active_turn.is_some())
+            || state.active.iter().any(|run| &run.thread_id == candidate)
+            || state.turns.values().any(|turn| {
+                turn.record.thread_id.as_deref() == Some(candidate.as_str())
+                    && turn.record.status == "running"
+            });
+
+        if running {
+            return Err(if candidate == thread_id {
+                format!("Thread \"{candidate}\" is running; stop it before deleting it.")
+            } else {
+                format!(
+                    "Thread \"{candidate}\" is running; stop it before deleting \"{thread_id}\"."
+                )
+            });
+        }
+    }
+
+    let now = crate::events::now_millis();
+    let mut removed_thread_ids = vec![thread_id.to_owned()];
+    let mut removed_invocation_ids = Vec::new();
+    let mut removed_branch_ids = Vec::new();
+    let mut dropped_turns = Vec::new();
+
+    for candidate in &family {
+        let branch = state.branch_threads.contains(candidate)
+            || state
+                .branch_records
+                .iter()
+                .any(|record| record.branch_id == *candidate);
+        let owned_invocations = state
+            .threads
+            .get(candidate)
+            .map(|record| {
+                let back_pointer = record.invocation_id.clone();
+                state
+                    .agent_results
+                    .iter()
+                    .filter(|invocation| {
+                        invocation
+                            .thread_id
+                            .as_deref()
+                            .is_some_and(|owner| owner == candidate.as_str())
+                            || back_pointer
+                                .as_deref()
+                                .is_some_and(|pointer| pointer == invocation.invocation_id.as_str())
+                    })
+                    .map(|invocation| invocation.invocation_id.clone())
+                    .collect::<Vec<String>>()
+            })
+            .unwrap_or_default();
+        removed_invocation_ids.extend(owned_invocations.iter().cloned());
+
+        if branch {
+            removed_branch_ids.push(candidate.clone());
+            state
+                .branch_records
+                .retain(|record| record.branch_id != *candidate);
+
+            if retain_branches {
+                if let Some(record) = state.threads.get_mut(candidate) {
+                    record.inactive = Some(true);
+                    record.inactive_at = Some(now);
+                }
+                state.branch_threads.remove(candidate);
+                dropped_turns.extend(clear_thread_backlog(state, candidate));
+                release_thread_resources(state, candidate);
+            } else {
+                dropped_turns.extend(state.detach_thread(candidate));
+            }
+            continue;
+        }
+
+        if let Some(record) = state.threads.get_mut(candidate) {
+            record.inactive = Some(true);
+            record.inactive_at = Some(now);
+            if candidate != thread_id {
+                removed_thread_ids.push(candidate.clone());
+            }
+        }
+        dropped_turns.extend(clear_thread_backlog(state, candidate));
+        release_thread_resources(state, candidate);
+    }
+
+    dropped_turns.sort();
+    dropped_turns.dedup();
+    for turn_id in &dropped_turns {
+        if let Some(turn) = state.turn_mut(turn_id) {
+            turn.record.status =
+                store::turn_status_str(contract::SessionTurnStatus::Cancelled).to_owned();
+            turn.record.updated_at = now;
+            turn.projector.settle("cancelled", now);
+        }
+    }
+
+    mark_inactive_ledger(state, &family);
+
+    Ok(delete_receipt(
+        thread_id,
         removed_thread_ids,
         removed_invocation_ids,
         removed_branch_ids,

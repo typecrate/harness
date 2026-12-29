@@ -1672,8 +1672,11 @@ enum Resume {
     Requeued {
         turn_id: String,
         position: Option<u64>,
+        /// Captured before the replacement pump can advance the session counter.
+        session_revision: u64,
     },
-    /// The command-shaped input, replayed on the command path.
+    /// The command-shaped input, replayed on the command path. Reactivation is deferred until the
+    /// command succeeds so an inactive row cannot admit a concurrent submit while the command awaits.
     Command(Box<contract::SubmitTaskRequest>),
 }
 
@@ -1794,7 +1797,9 @@ pub async fn post_thread_resume(ctx: &mut Ctx) -> ApiResult {
 
         // --- the command fallback (`sessions.ts:8800-8810`) ------------------------------------
         // An interrupted input that WAS a command re-runs as the same command, on the command path,
-        // which always mints a new record - the one case whose receipt names a NEW turn id.
+        // which always mints a new record - the one case whose receipt names a NEW turn id. Keep the
+        // row inactive until this command succeeds: a concurrent submit during the command's awaits
+        // must not revive the lane and publish a running row before the route's revival frame.
         if store::commands::parse_command_line(&prompt) != store::commands::ParsedCommand::None {
             break 'resume Resume::Command(Box::new(contract::SubmitTaskRequest {
                 run_options,
@@ -1804,6 +1809,11 @@ pub async fn post_thread_resume(ctx: &mut Ctx) -> ApiResult {
                 thread_id: Some(thread_id.clone()),
             }));
         }
+
+        // Host resume is also the revival door for a soft-deleted stopped row. Reactivate only
+        // after every status/turn guard has accepted the operation; done, queued, running, paused,
+        // and not-found cases therefore keep their previous behavior.
+        let reactivation_undo = store::threads::reactivate_thread(state, &thread_id);
 
         // --- `requeueTurnInPlace` (`sessions.ts:8821-8990`) -------------------------------------
         // ROLL THE ABORTED ATTEMPT OUT OF THE RECORD. `attempt_commit` is the runtime's own "this
@@ -1946,6 +1956,10 @@ pub async fn post_thread_resume(ctx: &mut Ctx) -> ApiResult {
                 state.record.last_error = previous_session.1;
             }
 
+            if let Some(undo) = reactivation_undo.as_ref() {
+                store::threads::rollback_thread_reactivation(state, &thread_id, undo);
+            }
+
             // The store's own refusal, unchanged: this arm is the rollback's exit, and the caller
             // sees exactly the sentence the failed write printed (`sessions.ts:8960-8965`).
             return Err(error);
@@ -1968,20 +1982,56 @@ pub async fn post_thread_resume(ctx: &mut Ctx) -> ApiResult {
             json!({ "turn": turn_row }),
         );
 
+        // Move the session and queue counters and publish their frame before releasing the guard.
+        // This preserves the route's session -> roster signal order and captures the receipt's
+        // revision before the replacement pump can advance it.
+        let session_revision = store.bump(
+            &session_id,
+            &[
+                ("session", Some(session_id.as_str())),
+                ("queue", Some(session_id.as_str())),
+            ],
+        );
+        let session_patch = inner.session(&session_id).map_or(
+            Value::Null,
+            |state| json!({ "session": store::read::session_state_patch_of(state, &ctx.runtime.hub) }),
+        );
+        store.publish(
+            "session.updated",
+            &[
+                ("session", Some(session_id.as_str())),
+                ("queue", Some(session_id.as_str())),
+            ],
+            &session_id,
+            Some(&thread_id),
+            Some(&turn_id),
+            session_patch,
+        );
+
+        // Publish the revived roster row while the same store guard still excludes the pump. The
+        // pump is spawned afterwards, and a concurrent submit cannot claim the lane until this
+        // guard is released; therefore no running roster frame can overtake the revival frame.
+        publish_thread_upsert_locked(store, &inner, &session_id, &thread_id);
+
         // The lane pump is fired, never awaited - execution is server-owned (`sessions.ts:8985`).
         store.spawn_pump(&mut inner, &session_id, &thread_id);
 
-        break 'resume Resume::Requeued { turn_id, position };
+        break 'resume Resume::Requeued {
+            turn_id,
+            position,
+            session_revision,
+        };
     };
 
     // --- the route's half (`api.ts:2884-2903`) -------------------------------------------------
     // Both paths end the same way: the same counter domains a normal submit moves, the same receipt,
     // and the one roster signal only this request can announce.
-    let (turn_id, position, status) = match accepted {
+    let (turn_id, position, status, session_revision) = match accepted {
         Resume::Command(request) => {
             // The command path mints its own row, its own bumps, and its own signals
             // (`sessions.ts:6047-6101`), so its receipt is the answer; the queue counter still moves
-            // because the backlog the observer reads changed shape.
+            // because the backlog the observer reads changed shape. The row is still inactive here,
+            // so a command refusal leaves the original soft deletion untouched.
             let receipt = store.submit_command(&session_id, request.as_ref()).await?;
             let revision = number_of(
                 &serde_json::to_value(&receipt).unwrap_or_default(),
@@ -1990,7 +2040,28 @@ pub async fn post_thread_resume(ctx: &mut Ctx) -> ApiResult {
 
             let _ = store.bump(&session_id, &[("queue", Some(session_id.as_str()))]);
 
-            publish_thread_upsert(ctx, &session_id, &thread_id);
+            // Revive only after the command commit. Hold the store guard through the durable save
+            // and roster fan-out: a submit that arrives while the command awaited has already seen
+            // the inactive row and refused, and the next submit cannot claim until this frame is out.
+            let mut inner = store.lock();
+            let reactivation_undo = {
+                let state = inner
+                    .session_mut(&session_id)
+                    .ok_or_else(|| store.unknown_session(&session_id))?;
+                store::threads::reactivate_thread(state, &thread_id)
+            };
+            if let Some(undo) = reactivation_undo {
+                if let Err(error) = store.save(&inner) {
+                    let state = inner
+                        .session_mut(&session_id)
+                        .ok_or_else(|| store.unknown_session(&session_id))?;
+                    store::threads::rollback_thread_reactivation(state, &thread_id, &undo);
+                    let _ = store.save(&inner);
+                    return Err(error);
+                }
+            }
+            publish_thread_upsert_locked(store, &inner, &session_id, &thread_id);
+            drop(inner);
 
             return Ok(api::with_revision(
                 200,
@@ -1998,19 +2069,17 @@ pub async fn post_thread_resume(ctx: &mut Ctx) -> ApiResult {
                 revision,
             ));
         }
-        Resume::Requeued { turn_id, position } => (turn_id, position, SessionTurnStatus::Queued),
+        Resume::Requeued {
+            turn_id,
+            position,
+            session_revision,
+        } => (
+            turn_id,
+            position,
+            SessionTurnStatus::Queued,
+            session_revision,
+        ),
     };
-
-    // Same counter domains as a normal submit: the store's own live signals already moved
-    // `turns`/`turn`/`turn_display`/`turn_events`, and the roster signal moves `threads`/`thread`.
-    // What only this request can know is the session row and the queue view.
-    let session_revision = store.bump(
-        &session_id,
-        &[
-            ("session", Some(session_id.as_str())),
-            ("queue", Some(session_id.as_str())),
-        ],
-    );
 
     let receipt = store::session::receipt(
         &session_id,
@@ -2022,8 +2091,6 @@ pub async fn post_thread_resume(ctx: &mut Ctx) -> ApiResult {
         session_revision,
         accepted_at,
     );
-
-    publish_resume_signals(ctx, &session_id, &thread_id, &turn_id);
 
     Ok(api::with_revision(
         200,
@@ -2043,59 +2110,46 @@ struct Undo {
     times: Option<Vec<u64>>,
 }
 
-/// The `session.updated` frame a resume announces (`api.ts:2898-2901`): the session row and the
-/// queue view, the two things only this request knows. The patch is read AFTER the bumps so the
-/// frame carries the revision the receipt quotes, and because the requeue may have retired the
-/// restart banner, the same frame repaints the pane's failure note (`sessions.ts:8976-8983`).
-fn publish_resume_signals(ctx: &Ctx, session_id: &str, thread_id: &str, turn_id: &str) {
-    let store = ctx.runtime.store.as_ref();
-
-    let patch = {
-        let inner = store.lock();
-
-        inner.session(session_id).map_or(Value::Null, |state| {
-            json!({ "session": store::read::session_state_patch_of(state, &ctx.runtime.hub) })
-        })
-    };
-
-    store.publish(
-        "session.updated",
-        &[("session", Some(session_id)), ("queue", Some(session_id))],
-        session_id,
-        Some(thread_id),
-        Some(turn_id),
-        patch,
-    );
-
-    publish_thread_upsert(ctx, session_id, thread_id);
-}
-
 /// The one roster signal a resume sends (`sessions.ts:8781`): the conversation went from parked to
 /// holding accepted work, so the projected ROW is what a client needs again - the projected row, not
 /// a REST-side hint claiming a status this call did not itself set.
-fn publish_thread_upsert(ctx: &Ctx, session_id: &str, thread_id: &str) {
-    let store = ctx.runtime.store.as_ref();
-
-    let payload = {
-        let inner = store.lock();
-
-        inner.session(session_id).map_or(Value::Null, |state| {
-            json!({
-                "thread": store::read::thread_row_of(state, thread_id),
-                "total": u64::try_from(state.threads.len()).unwrap_or(u64::MAX),
-            })
-        })
-    };
+///
+/// The caller holds the store guard. Snapshot, bump, and fan-out therefore form one critical section:
+/// claim/settlement cannot publish a running row between any of those steps. `Store::publish` remains
+/// report-only; this route owns the two bumps. The stream broker's hub listener takes only its own
+/// queue lock and does not re-enter the store, matching the existing `Store::commit` lock order.
+fn publish_thread_upsert_locked(
+    store: &store::Store,
+    inner: &store::StoreInner,
+    session_id: &str,
+    thread_id: &str,
+) {
+    let payload = inner.session(session_id).map_or(Value::Null, |state| {
+        // `thread.upsert` carries exactly the whole roster row; the roster total is not a
+        // payload member of the stream contract.
+        json!({ "thread": store::read::thread_row_of(state, thread_id) })
+    });
 
     if payload.is_null() {
         return;
     }
 
+    // `EventHub::publish` reports revisions but never advances them. Move BOTH counters before the
+    // revival frame so a subscriber comparing against the deletion-era baseline sees the revival.
+    let thread_key = store::thread_key(session_id, thread_id);
+    let _ = store.bump(
+        session_id,
+        &[
+            ("threads", Some(session_id)),
+            ("thread", Some(thread_key.as_str())),
+        ],
+    );
+
     store.publish(
         "thread.upsert",
         &[
             ("threads", Some(session_id)),
-            ("thread", Some(&store::thread_key(session_id, thread_id))),
+            ("thread", Some(thread_key.as_str())),
         ],
         session_id,
         Some(thread_id),

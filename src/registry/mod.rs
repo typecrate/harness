@@ -21,12 +21,12 @@
 //!
 //! DELETION (`registry.ts:44-58`)
 //! ------------------------------
-//! A USER harness needs no tombstone: its row is written from `list()`, so removing the entry
-//! removes the row. A SHIPPED built-in always re-seeds itself from `presets.rs`, so a deleted
-//! built-in leaves a name in `deleted`, which the database persists as `deleted` in `state.json`
-//! and `from_records` replays BEFORE the saved rows. `create` clears the tombstone for the name it
-//! takes, so a re-created harness survives its own restart. Aliases follow their target: `writer`
-//! resolves to nothing while `instruct` is deleted.
+//! An unrelated USER harness needs no tombstone: its row is written from `list()`, so removing the
+//! entry removes the row. A SHIPPED built-in or an ordinary native-manifest descriptor re-seeds on
+//! a fresh composition, so deleting either leaves a name in `deleted`, which the database persists
+//! as `deleted` in `state.json` and restore replays BEFORE saved rows. `create` clears the tombstone
+//! for the name it takes, so an explicit re-created harness survives its own restart. Aliases follow
+//! their target: `writer` resolves to nothing while `instruct` is deleted.
 //!
 //! VALIDATION OWNERSHIP (`registry.ts:70-76`)
 //! ------------------------------------------
@@ -91,6 +91,11 @@ pub struct HarnessRegistry {
     /// Host-required definition names. The built-in `chat` policy is the default; a native chat
     /// deployment replaces this list with its complete required set before any route can delete.
     required: Vec<String>,
+    /// Ordinary descriptor names supplied by the native manifest, including tombstoned ones.
+    ///
+    /// This is origin metadata rather than a saved-row flag: it tells `delete` which custom
+    /// entries would be re-seeded by manifest composition and therefore need a durable tombstone.
+    manifest_custom: Vec<String>,
     /// Forward-compatible preset metadata retained beside the strongly typed descriptor.
     ///
     /// `HarnessDescriptor` intentionally has no catch-all field. The durable record does, so the
@@ -122,6 +127,7 @@ impl HarnessRegistry {
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),
+            manifest_custom: Vec::new(),
             record_extras: std::collections::BTreeMap::new(),
         }
     }
@@ -364,10 +370,13 @@ impl HarnessRegistry {
         // an obsolete saved chat row cannot overwrite the exact Rust built-in chat definition. Rows
         // for shipped identities that the manifest excluded are inert: replaying them could reject
         // an old roster even though include_shipped:false (or a tombstone) already removed that card.
+        // A tombstoned custom manifest row is inert too: an older document may still contain its
+        // saved row, and that row must not clear the operator's deletion during restore.
         let replay_records: Vec<HarnessPresetRecord> = saved_records
             .into_iter()
             .filter(|record| {
                 !authoritative_names.contains(&record.name)
+                    && !deployment.deleted_builtins.contains(&record.name)
                     && (composed_names.contains(&record.name)
                         || !shipped_names.contains(&record.name))
             })
@@ -378,6 +387,9 @@ impl HarnessRegistry {
             deployment.deleted_builtins.clone(),
             agents,
         )?;
+        // Preserve manifest origin independently of whether composition suppressed a tombstoned
+        // descriptor. This also covers an explicit recreate followed by another delete.
+        registry.manifest_custom = deployment.manifest_custom.clone();
 
         let composed_records: std::collections::BTreeMap<String, HarnessPresetRecord> = deployment
             .preset_records()
@@ -415,10 +427,13 @@ impl HarnessRegistry {
         }
 
         // Append only user-created definitions that the deployment did not replace. A saved row
-        // whose identity is a shipped preset must not undo include_shipped:false or a durable
-        // tombstone, even when that row was marked as a custom row by an older writer.
+        // whose identity is a shipped or manifest-supplied preset must not undo include_shipped:false
+        // or a durable tombstone, even when that row was marked as a custom row by an older writer.
         for entry in registry.entries.drain(..) {
-            if composed_names.contains(&entry.name) || shipped_names.contains(&entry.name) {
+            if composed_names.contains(&entry.name)
+                || shipped_names.contains(&entry.name)
+                || deployment.deleted_builtins.contains(&entry.name)
+            {
                 continue;
             }
             merged.push(entry);
@@ -478,8 +493,9 @@ impl HarnessRegistry {
             .collect()
     }
 
-    /// The built-in names the operator deleted, in deletion order (`deletedBuiltins`,
-    /// `registry.ts:1370`).
+    /// Every re-seedable name the operator deleted, in deletion order (`deletedBuiltins`,
+    /// `registry.ts:1370`). The wire name is retained for compatibility; custom manifest cards use
+    /// the same durable tombstone channel.
     #[must_use]
     pub fn deleted_names(&self) -> Vec<String> {
         self.deleted.clone()
@@ -489,6 +505,12 @@ impl HarnessRegistry {
     #[must_use]
     pub fn required_presets(&self) -> &[String] {
         &self.required
+    }
+
+    /// Whether deletion of `name` is forbidden by this host's required-card policy.
+    #[must_use]
+    pub fn is_required(&self, name: &str) -> bool {
+        self.required.iter().any(|required| required == name) || presets::is_required_preset(name)
     }
 
     /// Every entry name, in listing order (`list().map(name)`, `registry.ts:1356`).
@@ -543,7 +565,13 @@ impl HarnessRegistry {
     pub fn cards(&self) -> Vec<HarnessCard> {
         self.entries
             .iter()
-            .map(|entry| read::harness_card_of_revision(entry, 0))
+            .map(|entry| {
+                read::harness_card_of_revision_with_required(
+                    entry,
+                    0,
+                    self.is_required(&entry.name),
+                )
+            })
             .collect()
     }
 
@@ -552,7 +580,9 @@ impl HarnessRegistry {
     pub fn cards_with(&self, hub: &EventHub) -> Vec<HarnessCard> {
         self.entries
             .iter()
-            .map(|entry| read::harness_card_of(entry, hub))
+            .map(|entry| {
+                read::harness_card_of_with_required(entry, hub, self.is_required(&entry.name))
+            })
             .collect()
     }
 
@@ -562,7 +592,12 @@ impl HarnessRegistry {
     ///
     /// As [`HarnessRegistry::resolve`].
     pub fn card(&self, name: &str, hub: &EventHub) -> Result<HarnessCard, ApiError> {
-        Ok(read::harness_card_of(&self.resolve(name)?, hub))
+        let definition = self.resolve(name)?;
+        Ok(read::harness_card_of_with_required(
+            &definition,
+            hub,
+            self.is_required(&definition.name),
+        ))
     }
 
     /// The identified definition read for one name, alias resolved.
@@ -576,10 +611,12 @@ impl HarnessRegistry {
         hub: &EventHub,
         agents: &AgentCatalogue,
     ) -> Result<HarnessDefinition, ApiError> {
-        Ok(read::harness_definition_of(
-            &self.resolve(name)?,
+        let definition = self.resolve(name)?;
+        Ok(read::harness_definition_of_with_required(
+            &definition,
             hub,
             agents,
+            self.is_required(&definition.name),
         ))
     }
 
@@ -1061,20 +1098,23 @@ impl HarnessRegistry {
         let removed = self.entries.remove(position);
         self.record_extras.remove(name);
 
-        // Only a built-in needs a tombstone, because only a built-in comes back on the next start
-        // (`registry.ts:1286-1290`).
-        if removed.builtin && !self.deleted.iter().any(|entry| entry == name) {
+        // Built-ins and ordinary native-manifest descriptors are re-seeded by a fresh composition.
+        // A user-created saved row is different: removing its row is sufficient and must not add a
+        // new tombstone to the durable document.
+        let manifest_supplied =
+            removed.builtin || self.manifest_custom.iter().any(|entry| entry == name);
+        if manifest_supplied && !self.deleted.iter().any(|entry| entry == name) {
             self.deleted.push(name.to_string());
         }
 
-        let tombstoned = removed.builtin && self.deleted.iter().any(|entry| entry == name);
+        let tombstoned = manifest_supplied && self.deleted.iter().any(|entry| entry == name);
 
         Ok(DeleteHarnessResult {
             deleted: true,
             harness_name: name.to_string(),
             tombstoned,
-            // The tombstone is durable (`state.json`'s `deleted`), so a restart does NOT re-ship the
-            // card the operator removed (`api.ts:1611-1613`).
+            // The registry's caller persists this tombstone in state.json before publishing the
+            // receipt. HarnessRuntime::delete_harness adjusts the memory-root case honestly.
             restored_by_restart: false,
         })
     }

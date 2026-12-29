@@ -20,10 +20,10 @@
 //!
 //! THE ROUTER POSTURE, STATED: TS's harness ALWAYS passes a router; this build's canvas
 //! wave (W11) landed, so the router this build passes carries the KIND table PLUS the
-//! canvas registration — `canvas-N` resolves to the calling session's canvas registry
+//! canvas registration — `canvas-<uuid>` resolves to the calling session's canvas registry
 //! (the W4b per-session precedent), `game-N` to the reserved sentence, and the
 //! capability table is now ported so `userDraw`/`userView` check a row instead of
-//! switching on a kind string. `browser-N` resolves WITHOUT a registry check: the
+//! switching on a kind string. `browser-<uuid>` resolves WITHOUT a registry check: the
 //! browser registry lives in the per-session host map (W4b), and the two verbs that need
 //! it resolve it there. The per-verb canvas refusals (`userClick`/`userType`) are
 //! unchanged: they name the VERB's need, not the registry.
@@ -359,14 +359,10 @@ fn read_factor(
     Ok(parsed)
 }
 
-/// The `browser-N` id grammar (TS `BROWSER_ID_EXPRESSION`, `index.ts:156`): the prefix
-/// plus at least one digit, nothing else.
+/// The browser id grammar: a UUID v4 suffix for newly issued instances, plus the legacy
+/// numeric suffix accepted for stored transcripts and already-open surfaces.
 pub fn is_browser_id(value: &str) -> bool {
-    let Some(rest) = value.strip_prefix("browser-") else {
-        return false;
-    };
-
-    !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
+    crate::ids::is_instance_id(value, "browser-")
 }
 
 /// The stable page-id grammar shared by every page-scoped public door. The core ledger allocates
@@ -395,31 +391,46 @@ pub fn read_page_id(label: &str, value: Option<&Value>) -> Result<Option<String>
     Ok(Some(page_id.to_string()))
 }
 
-/// The surface id grammar (TS `SURFACE_ID_EXPRESSION`, `router.ts:62`): the kind prefix
-/// (`browser`, `canvas` or `game`) plus at least one digit, nothing else.
-pub fn is_surface_id(value: &str) -> bool {
-    let Some((kind, rest)) = value.rsplit_once('-') else {
-        return false;
-    };
+/// Resolve a surface kind by its literal prefix, never by splitting at the last hyphen: a UUID
+/// suffix itself contains five hyphens. Browser/canvas accept UUID v4 and legacy numeric ids;
+/// the reserved game grammar remains numeric-only.
+fn surface_kind(value: &str) -> Option<SurfaceKind> {
+    if let Some(rest) = value.strip_prefix("game-") {
+        return (!rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+            .then_some(SurfaceKind::Game);
+    }
 
-    matches!(kind, "browser" | "canvas" | "game")
-        && !rest.is_empty()
-        && rest.bytes().all(|byte| byte.is_ascii_digit())
+    for (prefix, kind) in [
+        ("browser-", SurfaceKind::Browser),
+        ("canvas-", SurfaceKind::Canvas),
+    ] {
+        if crate::ids::is_instance_id(value, prefix) {
+            return Some(kind);
+        }
+    }
+
+    None
+}
+
+/// The surface id grammar (TS `SURFACE_ID_EXPRESSION`, `router.ts:62`): a known kind prefix
+/// followed by a UUID v4 or legacy numeric suffix, with `game-N` unchanged.
+pub fn is_surface_id(value: &str) -> bool {
+    surface_kind(value).is_some()
 }
 
 /// TS `readInstanceId` (`index.ts:1159-1169`): the id, shape-checked before the registry
-/// is asked. An id that is not shaped `browser-N` was never issued by this harness, so
+/// is asked. An id that is not shaped `browser-<uuid>` (or legacy `browser-N`) was never issued by this harness, so
 /// the honest sentence is about the IDENTITY.
 pub fn read_instance_id(label: &str, value: Option<&Value>, name: &str) -> Result<String, String> {
     let Some(value) = value else {
         return Err(format!(
-            "{label} \"{name}\" needs an instance id like \"browser-1\"; the browser tool's action \"list\" reports the live ids."
+            "{label} \"{name}\" needs an instance id like \"browser-<uuid>\"; the browser tool's action \"list\" reports the live ids."
         ));
     };
 
     let Some(text) = value.as_str().filter(|id| is_browser_id(id)) else {
         return Err(format!(
-            "{label} \"{name}\" must be an instance id this harness issued, like \"browser-1\"; the browser tool's action \"list\" reports the live ids."
+            "{label} \"{name}\" must be an instance id this harness issued, like \"browser-<uuid>\"; the browser tool's action \"list\" reports the live ids."
         ));
     };
 
@@ -575,16 +586,12 @@ impl SurfaceRouter {
     pub fn resolve(&self, id: &Value) -> Result<SurfaceEntry, String> {
         let Some(text) = id.as_str().filter(|id| is_surface_id(id)) else {
             return Err(format!(
-                "a surface id must look like \"browser-1\", \"canvas-1\" or \"game-1\"; got {}.",
+                "a surface id must look like \"browser-<uuid>\", \"canvas-<uuid>\" or \"game-1\"; got {}.",
                 quoted(id)
             ));
         };
 
-        let kind = match text.rsplit_once('-').map(|(kind, _)| kind) {
-            Some("browser") => SurfaceKind::Browser,
-            Some("canvas") => SurfaceKind::Canvas,
-            _ => SurfaceKind::Game,
-        };
+        let kind = surface_kind(text).unwrap_or(SurfaceKind::Game);
 
         if kind == SurfaceKind::Game {
             return Err(format!(
@@ -657,34 +664,32 @@ pub fn resolve_surface_target(
     };
 
     // `surfaceId`. The shape is checked before the router is asked: an id that is not
-    // `kind-N` was never a surface at all, and the ROUTER's sentence is the one that
+    // `kind-<uuid>` (or legacy `kind-N`) was never a surface at all, and the ROUTER's sentence is the one that
     // names all three kinds.
     let Some(id) = surface_id.as_str().filter(|id| is_surface_id(id)) else {
         return Err(format!(
-            "a surface id must look like \"browser-1\", \"canvas-1\" or \"game-1\"; got {}.",
+            "a surface id must look like \"browser-<uuid>\", \"canvas-<uuid>\" or \"game-1\"; got {}.",
             quoted(surface_id)
         ));
     };
 
     // STANDALONE POSTURE: a door built without a router has exactly one kind to offer —
-    // the browser instances it was handed — so a `browser-N` still works and anything
-    // else is a refusal that names what is missing.
+    // the browser instances it was handed — so a `browser-<uuid>` (or legacy `browser-N`)
+    // still works and anything else is a refusal that names what is missing.
     let Some(_surfaces) = surfaces else {
         if is_browser_id(id) {
             return Ok(id.to_string());
         }
 
         return Err(format!(
-            "{label} was built without a surface router, so \"surfaceId\" can only name a browser instance like \"browser-1\"; \"{id}\" needs the harness that configures the other surface kinds."
+            "{label} was built without a surface router, so \"surfaceId\" can only name a browser instance like \"browser-<uuid>\"; \"{id}\" needs the harness that configures the other surface kinds."
         ));
     };
 
-    // The kind is the id's prefix (the grammar above makes that prefix total).
-    let kind = id.rsplit_once('-').map(|(kind, _)| kind).unwrap_or("");
-
-    match kind {
+    // The kind is resolved by the literal prefix (the grammar above makes that total).
+    match surface_kind(id) {
         // A canvas id: the per-verb refusal that sends it to the tool that owns the job.
-        "canvas" => Err(match verb {
+        Some(SurfaceKind::Canvas) => Err(match verb {
             InteractionVerb::Click => format!(
                 "userClick needs a browser surface with a CSS selector; \"{id}\" is a canvas surface — use userDraw to place a point or a path."
             ),
@@ -693,7 +698,7 @@ pub fn resolve_surface_target(
             ),
         }),
         // A game id: the router's reserved sentence (a game registry cannot exist).
-        "game" => Err(format!(
+        Some(SurfaceKind::Game) => Err(format!(
             "{id} is a game surface; game surfaces are reserved and not implemented, so no tool on this harness can act on them."
         )),
         // A browser id: the browser leg (the capability check the TS rules carry is

@@ -552,6 +552,26 @@ async fn subscribe(ws: &mut Stream, subscription_id: &str, session_id: &str) -> 
     ws.expect_frame("subscription_state").await
 }
 
+/// Reads the next roster row for one conversation, skipping unrelated turn/session frames.
+async fn next_thread_status(ws: &mut Stream, thread_id: &str) -> String {
+    loop {
+        let frame = ws.next_frame().await;
+        if frame["type"] == json!("update")
+            && frame["kind"] == json!("thread.upsert")
+            && frame["thread"]["id"].as_str() == Some(thread_id)
+        {
+            assert!(
+                frame.get("total").is_none(),
+                "the thread payload has no legacy roster total"
+            );
+            return frame["thread"]["status"]
+                .as_str()
+                .expect("a full roster row status")
+                .to_owned();
+        }
+    }
+}
+
 /// Reads the ONE `update` frame each of this connection's subscriptions receives for the next event,
 /// in registration order, and returns them as `(s1, s2)`.
 ///
@@ -2657,6 +2677,118 @@ async fn a_global_agent_write_publishes_a_frame_that_no_scope_receives() {
 
     stream.disconnect().await;
     server.stop().await;
+}
+
+/// Verifies the real socket carries create, claim, settlement, pause, resume and stop roster rows.
+#[tokio::test]
+async fn roster_status_frames_reach_the_socket_on_submit_and_thread_transitions() {
+    let root = Root::new("thread-status-socket");
+    let server = TestServer::start(&root).await;
+    let provider_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the mock provider port");
+    let provider_address = provider_listener
+        .local_addr()
+        .expect("the mock provider address");
+    let provider_task = tokio::spawn(async move {
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(|| async {
+                let body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],",
+                    "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(body))
+                    .expect("the scripted SSE response")
+            }),
+        );
+        axum::serve(provider_listener, app)
+            .await
+            .expect("the mock provider serves");
+    });
+    let created = Reply::send(
+        client()
+            .post(server.url("/v1/harness/sessions"))
+            .json(&json!({
+                "harness": "instruct",
+                "title": "thread status socket",
+                "settings": {
+                    "base_url": format!("http://{provider_address}"),
+                    "api_key": "stream-test-key",
+                    "model": "mock/one"
+                }
+            })),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let session_id = created.body["session"]["id"]
+        .as_str()
+        .expect("the create names the session")
+        .to_owned();
+    let mut stream = Stream::connect(&server, Some("harness.v1")).await;
+    stream.expect_frame("welcome").await;
+    subscribe(&mut stream, "s1", &session_id).await;
+
+    // The scripted provider exercises the real claim and settlement path: the running frame is
+    // followed by the terminal turn and the conversation returns to idle.
+    let submitted = Reply::send(
+        client()
+            .post(server.url(&format!("/v1/harness/sessions/{session_id}/tasks")))
+            .json(&json!({"input": "run once"})),
+    )
+    .await;
+    assert_eq!(submitted.status, StatusCode::ACCEPTED, "{}", submitted.body);
+    let thread_id = submitted.body["thread_id"]
+        .as_str()
+        .expect("the submit names its new host thread")
+        .to_owned();
+    let turn_id = submitted.body["turn_id"]
+        .as_str()
+        .expect("the submit names its turn")
+        .to_owned();
+
+    for expected in ["idle", "running", "idle"] {
+        assert_eq!(next_thread_status(&mut stream, &thread_id).await, expected);
+    }
+
+    for _ in 0..250 {
+        let turn = Reply::send(client().get(server.url(&format!(
+            "/v1/harness/sessions/{session_id}/turns/{turn_id}"
+        ))))
+        .await;
+        if turn.body["turn"]["status"] == json!("error")
+            || turn.body["turn"]["status"] == json!("done")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let runtime = runtime::cached_runtime(&root.path).expect("the served runtime");
+    let store = runtime.store.as_ref();
+    store
+        .pause_thread(&session_id, &thread_id, "")
+        .expect("pause publishes a roster transition");
+    assert_eq!(next_thread_status(&mut stream, &thread_id).await, "paused");
+    assert!(
+        store
+            .resume_thread(&session_id, &thread_id, None)
+            .expect("resume publishes a roster transition")
+    );
+    assert_eq!(next_thread_status(&mut stream, &thread_id).await, "idle");
+    store
+        .cancel_thread(&session_id, &thread_id)
+        .await
+        .expect("stop publishes a roster transition");
+    assert_eq!(next_thread_status(&mut stream, &thread_id).await, "stopped");
+
+    stream.disconnect().await;
+    server.stop().await;
+    provider_task.abort();
 }
 
 /// A3: the update-kind set exists ONCE, in `contract::HARNESS_WS_UPDATE_KINDS`, and this pins it

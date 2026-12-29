@@ -61,7 +61,7 @@ fn posture() -> GatePosture {
 }
 
 fn registry(options: BrowserOptions) -> BrowserRegistry<ChromiumInstanceLauncher> {
-    BrowserRegistry::new(
+    BrowserRegistry::new_legacy(
         Arc::new(ChromiumInstanceLauncher::new(options)),
         posture(),
         4,

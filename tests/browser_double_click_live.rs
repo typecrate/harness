@@ -68,7 +68,7 @@ fn fixture() -> PathBuf {
 #[tokio::test]
 #[ignore = "requires Chromium; opt in with HARNESS_LIVE_BROWSER=1"]
 async fn public_double_click_emits_the_normal_browser_ledger() {
-    let registry = BrowserRegistry::new(
+    let registry = BrowserRegistry::new_legacy(
         Arc::new(ChromiumInstanceLauncher::new(live_options())),
         GatePosture {
             allow_private_hosts: true,

@@ -2134,6 +2134,11 @@ pub struct HarnessCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     pub builtin: bool,
+    /// Whether this deployment requires the harness and refuses its deletion.
+    ///
+    /// This is registry policy, not the informational `builtin` provenance flag: a required custom
+    /// manifest descriptor has `builtin: false` and still must remain undeletable.
+    pub required: bool,
     pub definition_revision: u64,
 }
 
@@ -2223,8 +2228,8 @@ pub struct HarnessInstructionTextResponse {
 }
 
 /// Receipt of a definition removal (`harness-api.ts:545`). Deliberately minimal: the
-/// authoritative record is that the entry is gone - and, for a built-in, that its name is
-/// tombstoned so a restart does not re-ship it.
+/// authoritative record is that the entry is gone - and, for a built-in or native-manifest
+/// descriptor, that its name is tombstoned so a restart does not re-seed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct DeleteHarnessResult {
@@ -3027,6 +3032,64 @@ pub struct SessionInstructionTextResponse {
     pub instruction: String,
     pub guidelines: Vec<String>,
     pub chars: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Session background instances (browser + retained canvas inventory)
+// ---------------------------------------------------------------------------
+
+/// The two instance families exposed by the segment inventory. Pages nested in a browser and the
+/// one-shot capture pool are not separate background instances.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundInstanceKind {
+    Browser,
+    Canvas,
+}
+
+/// One live background instance and its original creator. Optional fields are omitted for the
+/// other family and for manual/sessionless creators; the model-facing tool receipts do not use
+/// this DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundInstance {
+    pub kind: BackgroundInstanceKind,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_scope: Option<String>,
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops: Option<usize>,
+}
+
+/// Session-scoped inventory response. The collection is not paged: each registry is bounded by
+/// its configured instance cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundInstanceListResponse {
+    pub instances: Vec<BackgroundInstance>,
+}
+
+/// Successful per-instance manual kill. The route never cancels the thread or its tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteBackgroundInstanceResult {
+    pub killed: bool,
+    pub kind: BackgroundInstanceKind,
+    pub id: String,
 }
 
 // ---------------------------------------------------------------------------

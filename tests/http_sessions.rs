@@ -582,6 +582,137 @@ async fn wait_for_turn(server: &TestServer, session: &str, turn_id: &str, status
     .await
 }
 
+/// Recreate the between-turn shape left by deletion: no active turn, a retained pump marker, and a
+/// stop request. The revival must retire this stale pump rather than joining a pump that cannot
+/// claim the requeued row.
+fn force_stale_draining_lane(
+    store: &typecrate_harness::store::Store,
+    session_id: &str,
+    thread_id: &str,
+) {
+    let mut inner = store.lock();
+    let state = inner.session_mut(session_id).expect("the session");
+    let lane = state.lanes.entry(thread_id.to_owned()).or_default();
+    lane.thread_id = thread_id.to_owned();
+    lane.active_turn = None;
+    lane.queue.clear();
+    lane.pumping = true;
+    lane.stop_requested = true;
+}
+
+/// Waits for the route's revived-row frame, excluding the later running/idle pump transitions.
+async fn revived_thread_event(
+    frames: &Arc<Mutex<Vec<typecrate_harness::events::HubEvent>>>,
+    thread_id: &str,
+) -> typecrate_harness::events::HubEvent {
+    for _ in 0..200 {
+        let event = {
+            let frames = frames.lock().unwrap_or_else(|error| error.into_inner());
+            frames
+                .iter()
+                .find(|event| {
+                    event.kind == "thread.upsert"
+                        && event.thread_id.as_deref() == Some(thread_id)
+                        && event.payload["thread"]["id"].as_str() == Some(thread_id)
+                        && event.payload["thread"].get("inactive") != Some(&json!(true))
+                        && event.payload["thread"]["status"].as_str() == Some("stopped")
+                })
+                .cloned()
+        };
+        if let Some(event) = event {
+            return event;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the revived roster frame for {thread_id} was not published");
+}
+
+/// Proves the revival is the first roster transition and every later running transition has a
+/// strictly newer revision on both roster resources. A stopped revival emitted after running is a
+/// stale-frame failure, not an acceptable concurrent ordering.
+fn assert_revival_precedes_running(
+    frames: &Arc<Mutex<Vec<typecrate_harness::events::HubEvent>>>,
+    session_id: &str,
+    thread_id: &str,
+) {
+    let events = {
+        let frames = frames.lock().unwrap_or_else(|error| error.into_inner());
+        frames
+            .iter()
+            .filter(|event| {
+                event.kind == "thread.upsert" && event.thread_id.as_deref() == Some(thread_id)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let revived = |event: &typecrate_harness::events::HubEvent| {
+        event.payload["thread"]["id"].as_str() == Some(thread_id)
+            && event.payload["thread"].get("inactive") != Some(&json!(true))
+            && event.payload["thread"]["status"].as_str() == Some("stopped")
+    };
+    let running = |event: &typecrate_harness::events::HubEvent| {
+        event.payload["thread"]["id"].as_str() == Some(thread_id)
+            && event.payload["thread"]["status"].as_str() == Some("running")
+    };
+
+    let revival_index = events
+        .iter()
+        .position(|event| revived(event))
+        .expect("the revived stopped row is present");
+    let running_index = events
+        .iter()
+        .position(|event| running(event))
+        .expect("the immediate replacement pump claimed the turn");
+    assert!(
+        revival_index < running_index,
+        "revival must be emitted before the running row: {events:?}"
+    );
+    assert!(
+        !events[running_index + 1..]
+            .iter()
+            .any(|event| revived(event)),
+        "a stale stopped revival was emitted after running: {events:?}"
+    );
+
+    let thread_key = typecrate_harness::store::thread_key(session_id, thread_id);
+    let mut previous_threads = 0;
+    let mut previous_thread = 0;
+    for event in &events {
+        assert_eq!(
+            event.revisions.len(),
+            2,
+            "each roster frame reports exactly its two moved resources: {event:?}"
+        );
+        let mut saw_threads = false;
+        let mut saw_thread = false;
+        for record in &event.revisions {
+            match (record.resource.as_str(), record.id.as_deref()) {
+                ("threads", Some(id)) if id == session_id => {
+                    assert!(
+                        record.revision > previous_threads,
+                        "threads revisions must increase in emission order: {events:?}"
+                    );
+                    previous_threads = record.revision;
+                    saw_threads = true;
+                }
+                ("thread", Some(id)) if id == thread_key.as_str() => {
+                    assert!(
+                        record.revision > previous_thread,
+                        "thread revisions must increase in emission order: {events:?}"
+                    );
+                    previous_thread = record.revision;
+                    saw_thread = true;
+                }
+                other => panic!("unexpected roster revision target {other:?}"),
+            }
+        }
+        assert!(
+            saw_threads && saw_thread,
+            "missing roster revision: {event:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1 - the session lifecycle
 // ---------------------------------------------------------------------------
@@ -2469,13 +2600,22 @@ async fn conversations_open_read_cancel_and_cascade_their_children() {
         "a deleted parent takes its descendants"
     );
 
-    let child_gone = get(
+    let child_retained = get(
         &server,
         &format!("/v1/harness/sessions/{id}/threads/{child_id}"),
     )
     .await;
 
-    assert_eq!(child_gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(child_retained.status, StatusCode::OK);
+    assert_eq!(child_retained.body["thread"]["inactive"], json!(true));
+    assert!(child_retained.body["thread"]["inactive_at"].is_u64());
+
+    let session_after = get(&server, &format!("/v1/harness/sessions/{id}")).await;
+    assert_eq!(
+        session_after.body["session"]["inactive_thread_ids"],
+        json!([thread.clone(), child_id.clone()]),
+        "the durable ledger names the whole retired family"
+    );
 
     // The route-level refusals.
     let no_agent = post_json(
@@ -2690,6 +2830,563 @@ async fn soft_deleted_threads_leave_the_canonical_roster_before_paging() {
         json!("retained")
     );
 
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn rest_delete_retains_real_turns_and_the_inactive_ledger_survives_restart() {
+    let root = Root::new("threads-rest-soft-delete-restart");
+    let server = TestServer::start(&root).await;
+    let (base, _script) = provider(vec![
+        answered("parent answer", usage(1, 1)),
+        answered("child answer", usage(1, 1)),
+    ])
+    .await;
+    let (id, _) = create_session(&server, &base, Some("REST soft delete")).await;
+
+    let parent = open_thread(&server, &id, "instruct").await;
+    let child = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads"),
+        Some(json!({"agent": "instruct", "owner_thread_id": parent})),
+    )
+    .await
+    .string_at("/thread/id");
+
+    let parent_turn = submit(&server, &id, "parent work", Some(&parent)).await;
+    assert_eq!(
+        parent_turn.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        parent_turn.body
+    );
+    let parent_turn_id = parent_turn.string_at("/turn_id");
+    wait_for_turn(&server, &id, &parent_turn_id, "done").await;
+
+    let child_turn = submit(&server, &id, "child work", Some(&child)).await;
+    assert_eq!(
+        child_turn.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        child_turn.body
+    );
+    let child_turn_id = child_turn.string_at("/turn_id");
+    wait_for_turn(&server, &id, &child_turn_id, "done").await;
+
+    let deleted = del(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{parent}"),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    assert_eq!(deleted.body["deleted"], json!(true));
+    assert_eq!(deleted.body["thread_id"], json!(parent));
+    assert_eq!(deleted.body["session_id"], json!(id));
+    assert_eq!(deleted.body["removed_descendants"], json!(1));
+    assert_eq!(deleted.body["removed_turns"], json!(2));
+    assert_eq!(deleted.revision(), deleted.number_at("/revision"));
+
+    let repeated = del(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{parent}"),
+    )
+    .await;
+    assert_eq!(repeated.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        repeated.message(),
+        format!("Unknown thread \"{parent}\" in session \"{id}\".")
+    );
+    let unknown = del(&server, &format!("/v1/harness/sessions/{id}/threads/ghost")).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        unknown.message(),
+        format!("Unknown thread \"ghost\" in session \"{id}\".")
+    );
+    let refused_submit = submit(&server, &id, "must not resurrect", Some(&parent)).await;
+    assert_eq!(refused_submit.status, StatusCode::NOT_FOUND);
+
+    let session = get(&server, &format!("/v1/harness/sessions/{id}")).await;
+    assert_eq!(
+        session.body["session"]["inactive_thread_ids"],
+        json!([parent.clone(), child.clone()])
+    );
+    let roster = get(&server, &format!("/v1/harness/sessions/{id}/threads")).await;
+    assert_eq!(roster.body["items"], json!([]));
+
+    for thread in [&parent, &child] {
+        let retained = get(
+            &server,
+            &format!("/v1/harness/sessions/{id}/threads/{thread}"),
+        )
+        .await;
+        assert_eq!(retained.status, StatusCode::OK);
+        assert_eq!(retained.body["thread"]["inactive"], json!(true));
+    }
+    for turn in [&parent_turn_id, &child_turn_id] {
+        let retained = get(&server, &format!("/v1/harness/sessions/{id}/turns/{turn}")).await;
+        assert_eq!(retained.status, StatusCode::OK);
+        assert_eq!(retained.body["turn"]["status"], json!("done"));
+    }
+
+    // The delete committed the v2 session shard itself; no extra resync write is needed here.
+    server.stop().await;
+    typecrate_harness::runtime::evict_runtime(&root.path);
+    let restarted = TestServer::start(&root).await;
+
+    let restored = get(&restarted, &format!("/v1/harness/sessions/{id}")).await;
+    assert_eq!(
+        restored.body["session"]["inactive_thread_ids"],
+        json!([parent.clone(), child.clone()])
+    );
+    let restored_roster = get(&restarted, &format!("/v1/harness/sessions/{id}/threads")).await;
+    assert_eq!(restored_roster.body["items"], json!([]));
+    for turn in [&parent_turn_id, &child_turn_id] {
+        let retained = get(
+            &restarted,
+            &format!("/v1/harness/sessions/{id}/turns/{turn}"),
+        )
+        .await;
+        assert_eq!(retained.status, StatusCode::OK);
+        assert_eq!(retained.body["turn"]["status"], json!("done"));
+    }
+
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn rest_delete_retires_a_legacy_turn_only_orphan_after_restart() {
+    let root = Root::new("threads-rest-legacy-orphan");
+    let server = TestServer::start(&root).await;
+    let (base, _script) = provider(vec![answered("orphan answer", usage(1, 1))]).await;
+    let (id, _) = create_session(&server, &base, Some("legacy orphan")).await;
+    let thread = open_thread(&server, &id, "instruct").await;
+    let submitted = submit(&server, &id, "orphan work", Some(&thread)).await;
+    assert_eq!(submitted.status, StatusCode::ACCEPTED, "{}", submitted.body);
+    let turn = submitted.string_at("/turn_id");
+    wait_for_turn(&server, &id, &turn, "done").await;
+    server.stop().await;
+    typecrate_harness::runtime::evict_runtime(&root.path);
+
+    // Reproduce the old hard-detach exactly: the row and its shard are gone, while the durable turn
+    // still addresses the id. No inactive ledger exists yet.
+    let mut database = persistence::read_harness_database(&root.path)
+        .expect("the v2 database reads")
+        .expect("the fixture wrote a database");
+    let record = database
+        .sessions
+        .iter_mut()
+        .find(|record| record.id == id)
+        .expect("the fixture session");
+    record.core["threads"]
+        .as_array_mut()
+        .expect("the legacy roster")
+        .retain(|row| row["id"].as_str() != Some(thread.as_str()));
+    assert!(!record.extra.contains_key("inactiveThreads"));
+    persistence::write_harness_database(&root.path, &database, "legacy-orphan")
+        .expect("the legacy shape is durable");
+
+    let restarted = TestServer::start(&root).await;
+    let deleted = del(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}"),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    assert_eq!(deleted.body["deleted"], json!(true));
+    assert_eq!(deleted.body["removed_descendants"], json!(0));
+    assert_eq!(deleted.body["removed_turns"], json!(1));
+
+    let session = get(&restarted, &format!("/v1/harness/sessions/{id}")).await;
+    assert_eq!(
+        session.body["session"]["inactive_thread_ids"],
+        json!([thread.clone()])
+    );
+    let retained_turn = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/turns/{turn}"),
+    )
+    .await;
+    assert_eq!(retained_turn.status, StatusCode::OK);
+    assert_eq!(retained_turn.body["turn"]["status"], json!("done"));
+
+    restarted.stop().await;
+    typecrate_harness::runtime::evict_runtime(&root.path);
+    let reopened = TestServer::start(&root).await;
+    let restored = get(&reopened, &format!("/v1/harness/sessions/{id}")).await;
+    assert_eq!(
+        restored.body["session"]["inactive_thread_ids"],
+        json!([thread.clone()])
+    );
+    let retained_turn = get(
+        &reopened,
+        &format!("/v1/harness/sessions/{id}/turns/{turn}"),
+    )
+    .await;
+    assert_eq!(retained_turn.status, StatusCode::OK);
+    assert_eq!(retained_turn.body["turn"]["status"], json!("done"));
+    reopened.stop().await;
+}
+
+#[tokio::test]
+async fn rest_delete_retires_descendant_only_legacy_orphan_family() {
+    let root = Root::new("rest-descendant-only-orphan");
+    let server = TestServer::start(&root).await;
+    let (base, _script) = provider(vec![answered("child answer", usage(1, 1))]).await;
+    let (id, _) = create_session(&server, &base, Some("REST orphan family")).await;
+    let parent = open_thread(&server, &id, "instruct").await;
+    let child_reply = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads"),
+        Some(json!({"agent": "instruct", "owner_thread_id": parent})),
+    )
+    .await;
+    assert_eq!(
+        child_reply.status,
+        StatusCode::CREATED,
+        "{}",
+        child_reply.body
+    );
+    let child = child_reply.string_at("/thread/id");
+
+    let submitted = submit(&server, &id, "child work", Some(&child)).await;
+    assert_eq!(submitted.status, StatusCode::ACCEPTED, "{}", submitted.body);
+    let child_turn = submitted.string_at("/turn_id");
+    wait_for_turn(&server, &id, &child_turn, "done").await;
+
+    // Reproduce the legacy hard detach: the parent row is gone, its child remains owned by it, and
+    // only the child owns a turn. The REST guard and store door must recognize the whole family.
+    let runtime = typecrate_harness::runtime::runtime_for(&root.path).expect("the served runtime");
+    {
+        let mut inner = runtime.store.lock();
+        inner
+            .session_mut(&id)
+            .expect("the session")
+            .detach_thread(&parent);
+    }
+
+    let deleted = del(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{parent}"),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    assert_eq!(deleted.body["deleted"], json!(true));
+    assert_eq!(deleted.body["removed_descendants"], json!(1));
+    assert_eq!(deleted.body["removed_turns"], json!(1));
+
+    let session = get(&server, &format!("/v1/harness/sessions/{id}")).await;
+    assert_eq!(
+        session.body["session"]["inactive_thread_ids"],
+        json!([parent.clone(), child.clone()])
+    );
+    let retained = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/turns/{child_turn}"),
+    )
+    .await;
+    assert_eq!(retained.status, StatusCode::OK);
+    assert_eq!(retained.body["turn"]["status"], json!("done"));
+    let roster = get(&server, &format!("/v1/harness/sessions/{id}/threads")).await;
+    assert_eq!(roster.body["items"], json!([]));
+
+    server.stop().await;
+    typecrate_harness::runtime::evict_runtime(&root.path);
+    let restarted = TestServer::start(&root).await;
+    let restored = get(&restarted, &format!("/v1/harness/sessions/{id}")).await;
+    assert_eq!(
+        restored.body["session"]["inactive_thread_ids"],
+        json!([parent, child])
+    );
+    let retained = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/turns/{child_turn}"),
+    )
+    .await;
+    assert_eq!(retained.status, StatusCode::OK);
+    assert_eq!(retained.body["turn"]["status"], json!("done"));
+    restarted.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_reactivates_soft_deleted_thread_for_submit_and_restore() {
+    let root = Root::new("resume-reactivates-deleted-thread");
+    let server = TestServer::start(&root).await;
+    let (base, _script) = provider(vec![
+        Answer::Delayed(10_000, answered_body("late", usage(1, 1))),
+        answered("resumed", usage(1, 1)),
+        answered("next", usage(1, 1)),
+    ])
+    .await;
+    let (id, _) = create_session(&server, &base, Some("resume revival")).await;
+    let thread = open_thread(&server, &id, "instruct").await;
+
+    let submitted = submit(&server, &id, "interrupt me", Some(&thread)).await;
+    assert_eq!(submitted.status, StatusCode::ACCEPTED, "{}", submitted.body);
+    let turn_id = submitted.string_at("/turn_id");
+    wait_for_turn(&server, &id, &turn_id, "running").await;
+
+    let stopped = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}/cancel"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+    wait_for_turn(&server, &id, &turn_id, "cancelled").await;
+
+    let deleted = del(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}"),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    let inactive = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}"),
+    )
+    .await;
+    assert_eq!(inactive.body["thread"]["inactive"], json!(true));
+
+    let runtime = typecrate_harness::runtime::runtime_for(&root.path).expect("the served runtime");
+    let thread_key = typecrate_harness::store::thread_key(&id, &thread);
+    let threads_revision = runtime.hub.revision("threads", Some(id.as_str()));
+    let thread_revision = runtime.hub.revision("thread", Some(thread_key.as_str()));
+    let revival_frames = Arc::new(Mutex::new(Vec::new()));
+    let frame_sink = Arc::clone(&revival_frames);
+    let event_thread = thread.clone();
+    let _subscription = runtime.hub.subscribe(Arc::new(
+        move |event: &typecrate_harness::events::HubEvent| {
+            if event.kind == "thread.upsert"
+                && event.thread_id.as_deref() == Some(event_thread.as_str())
+            {
+                frame_sink
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(event.clone());
+            }
+        },
+    ));
+
+    // Force the stale between-turn pump shape even when the cancelled pump already reached its
+    // finally block. Resume must start a replacement pump and must not strand the requeued turn.
+    force_stale_draining_lane(&runtime.store, &id, &thread);
+
+    let resumed = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+
+    let revival = revived_thread_event(&revival_frames, &thread).await;
+    let revisions = revival
+        .revisions
+        .iter()
+        .map(|record| {
+            (
+                record.resource.as_str(),
+                record.id.as_deref(),
+                record.revision,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        revisions,
+        vec![
+            ("threads", Some(id.as_str()), threads_revision + 1),
+            ("thread", Some(thread_key.as_str()), thread_revision + 1,),
+        ],
+        "the revival publishes the counters it moved, for both roster resources"
+    );
+
+    // The row, live order, and durable ledger all revive together. The route's roster event is
+    // published from this same reactivated row, and the original turn is requeued.
+    let revived = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}"),
+    )
+    .await;
+    assert_eq!(revived.status, StatusCode::OK, "{}", revived.body);
+    assert_ne!(revived.body["thread"]["inactive"], json!(true));
+    assert!(revived.body["thread"].get("inactive_at").is_none());
+    let session = get(&server, &format!("/v1/harness/sessions/{id}")).await;
+    assert!(session.body["session"].get("inactive_thread_ids").is_none());
+    {
+        let inner = runtime.store.lock();
+        let state = inner.session(&id).expect("the session");
+        assert!(state.thread_order.contains(&thread));
+        assert!(!state.record.extra.contains_key("inactiveThreads"));
+    }
+    wait_for_turn(&server, &id, &turn_id, "done").await;
+
+    // An explicit submit now succeeds on the revived row, rather than returning the old 404.
+    let next = submit(&server, &id, "after resume", Some(&thread)).await;
+    assert_eq!(next.status, StatusCode::ACCEPTED, "{}", next.body);
+    let next_turn = next.string_at("/turn_id");
+    wait_for_turn(&server, &id, &next_turn, "done").await;
+    assert_revival_precedes_running(&revival_frames, &id, &thread);
+
+    server.stop().await;
+    typecrate_harness::runtime::evict_runtime(&root.path);
+    let restarted = TestServer::start(&root).await;
+    let restored = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}"),
+    )
+    .await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.body);
+    assert_ne!(restored.body["thread"]["inactive"], json!(true));
+    assert!(restored.body["thread"].get("inactive_at").is_none());
+    let restored_session = get(&restarted, &format!("/v1/harness/sessions/{id}")).await;
+    assert!(
+        restored_session.body["session"]
+            .get("inactive_thread_ids")
+            .is_none()
+    );
+
+    let after_reload = submit(&restarted, &id, "after reload", Some(&thread)).await;
+    assert_eq!(
+        after_reload.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        after_reload.body
+    );
+    let reload_turn = after_reload.string_at("/turn_id");
+    wait_for_turn(&restarted, &id, &reload_turn, "done").await;
+    restarted.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_resume_reactivates_thread_and_publishes_fresh_roster_revisions() {
+    let root = Root::new("command-resume-revival-revisions");
+    let server = TestServer::start(&root).await;
+    let (base, _script) = provider(vec![
+        Answer::Delayed(10_000, answered_body("late", usage(1, 1))),
+        answered("after command", usage(1, 1)),
+    ])
+    .await;
+    let (id, _) = create_session(&server, &base, Some("command revival")).await;
+    let thread = open_thread(&server, &id, "instruct").await;
+    let runtime = typecrate_harness::runtime::runtime_for(&root.path).expect("the served runtime");
+
+    // Seed the command-shaped turn through the queued store door. The HTTP tasks route would
+    // execute a slash command immediately and leave it thread-less; this door preserves the
+    // thread ownership that the resume route replays through its command fallback.
+    let submitted = runtime
+        .store
+        .submit_queued(
+            &id,
+            typecrate_harness::contract::SubmitTaskRequest {
+                run_options: None,
+                input: "/help".to_owned(),
+                attachments: Vec::new(),
+                references: Vec::new(),
+                thread_id: Some(thread.clone()),
+            },
+        )
+        .await
+        .expect("the command-shaped turn is queued on its conversation");
+    let turn_id = submitted.turn_id;
+    wait_for_turn(&server, &id, &turn_id, "running").await;
+    let stopped = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}/cancel"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(stopped.status, StatusCode::OK, "{}", stopped.body);
+    wait_for_turn(&server, &id, &turn_id, "cancelled").await;
+    let deleted = del(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}"),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+
+    force_stale_draining_lane(&runtime.store, &id, &thread);
+    let thread_key = typecrate_harness::store::thread_key(&id, &thread);
+    let threads_revision = runtime.hub.revision("threads", Some(id.as_str()));
+    let thread_revision = runtime.hub.revision("thread", Some(thread_key.as_str()));
+    let revival_frames = Arc::new(Mutex::new(Vec::new()));
+    let frame_sink = Arc::clone(&revival_frames);
+    let event_thread = thread.clone();
+    let _subscription = runtime.hub.subscribe(Arc::new(
+        move |event: &typecrate_harness::events::HubEvent| {
+            if event.kind == "thread.upsert"
+                && event.thread_id.as_deref() == Some(event_thread.as_str())
+            {
+                frame_sink
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(event.clone());
+            }
+        },
+    ));
+
+    let resumed = post_json(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}/resume"),
+        None,
+    )
+    .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+
+    let revival = revived_thread_event(&revival_frames, &thread).await;
+    let revisions = revival
+        .revisions
+        .iter()
+        .map(|record| {
+            (
+                record.resource.as_str(),
+                record.id.as_deref(),
+                record.revision,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        revisions,
+        vec![
+            ("threads", Some(id.as_str()), threads_revision + 1),
+            ("thread", Some(thread_key.as_str()), thread_revision + 1,),
+        ],
+        "command resume also bumps both roster resources before publishing"
+    );
+    let revived = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}"),
+    )
+    .await;
+    assert_eq!(revived.status, StatusCode::OK, "{}", revived.body);
+    assert_ne!(revived.body["thread"]["inactive"], json!(true));
+
+    // The command fallback does not enqueue a model turn itself; a later explicit submit must
+    // still find a claimable replacement lane rather than the stale pumping marker.
+    let next = submit(&server, &id, "after command", Some(&thread)).await;
+    assert_eq!(next.status, StatusCode::ACCEPTED, "{}", next.body);
+    let next_turn = next.string_at("/turn_id");
+    wait_for_turn(&server, &id, &next_turn, "done").await;
+    assert_revival_precedes_running(&revival_frames, &id, &thread);
+    server.stop().await;
+    typecrate_harness::runtime::evict_runtime(&root.path);
+
+    // The deferred command reactivation has its own durability fence; reload must not resurrect the
+    // inactive ledger entry or hide the revived row again.
+    let restarted = TestServer::start(&root).await;
+    let restored = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/threads/{thread}"),
+    )
+    .await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.body);
+    assert_ne!(restored.body["thread"]["inactive"], json!(true));
+    assert!(restored.body["thread"].get("inactive_at").is_none());
+    let restored_session = get(&restarted, &format!("/v1/harness/sessions/{id}")).await;
+    assert!(
+        restored_session.body["session"]
+            .get("inactive_thread_ids")
+            .is_none()
+    );
     restarted.stop().await;
 }
 

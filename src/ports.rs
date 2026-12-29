@@ -1278,7 +1278,7 @@ pub trait BrowserHost: Send + Sync {
         Result<Box<dyn crate::tools::browser::BrowserSession>, crate::tools::browser::EngineError>,
     >;
 
-    /// The live page of one `browser-N` instance, or `None` when this harness has no such
+    /// The live page of one `browser-<uuid>` instance, or `None` when this harness has no such
     /// instance. TS reaches it through the instance registry's `capture`; W4b wires the
     /// per-session host map's `SessionBrowserHost`, whose `instance` is the session's own
     /// `BrowserRegistry::session` accessor — an id this session never issued (or one that

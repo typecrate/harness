@@ -5,15 +5,14 @@
 //!
 //! WHY THE MAP EXISTS
 //! ------------------
-//! TS gives each session's harness its OWN registry: ids (`browser-N`) are monotonic per
-//! harness and never reused, the `maxInstances` cap (default 4) counts per harness, and a
+//! TS gives each session's harness its OWN registry: ids (`browser-<uuid>`) are random UUID v4
+//! values and never reused, the `maxInstances` cap (default 4) counts per harness, and a
 //! harness's `dispose()` kills exactly ITS instances. This crate serves every conversation
 //! through ONE store, so per-harness maps to PER SESSION: this type owns
 //! `session-id -> BrowserRegistry`, minted lazily at a session's first browser-family use
 //! and disposed when the session ends (delete/reset) or the store shuts down. A disposed
 //! (or never-minted) session id mints a FRESH EMPTY registry on next use — a restored or
-//! restarted session re-mints `browser-1`, exactly like TS (no persistence, no
-//! resurrection).
+//! restarted session mints fresh UUIDs (no persistence, no resurrection).
 //!
 //! WHAT STAYS GLOBAL: the one-shot capture pool (TS `playwright.ts`, keyed by launch
 //! identity, concurrency 2, idle 60 s) is a PROCESS-level resource, not a per-session one —
@@ -43,7 +42,7 @@ use crate::ports::BrowserHost;
 
 use super::chromium::{ChromiumEngine, ChromiumInstanceLauncher};
 use super::gate::GatePosture;
-use super::instances::BrowserRegistry;
+use super::instances::{BrowserRegistry, InstanceSummary};
 use super::stub::StubLauncher;
 use super::{
     BrowserEngine, BrowserSession, EngineError, InstanceHandle, InstanceLauncher, LaunchSpec,
@@ -109,13 +108,37 @@ impl SessionBrowserHost {
         posture: GatePosture,
         max_instances: usize,
     ) -> Self {
+        Self::new_mode(pool, launcher, posture, max_instances, false)
+    }
+
+    /// Hidden legacy fixture host; production session hosts use [`new`](Self::new).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_legacy(
+        pool: Arc<dyn BrowserEngine>,
+        launcher: HostLauncher,
+        posture: GatePosture,
+        max_instances: usize,
+    ) -> Self {
+        Self::new_mode(pool, launcher, posture, max_instances, true)
+    }
+
+    fn new_mode(
+        pool: Arc<dyn BrowserEngine>,
+        launcher: HostLauncher,
+        posture: GatePosture,
+        max_instances: usize,
+        legacy_ids: bool,
+    ) -> Self {
+        let registry = if legacy_ids {
+            BrowserRegistry::new_legacy(Arc::new(launcher), posture, max_instances)
+        } else {
+            BrowserRegistry::new(Arc::new(launcher), posture, max_instances)
+        };
+
         Self {
             pool,
-            registry: Arc::new(BrowserRegistry::new(
-                Arc::new(launcher),
-                posture,
-                max_instances,
-            )),
+            registry: Arc::new(registry),
         }
     }
 
@@ -159,6 +182,8 @@ pub struct BrowserHostMap {
     posture: GatePosture,
     /// The per-session cap (TS `maxInstances`, default 4).
     max_instances: usize,
+    /// Hidden legacy fixture mode; production maps always use UUID ids.
+    legacy_ids: bool,
     /// The lazily minted per-session registries, keyed by session id.
     sessions: Mutex<HashMap<String, Arc<SessionBrowserHost>>>,
     /// The no-session bucket: the deployment-global registry an absent/unknown session
@@ -195,11 +220,34 @@ impl BrowserHostMap {
         posture: GatePosture,
         max_instances: usize,
     ) -> Self {
-        let global = Arc::new(SessionBrowserHost::new(
+        Self::with_seams_mode(pool, launcher, posture, max_instances, false)
+    }
+
+    /// Hidden legacy fixture map; production maps use [`with_seams`](Self::with_seams).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_seams_legacy(
+        pool: Arc<dyn BrowserEngine>,
+        launcher: HostLauncher,
+        posture: GatePosture,
+        max_instances: usize,
+    ) -> Self {
+        Self::with_seams_mode(pool, launcher, posture, max_instances, true)
+    }
+
+    fn with_seams_mode(
+        pool: Arc<dyn BrowserEngine>,
+        launcher: HostLauncher,
+        posture: GatePosture,
+        max_instances: usize,
+        legacy_ids: bool,
+    ) -> Self {
+        let global = Arc::new(SessionBrowserHost::new_mode(
             Arc::clone(&pool),
             launcher.clone(),
             posture.clone(),
             max_instances,
+            legacy_ids,
         ));
 
         Self {
@@ -207,13 +255,14 @@ impl BrowserHostMap {
             launcher,
             posture,
             max_instances,
+            legacy_ids,
             sessions: Mutex::new(HashMap::new()),
             global,
         }
     }
 
     /// The session's host, MINTED LAZILY at its first browser-family use (TS: the harness's
-    /// registry exists per harness; ids count from `browser-1` per harness).
+    /// registry exists per harness; each registry mints independent `browser-<uuid>` values).
     #[must_use]
     pub fn for_session(&self, session_id: &str) -> Arc<SessionBrowserHost> {
         let mut sessions = self.sessions.lock().expect("browser host map");
@@ -222,11 +271,12 @@ impl BrowserHostMap {
             return Arc::clone(host);
         }
 
-        let host = Arc::new(SessionBrowserHost::new(
+        let host = Arc::new(SessionBrowserHost::new_mode(
             Arc::clone(&self.pool),
             self.launcher.clone(),
             self.posture.clone(),
             self.max_instances,
+            self.legacy_ids,
         ));
 
         sessions.insert(session_id.to_owned(), Arc::clone(&host));
@@ -256,9 +306,54 @@ impl BrowserHostMap {
         }
     }
 
+    /// Replace one session host with an injected seam host. This is a hidden test/embedding
+    /// seam; normal runtime construction never replaces an already-minted session.
+    #[doc(hidden)]
+    pub fn replace_session_for_test(&self, session_id: &str, host: Arc<SessionBrowserHost>) {
+        self.sessions
+            .lock()
+            .expect("browser host map")
+            .insert(session_id.to_owned(), host);
+    }
+
+    /// Return an already-minted session host without creating an empty registry as a side effect
+    /// of an inventory read or a disposal request.
+    #[must_use]
+    pub fn session_if_exists(&self, session_id: &str) -> Option<Arc<SessionBrowserHost>> {
+        self.sessions
+            .lock()
+            .expect("browser host map")
+            .get(session_id)
+            .cloned()
+    }
+
+    /// List one session's live browser entries, including their original creator metadata. The
+    /// one-shot capture pool is deliberately absent from this inventory.
+    pub async fn list_session(&self, session_id: &str) -> Vec<InstanceSummary> {
+        let Some(host) = self.session_if_exists(session_id) else {
+            return Vec::new();
+        };
+
+        host.registry.list().await
+    }
+
+    /// Dispose only browser entries owned by `thread_ids` in one session. The registry close path
+    /// awaits each entry's operation lock; no store lock is held while Chromium closes.
+    pub async fn dispose_session_thread_ids(
+        &self,
+        session_id: &str,
+        thread_ids: &std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        let Some(host) = self.session_if_exists(session_id) else {
+            return Vec::new();
+        };
+
+        host.registry.dispose_thread_ids(thread_ids).await
+    }
+
     /// Dispose ONE session's registry (TS harness `dispose()` on teardown): the entry
     /// leaves the map and its live instances are killed. The session's NEXT use mints a
-    /// fresh EMPTY registry — a restored session re-mints `browser-1` (TS `:369-375`).
+    /// fresh EMPTY registry — a restored session re-mints `browser-<uuid>` (TS `:369-375`).
     pub async fn dispose_session(&self, session_id: &str) {
         let removed = self
             .sessions

@@ -1495,7 +1495,7 @@ async fn the_browser_id_arm_refuses_the_arguments_that_describe_a_load() {
     assert!(!outcome.ok);
     assert_eq!(
         outcome.content,
-        "Tool \"screenshot\" failed: screenshot \"browserId\" must be an instance id the browser tool reported, like \"browser-1\"."
+        "Tool \"screenshot\" failed: screenshot \"browserId\" must be an instance id the browser tool reported, like \"browser-<uuid>\"."
     );
 }
 

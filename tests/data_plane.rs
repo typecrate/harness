@@ -3994,6 +3994,7 @@ fn tool_detail_execution_gate_and_card_membership_serialize_exactly() {
         // T6: absent, so the card keeps its exact pre-T6 key set in the assertion below.
         default_model: None,
         builtin: true,
+        required: false,
         definition_revision: 3,
     };
     let card = serde_json::to_value(&solo).expect("serializable");
@@ -4009,9 +4010,10 @@ fn tool_detail_execution_gate_and_card_membership_serialize_exactly() {
             "agents": ["solo"],
             "tools": ["read"],
             "builtin": true,
+            "required": false,
             "definition_revision": 3
         }),
-        "the card is exactly the contract's ten keys, and the two retired keys are absent"
+        "the card is exactly the contract's eleven keys, and the two retired keys are absent"
     );
     // The KEY SET is the wire contract (`harness-api.ts`'s card type): `entry` and `ranks` are
     // always present, and the retired `primary`/`subagents` keys are gone. `serde_json` emits the
@@ -4032,9 +4034,10 @@ fn tool_detail_execution_gate_and_card_membership_serialize_exactly() {
             "agents",
             "tools",
             "builtin",
+            "required",
             "definition_revision"
         ],
-        "ten keys, and neither retired key is among them"
+        "eleven keys, and neither retired key is among them"
     );
 
     // Every shipped card states an entry INSIDE its roster and a rank for EVERY roster member, and

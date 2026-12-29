@@ -454,7 +454,7 @@ impl BrowserEngine for StubEngine {
 /// setting [`StubHandle::script_interaction_error`] and reads back what the verbs did
 /// from the logs.
 pub struct StubHandle {
-    /// The id the launcher minted (internal; the registry mints `browser-N` itself).
+    /// The id the launcher minted (internal; the registry mints `browser-<uuid>` itself).
     pub id: String,
     /// The URL the handle currently shows.
     pub url: std::sync::Mutex<String>,

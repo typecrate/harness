@@ -22,7 +22,7 @@
 //! box the `bounds`/`clipped` flags report.
 //!
 //! **2. The registry** — [`registry::CanvasRegistry`] is per-session (the W4b precedent:
-//! [`hosts::CanvasHostMap`] mints one per session): monotonic `canvas-N` ids never
+//! [`hosts::CanvasHostMap`] mints one per session): random UUID v4 `canvas-<uuid>` ids never
 //! reused, the cap (default 8, floored 1), the per-entry queue serializing
 //! draw/clear/render, and the batch rules. [`hosts::CanvasHostMap::dispose_session`]
 //! runs on session DELETE; a reset does NOT dispose (the TS asymmetry — scenes survive

@@ -6025,11 +6025,23 @@ async fn conversations_open_read_page_stop_and_cascade_their_descendants() {
     assert_eq!(deleted["sessionId"], json!(id));
     assert_eq!(deleted["droppedQueued"], json!(0));
 
-    for gone in [&parent.id, &child.id] {
-        assert_eq!(
-            refused(store.get_thread(&id, gone).await.unwrap_err()),
-            (404, format!("Unknown thread \"{gone}\"."))
-        );
+    for retired in [&parent.id, &child.id] {
+        // Soft delete retains the identified row and transcript; only the canonical roster hides it.
+        let retained = store
+            .get_thread(&id, retired)
+            .await
+            .expect("the retired row remains readable by id");
+        assert_eq!(retained["thread"]["inactive"], json!(true));
+        assert!(retained["thread"]["inactive_at"].is_u64());
+    }
+    {
+        let inner = store.lock();
+        let state = inner.session(&id).expect("the session survives");
+        for retired in [&parent.id, &child.id] {
+            assert!(state.threads.contains_key(retired));
+            assert!(!state.thread_order.contains(retired));
+            assert!(!state.thread_labels.contains_key(retired));
+        }
     }
     assert_eq!(
         refused(store.delete_thread(&id, &parent.id).await.unwrap_err()),
@@ -6043,6 +6055,103 @@ async fn conversations_open_read_page_stop_and_cascade_their_descendants() {
     )
     .expect("a threads answer is a page");
     assert!(roster.items.is_empty());
+}
+
+#[tokio::test]
+async fn rest_delete_retires_an_orphan_when_only_its_descendant_has_turns() {
+    let fixture = Fixture::with_scripts(
+        "orphan-descendant-turn",
+        vec![Script::Ok(Answer::new("child answer", 1, 1))],
+    );
+    let id = fixture.session(None).await;
+    let parent = fixture
+        .thread(&id, &json!({"agent": "instruct", "origin": "host"}))
+        .await;
+    let child = fixture
+        .thread(
+            &id,
+            &json!({
+                "agent": "instruct",
+                "origin": "host",
+                "owner_thread_id": parent
+            }),
+        )
+        .await;
+    let submitted = fixture
+        .task(&id, "child work", Some(&child))
+        .await
+        .expect("the child turn is accepted");
+    fixture
+        .wait_turn(&id, &submitted.turn_id, SessionTurnStatus::Done)
+        .await;
+
+    // Simulate the old hard detach: the parent row is gone, but its child and the child's turn
+    // remain. The parent itself has no turn, so a row-only orphan guard would miss this family.
+    {
+        let mut inner = fixture.store.lock();
+        let state = inner.session_mut(&id).expect("the session exists");
+        assert!(state.detach_thread(&parent).is_empty());
+        assert!(state.threads.contains_key(&child));
+    }
+
+    let deleted = fixture
+        .store
+        .delete_thread(&id, &parent)
+        .await
+        .expect("the row-less parent retires its descendant family");
+    assert_eq!(deleted["removedDescendants"], json!(1));
+    assert_eq!(deleted["removedTurns"], json!(1));
+    assert_eq!(deleted["droppedQueued"], json!(0));
+
+    let inner = fixture.store.lock();
+    let state = inner.session(&id).expect("the session exists");
+    assert!(!state.threads.contains_key(&parent));
+    assert_eq!(
+        state.threads.get(&child).expect("the child row").inactive,
+        Some(true)
+    );
+    assert!(!state.thread_order.contains(&child));
+    assert_eq!(
+        state.record.extra.get("inactiveThreads"),
+        Some(&json!([parent.clone(), child.clone()])),
+        "the row-less parent and its retained child are both durable tombstones"
+    );
+    assert_eq!(
+        state
+            .turn(&submitted.turn_id)
+            .expect("the turn survives")
+            .record
+            .status,
+        "done"
+    );
+}
+
+#[tokio::test]
+async fn reset_clears_the_retired_thread_ledger_before_ids_are_reused() {
+    let fixture = Fixture::with_scripts("reset-retired-ledger", Vec::new());
+    let id = fixture.session(None).await;
+    let retired = fixture
+        .thread(&id, &json!({"agent": "instruct", "origin": "host"}))
+        .await;
+    fixture
+        .store
+        .delete_thread(&id, &retired)
+        .await
+        .expect("the old conversation is retired");
+    fixture
+        .store
+        .reset_session(&id)
+        .await
+        .expect("the idle session resets");
+
+    let after_reset = fixture.resource(&id).await;
+    assert_eq!(after_reset.inactive_thread_ids, None);
+    let fresh = fixture
+        .thread(&id, &json!({"agent": "instruct", "origin": "host"}))
+        .await;
+    assert_eq!(fresh, "thread-1");
+    let after_fresh = fixture.resource(&id).await;
+    assert_eq!(after_fresh.inactive_thread_ids, None);
 }
 
 #[tokio::test]
@@ -6083,6 +6192,119 @@ async fn the_stream_identity_check_answers_for_sessions_threads_and_turns() {
     assert!(!exists.has_session(&id));
     assert!(!exists.has_thread(&id, &thread));
     assert!(!exists.has_turn(&id, &receipt.turn_id));
+}
+
+#[tokio::test]
+async fn thread_roster_frames_follow_create_claim_pause_settlement_resume_and_stop() {
+    let (release_tx, release_rx) = mpsc::channel(1);
+    let fixture = Fixture::with_scripts(
+        "thread-status-frames",
+        vec![Script::Park {
+            release: release_rx,
+            answer: Answer::new("finished", 1, 1),
+        }],
+    );
+    let id = fixture.session(None).await;
+    let frames: Arc<Mutex<Vec<typecrate_harness::events::HubEvent>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&frames);
+    let _subscription = fixture.store.hub().subscribe(Arc::new(
+        move |event: &typecrate_harness::events::HubEvent| {
+            if event.kind == "thread.upsert" {
+                sink.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(event.clone());
+            }
+        },
+    ));
+
+    let submitted = fixture
+        .task(&id, "open a conversation", None)
+        .await
+        .expect("the unfocused submit opens a host thread");
+    let thread = submitted.thread_id.clone();
+    fixture.wait_running(&id, &submitted.turn_id).await;
+
+    fixture
+        .store
+        .pause_thread(&id, &thread, "")
+        .expect("the active run can be parked");
+    let steered = fixture
+        .task(&id, "steer while parked", Some(&thread))
+        .await
+        .expect("a paused lane still has a live steering boundary");
+    assert_eq!(steered.steered, Some(true));
+
+    release_tx.send(()).await.expect("release the parked run");
+    fixture
+        .wait_turn(&id, &submitted.turn_id, SessionTurnStatus::Done)
+        .await;
+    fixture
+        .wait_until("the paused settlement roster frame", || {
+            let frames = frames.lock().unwrap_or_else(|error| error.into_inner());
+            let statuses = frames
+                .iter()
+                .filter(|event| event.thread_id.as_deref() == Some(thread.as_str()))
+                .map(|event| {
+                    event.payload["thread"]["status"]
+                        .as_str()
+                        .expect("a full roster row status")
+                })
+                .collect::<Vec<_>>();
+            (statuses == vec!["idle", "running", "paused", "paused"]).then_some(())
+        })
+        .await;
+
+    assert!(
+        fixture
+            .store
+            .resume_thread(&id, &thread, None)
+            .expect("the ownerless park can be lifted"),
+        "the park existed"
+    );
+    fixture
+        .store
+        .cancel_thread(&id, &thread)
+        .await
+        .expect("an idle conversation can be stopped");
+
+    let events = frames.lock().unwrap_or_else(|error| error.into_inner());
+    let statuses = events
+        .iter()
+        .filter(|event| event.thread_id.as_deref() == Some(thread.as_str()))
+        .map(|event| {
+            event.payload["thread"]["status"]
+                .as_str()
+                .expect("a full roster row status")
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        statuses,
+        vec!["idle", "running", "paused", "paused", "idle", "stopped"],
+        "creation, claim, park, settlement, resume and stop each publish the accurate row"
+    );
+
+    let thread_key = typecrate_harness::store::thread_key(&id, &thread);
+    for event in events
+        .iter()
+        .filter(|event| event.thread_id.as_deref() == Some(thread.as_str()))
+    {
+        let payload = event.payload.as_object().expect("a thread payload object");
+        assert_eq!(payload.len(), 1, "the stream payload has no extra members");
+        assert!(
+            payload.contains_key("thread"),
+            "the payload carries the full row"
+        );
+        assert!(
+            event.revisions.iter().any(|revision| {
+                revision.resource == "thread"
+                    && revision.id.as_deref() == Some(thread_key.as_str())
+                    && revision.revision > 0
+            }),
+            "the conversation counter is bumped before the roster frame"
+        );
+    }
 }
 
 #[tokio::test]
@@ -7294,8 +7516,9 @@ async fn deleting_a_session_disposes_its_browser_instances() {
 
     let id = fixture.session(None).await;
 
-    // The session's first browser-family use mints its registry and starts `browser-1`.
-    map.for_session(&id)
+    // The session's first browser-family use mints its registry and starts a UUID instance.
+    let first = map
+        .for_session(&id)
         .registry()
         .start(InstanceRequest::default())
         .await
@@ -7312,8 +7535,8 @@ async fn deleting_a_session_disposes_its_browser_instances() {
         .expect("the session deletes");
     assert_eq!(handle.closes.load(Ordering::SeqCst), 1);
 
-    // A NEW session starts EMPTY and mints its own `browser-1` (isolation at the store
-    // level: the disposed id's registry is gone, and the new id never shared one).
+    // A NEW session starts EMPTY and mints a fresh UUID (isolation at the store level: the
+    // disposed id's registry is gone, and UUID minting never reuses the old id).
     let other = fixture.session(None).await;
     let summary = map
         .for_session(&other)
@@ -7321,7 +7544,12 @@ async fn deleting_a_session_disposes_its_browser_instances() {
         .start(InstanceRequest::default())
         .await
         .expect("must start");
-    assert_eq!(summary.id, "browser-1");
+    let suffix = summary
+        .id
+        .strip_prefix("browser-")
+        .expect("the browser id prefix");
+    assert!(typecrate_harness::ids::is_uuid_v4(suffix));
+    assert_ne!(summary.id, first.id);
 }
 
 #[tokio::test]
@@ -7332,7 +7560,8 @@ async fn resetting_a_session_disposes_its_browser_instances() {
 
     let id = fixture.session(None).await;
 
-    map.for_session(&id)
+    let first = map
+        .for_session(&id)
         .registry()
         .start(InstanceRequest::default())
         .await
@@ -7347,12 +7576,17 @@ async fn resetting_a_session_disposes_its_browser_instances() {
         .expect("the session resets");
     assert_eq!(handle.closes.load(Ordering::SeqCst), 1);
 
-    // The session's next browser-family use re-mints `browser-1` (fresh registry, same id).
+    // The session's next browser-family use mints a fresh UUID in the fresh registry.
     let summary = map
         .for_session(&id)
         .registry()
         .start(InstanceRequest::default())
         .await
         .expect("must re-start");
-    assert_eq!(summary.id, "browser-1");
+    let suffix = summary
+        .id
+        .strip_prefix("browser-")
+        .expect("the browser id prefix");
+    assert!(typecrate_harness::ids::is_uuid_v4(suffix));
+    assert_ne!(summary.id, first.id);
 }

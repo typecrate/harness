@@ -1206,7 +1206,7 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&text).expect("the manifest text is JSON");
 
-        assert_eq!(parsed["counts"]["templates"], serde_json::json!(59));
+        assert_eq!(parsed["counts"]["templates"], serde_json::json!(61));
         assert_eq!(
             parsed["delivery_surface"]["static_mirror"]["root"],
             serde_json::json!("/srv/ui/dist")

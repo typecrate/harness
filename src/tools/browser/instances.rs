@@ -1,12 +1,11 @@
 //! The per-harness live-instance registry (TS `createBrowserInstanceRegistry`,
-//! `instances.ts:344-689`): the `browser-N` id counter, the cap, the kill switches, the
-//! disconnect eviction, and the start/navigate/list verbs.
+//! `instances.ts:344-689`): UUID v4 ids, the cap, the kill switches, the disconnect eviction,
+//! and the start/navigate/list verbs.
 //!
-//! WHY PER-HARNESS: an instance is a per-harness resource, so an id is only meaningful
-//! inside the harness that issued it. Two harnesses in one process each count from
-//! `browser-1`, and one harness's `dispose()` kills exactly ITS instances. The registry is
-//! IN-MEMORY ONLY and never resurrects: a restored harness re-mints `browser-1` (TS
-//! `:369-375`), and a disposed registry refuses to launch (TS `:31-37`).
+//! WHY PER-HARNESS: an instance is a per-harness resource, so one harness's `dispose()` kills
+//! exactly ITS instances. The registry is IN-MEMORY ONLY and never resurrects: a restored
+//! harness mints fresh UUIDs rather than reusing `browser-N` (the legacy numeric grammar is
+//! accepted only for stored transcripts/live surfaces), and a disposed registry refuses to launch.
 //!
 //! NO IDLE CLOSE, on purpose (TS `:22-29`): the agent named the instance and expects the
 //! page to be there. The three ways an instance dies are `kill`/`killAll`, `dispose()`,
@@ -46,6 +45,7 @@ use super::{
     ScrollSpec, SelectOptionSpec, SettleRequest, SnapshotPage, SnapshotSpec, TypeTextSpec,
     WaitUntil,
 };
+use crate::tools::InstanceOwner;
 
 /// The cap default (TS `DEFAULT_BROWSER_MAX_INSTANCES`, `instances.ts:78`).
 pub const DEFAULT_MAX_INSTANCES: usize = 4;
@@ -167,7 +167,7 @@ pub struct ScrollInteractionReport {
 /// What start/navigate/list report (TS `BrowserInstanceSummary` + the per-op extras).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceSummary {
-    /// The instance id, `browser-N`.
+    /// The instance id, `browser-<uuid>` (legacy fixtures may use `browser-N`).
     pub id: String,
     /// The page's current URL (`''` when unreadable).
     pub url: String,
@@ -175,6 +175,8 @@ pub struct InstanceSummary {
     pub title: String,
     /// Millis since the Unix epoch when the instance started.
     pub started_at: u64,
+    /// The creator captured at start. This is host inventory metadata, not a model receipt field.
+    pub owner: InstanceOwner,
     /// The first request-gate refusal the op recorded, naming the rule.
     pub blocked_navigation: Option<String>,
     /// Dialogs dismissed during the start/navigate operation.
@@ -333,6 +335,8 @@ struct Entry {
     /// Page-keyed viewport-write generations shared with delayed screenshot restoration.
     generations: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
     started_at: u64,
+    /// Creator metadata is assigned once, at registration, and never reassigned by later use.
+    owner: InstanceOwner,
     /// Launch ceiling retained for handle operations that have no per-call timeout parameter.
     /// Chromium stores the same launch timeout on its instance handle.
     timeout_ms: u64,
@@ -387,6 +391,8 @@ pub struct BrowserRegistry<L: InstanceLauncher> {
     posture: GatePosture,
     label: String,
     max_instances: usize,
+    /// Hidden deterministic fixture mode; production constructors always use UUID ids.
+    legacy_ids: bool,
     state: Arc<Mutex<State>>,
 }
 
@@ -394,6 +400,23 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
     /// A registry over one launcher, the given posture and cap.
     #[must_use]
     pub fn new(launcher: Arc<L>, posture: GatePosture, max_instances: usize) -> Self {
+        Self::new_mode(launcher, posture, max_instances, false)
+    }
+
+    /// Deterministic numeric-id fixture for legacy transcript tests. Host maps and all production
+    /// callers use [`new`](Self::new), which emits only UUID v4 ids.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn new_legacy(launcher: Arc<L>, posture: GatePosture, max_instances: usize) -> Self {
+        Self::new_mode(launcher, posture, max_instances, true)
+    }
+
+    fn new_mode(
+        launcher: Arc<L>,
+        posture: GatePosture,
+        max_instances: usize,
+        legacy_ids: bool,
+    ) -> Self {
         Self {
             launcher,
             posture,
@@ -401,6 +424,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             // A non-positive cap is a mistake, and the honest reading is "one at a time"
             // (TS `:351-358`).
             max_instances: max_instances.max(1),
+            legacy_ids,
             state: Arc::new(Mutex::new(State {
                 entries: Vec::new(),
                 issued: 0,
@@ -669,13 +693,20 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
     }
 
     /// Close a launch that failed before it could be registered in the live-entry list.
-    async fn close_unregistered(&self, id: &str, handle: Arc<dyn InstanceHandle>, timeout_ms: u64) {
+    async fn close_unregistered(
+        &self,
+        id: &str,
+        handle: Arc<dyn InstanceHandle>,
+        timeout_ms: u64,
+        owner: InstanceOwner,
+    ) {
         let entry = Arc::new(Entry {
             id: id.to_string(),
             handle: Mutex::new(handle),
             operation: Arc::new(tokio::sync::Mutex::new(())),
             generations: Arc::new(Mutex::new(HashMap::new())),
             started_at: now_ms(),
+            owner,
             timeout_ms,
             evicted: AtomicBool::new(false),
         });
@@ -835,6 +866,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             url: document.url,
             title: document.title,
             started_at: entry.started_at,
+            owner: entry.owner.clone(),
             blocked_navigation: handle.blocked_navigation(),
             dialog_dismissed: events.dialog_dismissed,
             dialog_accepted: events.dialog_accepted,
@@ -1013,6 +1045,22 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             .await
     }
 
+    /// Start with explicit creator metadata. Direct library callers use [`start`](Self::start),
+    /// which leaves the owner empty; the tool dispatch uses this form for segment ownership.
+    pub async fn start_owned(
+        &self,
+        input: InstanceRequest,
+        owner: InstanceOwner,
+    ) -> Result<InstanceSummary, EngineError> {
+        self.start_mode_owned(
+            input,
+            PopupPosture::Close,
+            NavigationOptions::default(),
+            owner,
+        )
+        .await
+    }
+
     /// Start with an explicit popup posture. `Close` takes the original launch path; `Keep`
     /// launches at about:blank, installs the posture, and only then performs the first source
     /// navigation so load-time `target=_blank` popups are observable.
@@ -1063,11 +1111,34 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         self.start_mode(input, popup_posture, navigation).await
     }
 
+    /// The owned form used by the browser tool when the model creates a new instance.
+    pub async fn start_with_navigation_options_owned(
+        &self,
+        input: InstanceRequest,
+        popup_posture: PopupPosture,
+        navigation: NavigationOptions,
+        owner: InstanceOwner,
+    ) -> Result<InstanceSummary, EngineError> {
+        self.start_mode_owned(input, popup_posture, navigation, owner)
+            .await
+    }
+
     async fn start_mode(
         &self,
         input: InstanceRequest,
         popup_posture: PopupPosture,
         navigation: NavigationOptions,
+    ) -> Result<InstanceSummary, EngineError> {
+        self.start_mode_owned(input, popup_posture, navigation, InstanceOwner::default())
+            .await
+    }
+
+    async fn start_mode_owned(
+        &self,
+        input: InstanceRequest,
+        popup_posture: PopupPosture,
+        navigation: NavigationOptions,
+        owner: InstanceOwner,
     ) -> Result<InstanceSummary, EngineError> {
         {
             let mut state = self.state.lock().expect("registry state");
@@ -1093,7 +1164,9 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             state.launching += 1;
         }
 
-        let result = self.run_start(input, popup_posture, navigation).await;
+        let result = self
+            .run_start(input, popup_posture, navigation, owner)
+            .await;
 
         if let Ok(mut state) = self.state.lock() {
             state.launching = state.launching.saturating_sub(1);
@@ -1107,6 +1180,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
         input: InstanceRequest,
         popup_posture: PopupPosture,
         navigation: NavigationOptions,
+        owner: InstanceOwner,
     ) -> Result<InstanceSummary, EngineError> {
         // The target: `about:blank` when no source (no posture needed), the gated URL
         // otherwise; a LOCAL source takes no URL gate — its disk reach is the launcher's
@@ -1132,11 +1206,14 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             ));
         }
 
-        let id = {
+        // UUID v4 makes ids unique across sessions as well as within one registry. The numeric
+        // counter exists only in the hidden legacy fixture constructor.
+        let id = if self.legacy_ids {
             let mut state = self.state.lock().expect("registry state");
             state.issued += 1;
-
             format!("browser-{}", state.issued)
+        } else {
+            format!("browser-{}", crate::ids::new_id())
         };
 
         // Launch, the optional local navigation/blank settle, and the final receipt all share one
@@ -1168,7 +1245,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
 
         // A launch that resolved AFTER dispose is closed, not parked (TS `:507-514`).
         if self.state.lock().expect("registry state").disposed {
-            self.close_unregistered(&id, Arc::clone(&handle), input.timeout_ms)
+            self.close_unregistered(&id, Arc::clone(&handle), input.timeout_ms, owner.clone())
                 .await;
 
             return Err(EngineError::new(DISPOSED_SENTENCE));
@@ -1199,7 +1276,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
                 }
             };
             if let Err(error) = within_engine_deadline(&deadline, || work).await {
-                self.close_unregistered(&id, Arc::clone(&handle), input.timeout_ms)
+                self.close_unregistered(&id, Arc::clone(&handle), input.timeout_ms, owner.clone())
                     .await;
 
                 return Err(error);
@@ -1212,6 +1289,7 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
             operation: Arc::new(tokio::sync::Mutex::new(())),
             generations: Arc::new(Mutex::new(HashMap::new())),
             started_at: now_ms(),
+            owner,
             timeout_ms: input.timeout_ms,
             evicted: AtomicBool::new(false),
         });
@@ -3250,6 +3328,31 @@ impl<L: InstanceLauncher> BrowserRegistry<L> {
     /// (TS `:680-689`).
     pub async fn kill_all(&self) -> Vec<String> {
         let snapshot: Vec<Arc<Entry>> = self.state.lock().expect("registry state").entries.to_vec();
+
+        let ids: Vec<String> = snapshot.iter().map(|entry| entry.id.clone()).collect();
+
+        join_all(snapshot.iter().map(|entry| self.close_entry(entry))).await;
+
+        ids
+    }
+
+    /// Close only entries whose original creator thread is in `thread_ids`. The snapshot is
+    /// taken under the registry lock, then each entry closes through [`close_entry`] so the
+    /// operation lock and eviction rules are identical to an explicit `kill`. Other threads and
+    /// unowned/manual entries are untouched.
+    pub async fn dispose_thread_ids(
+        &self,
+        thread_ids: &std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        let snapshot: Vec<Arc<Entry>> = self
+            .state
+            .lock()
+            .expect("registry state")
+            .entries
+            .iter()
+            .filter(|entry| entry.owner.belongs_to(thread_ids))
+            .cloned()
+            .collect();
 
         let ids: Vec<String> = snapshot.iter().map(|entry| entry.id.clone()).collect();
 

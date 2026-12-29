@@ -30,7 +30,7 @@ fn posture() -> GatePosture {
 
 fn registry() -> (Arc<StubLauncher>, BrowserRegistry<StubLauncher>) {
     let launcher = Arc::new(StubLauncher::default());
-    let registry = BrowserRegistry::new(Arc::clone(&launcher), posture(), 4);
+    let registry = BrowserRegistry::new_legacy(Arc::clone(&launcher), posture(), 4);
     (launcher, registry)
 }
 

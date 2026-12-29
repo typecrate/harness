@@ -105,6 +105,43 @@ use result::ToolFailure;
 use settings::ToolSettings;
 use web::WebKeys;
 
+/// The creator identity captured when a browser or canvas entry is first started. Entries keep
+/// this value for their whole lifetime: later navigate/draw/view actions must not move an
+/// instance to the thread that happened to use it most recently.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstanceOwner {
+    /// The conversation that created the entry; empty for manual/sessionless creation.
+    pub thread_id: String,
+    /// The model tool call that created the entry; empty for manual/sessionless creation.
+    pub call_id: String,
+    /// The scheduler/run scope that created the entry; empty for manual/sessionless creation.
+    pub run_scope: String,
+}
+
+impl InstanceOwner {
+    /// Capture ownership from one dispatch context. REST/manual calls deliberately produce the
+    /// empty owner even though they carry a generated call id: they have no segment to join.
+    #[must_use]
+    pub fn from_ctx(ctx: &ToolExecCtx) -> Self {
+        if ctx.origin == ToolCallOrigin::Manual || ctx.session_id.is_none() {
+            return Self::default();
+        }
+
+        Self {
+            thread_id: ctx.thread_id.clone(),
+            call_id: ctx.call_id.clone(),
+            run_scope: ctx.run_scope.clone(),
+        }
+    }
+
+    /// Whether this entry belongs to any thread in the caller-supplied deletion set. Unowned
+    /// entries never match, so thread deletion cannot accidentally remove manual instances.
+    #[must_use]
+    pub fn belongs_to(&self, thread_ids: &std::collections::HashSet<String>) -> bool {
+        !self.thread_id.is_empty() && thread_ids.contains(&self.thread_id)
+    }
+}
+
 /// `harnesses/core.ts:69` `CORE_TOOL_SESSION_HINT` - the one sentence a client prints for
 /// a session-bound row.
 pub const CORE_TOOL_SESSION_HINT: &str =
@@ -1146,6 +1183,9 @@ async fn dispatch(
     ctx: ToolExecCtx,
 ) -> Result<Value, ToolFailure> {
     let rejected = |message: String| Err(ToolFailure::Rejected(message));
+    // Capture creator metadata once per dispatch. The value is cloned only into the browser or
+    // canvas start arm, so concurrent calls cannot share or overwrite an entry's owner.
+    let instance_owner = InstanceOwner::from_ctx(&ctx);
 
     // ARGUMENTS: the runtime hands over parsed JSON; a non-object is a shape failure the
     // model can fix, and the schema is the thing to point at. THE TWO CARVE-OUTS:
@@ -1520,9 +1560,15 @@ async fn dispatch(
 
             let instances = hosts.registry_for(ctx.session_id.as_deref());
 
-            browser_tool::run(instances.as_ref(), &arguments, &cwd, &signal)
-                .await
-                .map_err(ToolFailure::Failed)
+            browser_tool::run_owned(
+                instances.as_ref(),
+                &arguments,
+                &cwd,
+                &signal,
+                instance_owner.clone(),
+            )
+            .await
+            .map_err(ToolFailure::Failed)
         }
         "userClick" => {
             let Some(_browser) = options.browser.as_ref() else {
@@ -1536,7 +1582,7 @@ async fn dispatch(
             };
 
             // THE ROUTER POSTURE (TS `harness.ts` always passes one): the kind table the
-            // surface resolution reads — `canvas-N` earns the userDraw sentence, `game-N`
+            // surface resolution reads — `canvas-<uuid>` earns the userDraw sentence, `game-N`
             // the reserved one, and a canvas registry arrives with the canvas wave.
             let router = surface::SurfaceRouter::new();
 
@@ -1635,7 +1681,7 @@ async fn dispatch(
 
             let instances = hosts.registry_for(ctx.session_id.as_deref());
 
-            canvas::doors::canvas(instances.as_ref(), &arguments)
+            canvas::doors::canvas_owned(instances.as_ref(), &arguments, instance_owner.clone())
                 .await
                 .map_err(ToolFailure::Failed)
         }
