@@ -95,12 +95,12 @@ pub const CHAT_SYSTEM_PROMPT: &str = concat!(
     " Never invent a fact you cannot support, and say plainly when you do not know."
 );
 
-/// Presets this deployment cannot delete and cannot lose to a stale durable tombstone
-/// (`createChatHarnessRegistry({ requiredPresets: ['chat'] })`). Other built-ins keep the ordinary
+/// Names carrying required deployment metadata (`createChatHarnessRegistry({ requiredPresets:
+/// ['chat'] })`). The DTO retains this flag, but every preset—including chat—uses the ordinary
 /// delete/tombstone policy.
 pub const REQUIRED_PRESET_NAMES: [&str; 1] = ["chat"];
 
-/// Whether `name` is required by this deployment (`registry.ts` `required.has(name)`).
+/// Whether `name` carries required deployment metadata (`registry.ts` `required.has(name)`).
 #[must_use]
 pub fn is_required_preset(name: &str) -> bool {
     REQUIRED_PRESET_NAMES.contains(&name)

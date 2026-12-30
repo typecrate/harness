@@ -2726,6 +2726,7 @@ async fn soft_deleted_threads_leave_the_canonical_roster_before_paging() {
         reopened.body["session"]["inactive_thread_ids"],
         json!([retired.clone()])
     );
+    assert_eq!(reopened.body["session"]["thread_count"], json!(2));
 
     let identified = get(
         &server,
@@ -2744,6 +2745,21 @@ async fn soft_deleted_threads_leave_the_canonical_roster_before_paging() {
     assert_eq!(transcript.status, StatusCode::OK, "{}", transcript.body);
     assert_eq!(transcript.number_at("/total"), 1);
     assert_eq!(transcript.body["items"][0]["content"], json!("retained"));
+
+    // The raw export's identified DOCUMENT read remains available on the inactive family too.
+    let document = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads/{retired}/transcript/document"),
+    )
+    .await;
+    assert_eq!(document.status, StatusCode::OK, "{}", document.body);
+    let stored: Value = serde_json::from_str(
+        document.body["document"]
+            .as_str()
+            .expect("the retained transcript document"),
+    )
+    .expect("the retained document is JSON");
+    assert_eq!(stored, json!([{"role": "user", "content": "retained"}]));
 
     // The visible roster is exactly the two live rows, in creation order.
     let roster = get(&server, &format!("/v1/harness/sessions/{id}/threads")).await;
@@ -2788,6 +2804,57 @@ async fn soft_deleted_threads_leave_the_canonical_roster_before_paging() {
     assert_eq!(second_page.body["items"][0]["id"], json!(last));
     assert_eq!(second_page.body["next_cursor"], Value::Null);
 
+    // R7 raw projection: `include_inactive=true` returns the retained row and pages over the
+    // THREE-row raw collection, while the canonical pages above still total only the TWO live rows.
+    let raw = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads?limit=100&include_inactive=true"),
+    )
+    .await;
+    assert_eq!(raw.status, StatusCode::OK, "{}", raw.body);
+    assert_eq!(
+        raw.body["items"]
+            .as_array()
+            .expect("the raw roster")
+            .iter()
+            .map(|row| row["id"].as_str().expect("a raw thread id"))
+            .collect::<Vec<_>>(),
+        vec![first.as_str(), retired.as_str(), last.as_str()]
+    );
+    assert_eq!(raw.body["items"][1]["inactive"], json!(true));
+    assert_eq!(raw.body["next_cursor"], Value::Null);
+
+    let raw_first = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads?limit=1&include_inactive=true"),
+    )
+    .await;
+    assert_eq!(raw_first.body["items"][0]["id"], json!(first));
+    let raw_cursor = raw_first.body["next_cursor"]
+        .as_str()
+        .expect("the inactive row belongs to the raw successor page")
+        .to_owned();
+    let raw_second = get(
+        &server,
+        &format!(
+            "/v1/harness/sessions/{id}/threads?limit=1&cursor={raw_cursor}&include_inactive=true"
+        ),
+    )
+    .await;
+    assert_eq!(raw_second.body["items"][0]["id"], json!(retired));
+    assert_eq!(raw_second.body["items"][0]["inactive"], json!(true));
+
+    let invalid_flag = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads?include_inactive=yes"),
+    )
+    .await;
+    assert_eq!(invalid_flag.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid_flag.message(),
+        "Query parameter \"include_inactive\" must be true or false."
+    );
+
     // A normal session commit flushes the current retained state before the crash-equivalent
     // restart; `TestServer::stop` intentionally does not flush on its own.
     let resync = patch_json(
@@ -2814,11 +2881,29 @@ async fn soft_deleted_threads_leave_the_canonical_roster_before_paging() {
             .collect::<Vec<_>>(),
         vec![first.as_str(), last.as_str()]
     );
+    assert_eq!(restored_roster.body["next_cursor"], Value::Null);
+    let restored_raw_roster = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/threads?limit=100&include_inactive=true"),
+    )
+    .await;
+    assert_eq!(restored_raw_roster.status, StatusCode::OK);
+    assert_eq!(
+        restored_raw_roster.body["items"]
+            .as_array()
+            .expect("the restored raw roster")
+            .iter()
+            .map(|row| row["id"].as_str().expect("a raw thread id"))
+            .collect::<Vec<_>>(),
+        vec![first.as_str(), retired.as_str(), last.as_str()]
+    );
+
     let restored_session = get(&restarted, &format!("/v1/harness/sessions/{id}")).await;
     assert_eq!(
         restored_session.body["session"]["inactive_thread_ids"],
         json!([retired.clone()])
     );
+    assert_eq!(restored_session.body["session"]["thread_count"], json!(2));
     let restored_transcript = get(
         &restarted,
         &format!("/v1/harness/sessions/{id}/threads/{retired}/transcript/messages"),
@@ -2828,6 +2913,22 @@ async fn soft_deleted_threads_leave_the_canonical_roster_before_paging() {
     assert_eq!(
         restored_transcript.body["items"][0]["content"],
         json!("retained")
+    );
+    let restored_document = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/threads/{retired}/transcript/document"),
+    )
+    .await;
+    assert_eq!(restored_document.status, StatusCode::OK);
+    let restored_stored: Value = serde_json::from_str(
+        restored_document.body["document"]
+            .as_str()
+            .expect("the restored transcript document"),
+    )
+    .expect("the restored document is JSON");
+    assert_eq!(
+        restored_stored,
+        json!([{"role": "user", "content": "retained"}])
     );
 
     restarted.stop().await;
@@ -2840,6 +2941,7 @@ async fn rest_delete_retains_real_turns_and_the_inactive_ledger_survives_restart
     let (base, _script) = provider(vec![
         answered("parent answer", usage(1, 1)),
         answered("child answer", usage(1, 1)),
+        answered("survivor answer", usage(1, 1)),
     ])
     .await;
     let (id, _) = create_session(&server, &base, Some("REST soft delete")).await;
@@ -2905,13 +3007,113 @@ async fn rest_delete_retains_real_turns_and_the_inactive_ledger_survives_restart
     let refused_submit = submit(&server, &id, "must not resurrect", Some(&parent)).await;
     assert_eq!(refused_submit.status, StatusCode::NOT_FOUND);
 
+    // Keep one live turn after the two deleted rows in index order. The first visible page must
+    // skip both retained rows rather than spending its cursor on them.
+    let survivor = open_thread(&server, &id, "instruct").await;
+    let survivor_turn = submit(&server, &id, "survivor work", Some(&survivor)).await;
+    assert_eq!(
+        survivor_turn.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        survivor_turn.body
+    );
+    let survivor_turn_id = survivor_turn.string_at("/turn_id");
+    wait_for_turn(&server, &id, &survivor_turn_id, "done").await;
+
     let session = get(&server, &format!("/v1/harness/sessions/{id}")).await;
     assert_eq!(
         session.body["session"]["inactive_thread_ids"],
         json!([parent.clone(), child.clone()])
     );
+    assert_eq!(session.body["session"]["thread_count"], json!(1));
     let roster = get(&server, &format!("/v1/harness/sessions/{id}/threads")).await;
-    assert_eq!(roster.body["items"], json!([]));
+    assert_eq!(
+        roster.body["items"]
+            .as_array()
+            .expect("the surviving roster row")
+            .iter()
+            .map(|row| row["id"].as_str().expect("a thread id"))
+            .collect::<Vec<_>>(),
+        vec![survivor.as_str()]
+    );
+    assert_eq!(roster.body["next_cursor"], Value::Null);
+
+    let visible_turns = get(&server, &format!("/v1/harness/sessions/{id}/turns?limit=1")).await;
+    assert_eq!(
+        visible_turns.status,
+        StatusCode::OK,
+        "{}",
+        visible_turns.body
+    );
+    assert_eq!(
+        visible_turns.body["items"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        visible_turns.body["items"][0]["id"],
+        json!(survivor_turn_id)
+    );
+    assert_eq!(
+        visible_turns.body["next_cursor"],
+        Value::Null,
+        "deleted rows do not manufacture a successor page"
+    );
+    let deleted_filter = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/turns?thread_id={parent}"),
+    )
+    .await;
+    assert_eq!(deleted_filter.body["items"], json!([]));
+
+    // R7 raw turn page: the two retained turns return in DESC export order, while the canonical
+    // page above still exposes only the survivor and a matching total/cursor.
+    let raw_turns = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/turns?limit=100&order=desc&include_inactive=true"),
+    )
+    .await;
+    assert_eq!(raw_turns.status, StatusCode::OK, "{}", raw_turns.body);
+    assert_eq!(
+        raw_turns.body["items"]
+            .as_array()
+            .expect("the raw turn page")
+            .iter()
+            .map(|row| row["id"].as_str().expect("a raw turn id"))
+            .collect::<Vec<_>>(),
+        vec![
+            survivor_turn_id.as_str(),
+            child_turn_id.as_str(),
+            parent_turn_id.as_str()
+        ]
+    );
+    assert_eq!(raw_turns.body["next_cursor"], Value::Null);
+
+    let raw_roster = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/threads?limit=100&include_inactive=true"),
+    )
+    .await;
+    assert_eq!(raw_roster.status, StatusCode::OK, "{}", raw_roster.body);
+    assert_eq!(
+        raw_roster.body["items"]
+            .as_array()
+            .expect("the raw roster")
+            .iter()
+            .map(|row| row["id"].as_str().expect("a raw thread id"))
+            .collect::<Vec<_>>(),
+        vec![parent.as_str(), child.as_str(), survivor.as_str()]
+    );
+
+    let invalid_turn_flag = get(
+        &server,
+        &format!("/v1/harness/sessions/{id}/turns?include_inactive=yes"),
+    )
+    .await;
+    assert_eq!(invalid_turn_flag.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid_turn_flag.message(),
+        "Query parameter \"include_inactive\" must be true or false."
+    );
 
     for thread in [&parent, &child] {
         let retained = get(
@@ -2938,8 +3140,68 @@ async fn rest_delete_retains_real_turns_and_the_inactive_ledger_survives_restart
         restored.body["session"]["inactive_thread_ids"],
         json!([parent.clone(), child.clone()])
     );
+    assert_eq!(restored.body["session"]["thread_count"], json!(1));
     let restored_roster = get(&restarted, &format!("/v1/harness/sessions/{id}/threads")).await;
-    assert_eq!(restored_roster.body["items"], json!([]));
+    assert_eq!(
+        restored_roster.body["items"]
+            .as_array()
+            .expect("the restored surviving roster row")
+            .iter()
+            .map(|row| row["id"].as_str().expect("a thread id"))
+            .collect::<Vec<_>>(),
+        vec![survivor.as_str()]
+    );
+    assert_eq!(restored_roster.body["next_cursor"], Value::Null);
+    let restored_turns = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/turns?limit=1"),
+    )
+    .await;
+    assert_eq!(
+        restored_turns.body["items"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        restored_turns.body["items"][0]["id"],
+        json!(survivor_turn_id)
+    );
+    assert_eq!(restored_turns.body["next_cursor"], Value::Null);
+
+    let restored_raw_turns = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/turns?limit=100&order=desc&include_inactive=true"),
+    )
+    .await;
+    assert_eq!(restored_raw_turns.status, StatusCode::OK);
+    assert_eq!(
+        restored_raw_turns.body["items"]
+            .as_array()
+            .expect("the restored raw turn page")
+            .iter()
+            .map(|row| row["id"].as_str().expect("a raw turn id"))
+            .collect::<Vec<_>>(),
+        vec![
+            survivor_turn_id.as_str(),
+            child_turn_id.as_str(),
+            parent_turn_id.as_str()
+        ]
+    );
+    let restored_raw_roster = get(
+        &restarted,
+        &format!("/v1/harness/sessions/{id}/threads?limit=100&include_inactive=true"),
+    )
+    .await;
+    assert_eq!(restored_raw_roster.status, StatusCode::OK);
+    assert_eq!(
+        restored_raw_roster.body["items"]
+            .as_array()
+            .expect("the restored raw roster")
+            .iter()
+            .map(|row| row["id"].as_str().expect("a raw thread id"))
+            .collect::<Vec<_>>(),
+        vec![parent.as_str(), child.as_str(), survivor.as_str()]
+    );
+
     for turn in [&parent_turn_id, &child_turn_id] {
         let retained = get(
             &restarted,
@@ -6529,12 +6791,20 @@ async fn a_crash_equivalent_restart_keeps_host_members_across_ordinary_commits()
 
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
 
-    // `chat` is deployment-required and refuses deletion; use an ordinary built-in for the
-    // crash-equivalent tombstone path.
+    // Ordinary and required built-ins both use the crash-equivalent durable tombstone path.
     let tombstone = del(&server, &format!("{harnesses}/planner")).await;
 
     assert_eq!(tombstone.status, StatusCode::OK, "{}", tombstone.body);
     assert_eq!(tombstone.body["tombstoned"], json!(true));
+
+    let required_tombstone = del(&server, &format!("{harnesses}/chat")).await;
+    assert_eq!(
+        required_tombstone.status,
+        StatusCode::OK,
+        "{}",
+        required_tombstone.body
+    );
+    assert_eq!(required_tombstone.body["tombstoned"], json!(true));
 
     let (first, _) = create_session(&server, &base, Some("crash one")).await;
     let (second, _) = create_session(&server, &base, Some("crash two")).await;
@@ -6584,8 +6854,8 @@ async fn a_crash_equivalent_restart_keeps_host_members_across_ordinary_commits()
     );
     assert_eq!(
         saved["deleted"],
-        json!(["planner"]),
-        "the built-in tombstone survives"
+        json!(["planner", "chat"]),
+        "ordinary and required built-in tombstones survive"
     );
     assert_eq!(
         saved["toolSettings"],
@@ -6626,8 +6896,8 @@ async fn a_crash_equivalent_restart_keeps_host_members_across_ordinary_commits()
         "the tombstone is replayed at construction: {names:?}"
     );
     assert!(
-        names.contains(&"chat".to_owned()),
-        "the required chat preset survives every restart: {names:?}"
+        !names.contains(&"chat".to_owned()),
+        "the required chat tombstone is replayed at construction: {names:?}"
     );
 
     let denied = get(&restarted, "/v1/harness/tools/read").await;

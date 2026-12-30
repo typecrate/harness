@@ -440,14 +440,8 @@ fn source_of(source: &registry::MemberInstructionSource) -> InstructionSource {
 /// The `{harness: HarnessDefinition}` envelope for one resolved definition, stamped with the
 /// current counters (`definitionResponseOf`, `api.ts:1474-1486`).
 fn definition_of(ctx: &Ctx, definition: &HarnessDescriptor) -> Value {
-    // Take each host lock separately: the projection needs the required policy from the same
-    // registry generation as the response, while the agent catalogue is only a read snapshot.
-    let required = ctx
-        .runtime
-        .registry
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .is_required(&definition.name);
+    // The agent catalogue is a read snapshot; deployment-only required metadata is not part of
+    // the public definition projection.
     let agents = ctx
         .runtime
         .agents
@@ -455,8 +449,7 @@ fn definition_of(ctx: &Ctx, definition: &HarnessDescriptor) -> Value {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
 
-    let built =
-        read::harness_definition_of_with_required(definition, &ctx.runtime.hub, &agents, required);
+    let built = read::harness_definition_of(definition, &ctx.runtime.hub, &agents);
 
     let response = HarnessDefinitionResponse { harness: built };
 

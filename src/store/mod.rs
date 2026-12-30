@@ -2124,6 +2124,8 @@ impl Store {
             .collect();
         // The fan-out's return value is the hub's own newest-revision figure; a store publish reports
         // nothing back (`events.rs:288`), so it is dropped here rather than at every call site.
+        let payload =
+            reconcile_publish_payload(&self.hub, Some(session_id), turn_id, kind, payload);
         let _ = self.hub.publish_with_ops(
             kind,
             &resources,
@@ -2231,9 +2233,10 @@ impl Store {
     /// store's host view IS the canonical whole-document source (it is what `set_host_view`/`sync_store`
     /// publish after every host write and what `build_runtime` seeds from the loaded document):
     /// `host_registry.to_records()` supplies every registry row (shipped and custom),
-    /// `deleted_names()` the durable tombstones, and `host_config` the effective provider pair.
-    /// A session create or a toolbox commit therefore cannot win the file back from `PATCH /config`,
-    /// `POST/PATCH/DELETE /harnesses`, or a delete tombstone.
+    /// `deleted_names()` the durable tombstones for every re-seedable built-in/template/required/
+    /// manifest descriptor, and `host_config` the effective provider pair. A session create or a
+    /// toolbox commit therefore cannot win the file back from `PATCH /config`, `POST/PATCH/DELETE
+    /// /harnesses`, or a delete tombstone.
     ///
     /// LOCK ORDER (no recursion): `settings::disabled` takes the tool-settings leaf mutex, which no
     /// caller holds while taking the store mutex; the store -> settings direction is the same one
@@ -3682,7 +3685,63 @@ pub fn publish(
         .map(|(resource, id)| ResourceRef::new(resource.as_str(), id.clone()))
         .collect();
 
+    // The payload was captured before the free publisher bumped its resources. Reconcile only the
+    // revision-bearing fields now, after those bumps, while leaving the report-only contract and
+    // the number of counter moves untouched.
+    let payload = reconcile_publish_payload(hub, session_id, turn_id, kind, payload);
     let _ = hub.publish_with_ops(kind, &targets, session_id, thread_id, turn_id, payload, ops);
+}
+
+/// Reconcile revision-bearing payload fields with the counters the publisher just bumped.
+///
+/// `session_state_patch_of` and `usage_patch_of` intentionally read the hub while a mutation still
+/// holds its snapshots. Both the free publisher and the store publisher call this after their bump
+/// phase, so a revision-aware subscriber sees the same number in the payload and in the frame's
+/// revision records. No counter is advanced here.
+pub(crate) fn reconcile_publish_payload(
+    hub: &EventHub,
+    session_id: Option<&str>,
+    turn_id: Option<&str>,
+    kind: &str,
+    mut payload: Value,
+) -> Value {
+    let payload_session_id = payload
+        .get("session")
+        .and_then(|session| session.get("id"))
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("session_id").and_then(Value::as_str))
+        .map(str::to_owned);
+    let session_id = session_id
+        .or(payload_session_id.as_deref())
+        .unwrap_or_default();
+
+    if kind == "session.updated"
+        && let Some(session) = payload.get_mut("session").and_then(Value::as_object_mut)
+    {
+        let id = session
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or(session_id)
+            .to_owned();
+        let revision = hub.revision("session", Some(&id));
+        session.insert("revision".to_owned(), json!(revision));
+    }
+
+    if kind == "usage.updated"
+        && let Some(turn_id) = turn_id
+    {
+        let key = turn_key(session_id, turn_id);
+        let revision = hub.revision("turn", Some(&key));
+
+        if let Some(patch) = payload
+            .get_mut("usage_patch")
+            .and_then(Value::as_object_mut)
+        {
+            patch.insert("revision".to_owned(), json!(revision));
+        }
+    }
+
+    payload
 }
 
 /// The working directory a tool body runs in, given the durable root.

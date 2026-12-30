@@ -187,9 +187,11 @@ impl SessionStore {
             Some(request.references.clone())
         };
 
-        let now = now_millis();
         let mut inner = self.lock();
         let state = require_session_mut(&mut inner, id)?;
+        // Admission and every later lifecycle write use one post-lock clock reading. A recorder that
+        // acquired the guard first cannot leave this queued row or session header behind it.
+        let now = now_millis();
 
         // The prospective index is the monotonic high-water, not the array length, so a deletion
         // never lets a new turn sort before a survivor (`sessions.ts:5844-5845`).
@@ -531,12 +533,13 @@ impl SessionStore {
 
         // `threadId` is ACCEPTED and ignored on purpose: the command acts on the SESSION (its task
         // list, its tool registry), never on a conversation (`sessions.ts:6095-6099`).
-        let now = now_millis();
         let turn_id = ids::new_turn_id();
 
         let (agent, model) = {
             let mut inner = self.lock();
             let state = require_session_mut(&mut inner, id)?;
+            // The command's opening row and session header share the post-lock admission stamp.
+            let now = now_millis();
 
             let index = state.turn_seq;
             state.turn_seq += 1;
@@ -683,10 +686,10 @@ impl SessionStore {
         );
 
         // Terminal status, with NO `usage`: no provider request happened, and an absent tally is the
-        // honest "nothing was billed" (`:6262-6264`).
-        let at = now_millis();
-
+        // honest "nothing was billed" (`:6262-6264`). Take the stamp after the guard so a recorder
+        // that acquired the lock first cannot leave this terminal row with an older timestamp.
         let mut inner = self.lock();
+        let at = now_millis();
         let state = require_session_mut(&mut inner, id)?;
 
         if let Some(turn) = state.turns.get_mut(&turn_id) {
@@ -1730,6 +1733,9 @@ impl SessionStore {
             turn.record.lane = starting_lane;
             turn.record.started_at = Some(started_at);
             turn.record.updated_at = started_at;
+            // The queued fold was settled at admission. Move that same fold to `running` before the
+            // claim frame is read, otherwise the row remains `queued` until the first provider event.
+            turn.projector.settle("running", started_at);
             turn.record
                 .extra
                 .insert(store::EXTRA_AGENT.to_owned(), Value::String(agent.clone()));
@@ -2154,8 +2160,11 @@ impl SessionStore {
         delegation_waiter: Option<u64>,
         invocation_id: &str,
     ) -> bool {
-        let at = now_millis();
         let mut inner = self.lock();
+        // Stamp only after the store guard is owned. A recorder that wins the lock in the old
+        // pre-lock window has already stamped its event; the terminal row can therefore never be
+        // older than the event it follows.
+        let at = now_millis();
 
         // A same-id recreate has a different epoch. Settle only the old claim's registrations and
         // never write the old outcome into the fresh session, even if it reused this turn id.
@@ -4734,7 +4743,7 @@ impl SessionStore {
 /// `Any` supertrait; custom projectors retain their legacy `settle()` behavior and still publish the
 /// authoritative `turn` row. No event is replayed here, so a terminal frame cannot duplicate the
 /// ops the recorder already published for those events.
-fn settle_recorded_turn(turn: &mut TurnState, status: &str, at: u64) -> Vec<Value> {
+pub(crate) fn settle_recorded_turn(turn: &mut TurnState, status: &str, at: u64) -> Vec<Value> {
     let concrete = {
         let projector: &mut dyn std::any::Any = &mut *turn.projector;
 
@@ -4763,6 +4772,93 @@ fn settle_recorded_turn(turn: &mut TurnState, status: &str, at: u64) -> Vec<Valu
     }
 
     crate::projector::stamp_display_ops(&turn.record.id, ops)
+}
+
+/// Marks a queued turn cancelled and returns the same terminal fold ops ordinary settlement emits.
+/// The record remains retained for identified reads; only its live status and projection change.
+pub(crate) fn settle_dropped_turn(
+    state: &mut SessionState,
+    turn_id: &str,
+    at: u64,
+) -> Option<Vec<Value>> {
+    let turn = state.turns.get_mut(turn_id)?;
+    turn.record.status = store::turn_status_str(contract::SessionTurnStatus::Cancelled).to_owned();
+    turn.record.updated_at = at;
+
+    Some(settle_recorded_turn(turn, "cancelled", at))
+}
+
+/// Appends the terminal publication recipe for one dropped queued turn to a transaction outcome.
+///
+/// The ordinary settlement path publishes `turn.upsert`, then `display.ops`, then `usage.updated`.
+/// This transaction form uses the same order and counter moves, while the collection `turns` bump is
+/// shared by the whole cancel commit instead of being advanced once per dropped row.
+pub(crate) fn append_terminal_turn_outcome(
+    outcome: &mut store::CommitOutcome,
+    store: &SessionStore,
+    state: &SessionState,
+    session_id: &str,
+    turn_id: &str,
+    ops: Vec<Value>,
+) {
+    let Some(turn) = state.turn(turn_id) else {
+        return;
+    };
+
+    let key = turn_key(session_id, turn_id);
+    let thread_id = turn.record.thread_id.clone();
+    let row = turn.row();
+    let usage_patch = read::usage_patch_of(state, turn_id, &store.hub);
+    let turns_resource = ("turns".to_owned(), Some(session_id.to_owned()));
+
+    if !outcome.bumps.contains(&turns_resource) {
+        outcome.bumps.push(turns_resource);
+    }
+
+    outcome.events.push(store::HubEmit {
+        kind: "turn.upsert".to_owned(),
+        targets: turn_resources(session_id, turn_id),
+        thread_id: thread_id.clone(),
+        turn_id: Some(turn_id.to_owned()),
+        payload: json!({ "turn": row }),
+        ops: Vec::new(),
+    });
+
+    // `turn.upsert` addresses all three fold counters as well as the collection.
+    for resource in ["turn", "turn_display", "turn_events"] {
+        outcome.bumps.push((resource.to_owned(), Some(key.clone())));
+    }
+
+    if !ops.is_empty() {
+        // The display frame follows the row and moves the three fold counters a second time, just
+        // like `publish_display_ops` in the ordinary settlement path.
+        for resource in ["turn", "turn_display", "turn_events"] {
+            outcome.bumps.push((resource.to_owned(), Some(key.clone())));
+        }
+
+        outcome.events.push(store::HubEmit {
+            kind: "display.ops".to_owned(),
+            targets: vec![("turn_display".to_owned(), Some(key.clone()))],
+            thread_id: thread_id.clone(),
+            turn_id: Some(turn_id.to_owned()),
+            payload: json!({ "turn_id": turn_id }),
+            ops,
+        });
+    }
+
+    if let Some(patch) = usage_patch {
+        outcome
+            .bumps
+            .push(("usage".to_owned(), Some(session_id.to_owned())));
+        outcome.events.push(store::HubEmit {
+            kind: "usage.updated".to_owned(),
+            targets: vec![("usage".to_owned(), Some(session_id.to_owned()))],
+            thread_id,
+            turn_id: Some(turn_id.to_owned()),
+            payload: json!({ "usage_patch": patch, "turn_id": turn_id }),
+            ops: Vec::new(),
+        });
+    }
 }
 
 /// Publishes one display frame after moving the three turn-fold counters exactly once. The

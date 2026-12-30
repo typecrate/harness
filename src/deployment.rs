@@ -11,21 +11,23 @@
 //!
 //! # Composition contract
 //!
-//! The required `chat` card is always first, whether or not the manifest mentions it. Rust's
-//! shipped catalogue supplies shipped presets when `include_shipped` is true, and also supplies a
+//! The active `chat` card is seeded first, whether or not the manifest mentions it. Rust's shipped
+//! catalogue supplies shipped presets when `include_shipped` is true, and also supplies an active
 //! required shipped preset when `include_shipped` is false. Manifest descriptors then replace by
 //! exact name without moving an existing position, just like the TypeScript `Map` handoff. A
 //! descriptor marked `nativeBuiltin:true` is only a compatibility placeholder: the Rust shipped
-//! definition is authoritative. The required chat descriptor is always replaced by Rust's complete
+//! definition is authoritative. An active chat descriptor is always replaced by Rust's complete
 //! built-in chat definition, including its `instruct`/Rank-A roster, empty toolbox, and exact
 //! `CHAT_SYSTEM_PROMPT`; a weaker generated chat card cannot erase that prompt.
 //!
 //! Required names are trimmed like the A2 registry, duplicate supplied names are rejected, and
-//! `chat` is added to the effective required set automatically. Tombstones are trimmed and de-duplicated in input order,
-//! required names are removed from the tombstone list, and required descriptors survive restoration.
-//! `include_shipped:false` does not remove custom descriptors, including required custom ones.
-//! A durable deletion tombstone suppresses an ordinary custom manifest descriptor as well as a
-//! shipped one; an explicit registry recreate clears that tombstone and is the re-supply path.
+//! `chat` is added to the effective required metadata set automatically. Required names remain in
+//! the DTO but do not make cards undeletable. Tombstones are trimmed and de-duplicated in input
+//! order, and every tombstone—including required names—suppresses its descriptor during restoration.
+//! `include_shipped:false` excludes nonrequired shipped presets without excluding custom descriptors
+//! unless their tombstone is present. A durable deletion tombstone suppresses an ordinary or
+//! required custom manifest descriptor as well as a shipped one; an explicit registry recreate
+//! clears that tombstone and is the re-supply path.
 //!
 //! # Unknown fields and executable behavior
 //!
@@ -74,7 +76,8 @@ pub const CHAT_ASSISTANT_DEPLOYMENT_MANIFEST: &str = "CHAT_ASSISTANT_DEPLOYMENT_
 pub const CHAT_ASSISTANT_DEPLOYMENT_MANIFEST_VARIABLE: &str = CHAT_ASSISTANT_DEPLOYMENT_MANIFEST;
 /// The only deployment-manifest schema version understood by this module.
 pub const NATIVE_DEPLOYMENT_MANIFEST_VERSION: u64 = 1;
-/// The chat card required by every native chat deployment.
+/// The chat name included in every native deployment's required metadata set.
+/// This metadata does not prevent deletion or durable tombstoning.
 pub const REQUIRED_CHAT_PRESET: &str = "chat";
 
 /// A clear, host-friendly refusal from native manifest parsing or composition.
@@ -94,7 +97,7 @@ impl NativeDeploymentError {
         }
     }
 
-    /// Construct a conflict refusal for an existing required preset.
+    /// Construct a conflict refusal for a host adapter.
     #[must_use]
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::with_status(409, message)
@@ -471,9 +474,9 @@ impl NativeDeploymentManifest {
 
     /// Compose presets and tombstones without starting a provider or listener.
     ///
-    /// `deleted_builtins` uses A2 durable-registry semantics. Required names are never tombstoned;
-    /// ordinary custom descriptors are suppressed by their tombstone too, so deletion wins over
-    /// manifest re-supply until an explicit recreate clears it.
+    /// `deleted_builtins` uses durable-registry semantics for every re-seedable descriptor. Required
+    /// names are tombstoned like any other card; custom and required descriptors are suppressed by
+    /// their tombstone, so deletion wins over manifest re-supply until an explicit recreate clears it.
     pub fn compose(
         &self,
         deleted_builtins: &[String],
@@ -505,15 +508,15 @@ pub fn parse_native_deployment_manifest(
 /// The executable view produced before listener readiness.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeDeployment {
-    /// Composed presets in stable registry order; chat is always index zero.
+    /// Composed presets in stable registry order; an active chat is index zero.
     pub presets: Vec<NativePreset>,
     /// The sender's known native plugins, in sender order.
     pub plugins: Vec<NativePlugin>,
-    /// Effective required names, with chat first.
+    /// Effective required metadata, with chat first. Required names remain deletable.
     pub required_presets: Vec<String>,
-    /// Normalized durable tombstones after required-name filtering.
+    /// Normalized durable tombstones for every re-seedable descriptor, including required names.
     pub deleted_builtins: Vec<String>,
-    /// Names supplied as ordinary (non-native-builtin) manifest descriptors.
+    /// Names supplied as ordinary or required (non-native-builtin) manifest descriptors.
     ///
     /// This origin list is compositional metadata, not a durable record field. It lets the host
     /// registry distinguish a manifest card from an unrelated user-created saved row when it
@@ -575,7 +578,7 @@ impl NativeDeployment {
         self.plugins.iter().map(|plugin| plugin.metadata).collect()
     }
 
-    /// Whether a name is protected by this deployment's required-preset policy.
+    /// Whether a name carries this deployment's required metadata. Required cards are deletable.
     #[must_use]
     pub fn is_required(&self, name: &str) -> bool {
         self.required_presets
@@ -583,23 +586,18 @@ impl NativeDeployment {
             .any(|required| required == name)
     }
 
-    /// Refuse deletion of a required card with the A2 registry's conflict sentence.
+    /// Compatibility no-op retained for hosts that called the old required-card guard.
     ///
-    /// This small guard is useful to hosts that expose deletion before wiring the full registry;
-    /// composition itself already filters required tombstones.
-    pub fn require_not_deleted(&self, name: &str) -> Result<(), NativeDeploymentError> {
-        if self.is_required(name) {
-            return Err(NativeDeploymentError::conflict(format!(
-                "Harness \"{name}\" is required by this deployment and cannot be deleted."
-            )));
-        }
+    /// Required names no longer have an undeletable policy; deletion is handled by [`Self::delete`]
+    /// and its durable tombstones.
+    pub fn require_not_deleted(&self, _name: &str) -> Result<(), NativeDeploymentError> {
         Ok(())
     }
 
-    /// Delete one composed preset with A2 required/tombstone semantics.
+    /// Delete one composed preset and tombstone it when composition can re-seed it.
     ///
-    /// The position lookup deliberately precedes the required-name check, so an unknown name is a
-    /// 404-like refusal while an existing required chat is a conflict and writes no tombstone.
+    /// The position lookup deliberately precedes mutation, so an unknown or already deleted name is
+    /// a 404-like refusal. Required metadata does not change this behavior.
     pub fn delete(&mut self, name: &str) -> Result<DeleteHarnessResult, NativeDeploymentError> {
         let position = self
             .presets
@@ -614,7 +612,6 @@ impl NativeDeployment {
                     },
                 )
             })?;
-        self.require_not_deleted(name)?;
         let removed = self.presets.remove(position);
         let manifest_supplied = removed.descriptor.builtin || !removed.native_builtin;
         if manifest_supplied && !self.deleted_builtins.iter().any(|deleted| deleted == name) {
@@ -1638,10 +1635,9 @@ fn compose_manifest(
     deleted_builtins: &[String],
 ) -> Result<NativeDeployment, NativeDeploymentError> {
     let required = manifest.required_presets.clone();
-    let deleted = normalize_names(deleted_builtins)
-        .into_iter()
-        .filter(|name| !required.iter().any(|required| required == name))
-        .collect::<Vec<String>>();
+    // Required metadata does not erase a durable deletion. Keep required names in the tombstone
+    // set so composition, restore, and recomposition all honor the operator's decision.
+    let deleted = normalize_names(deleted_builtins);
     // Keep origin metadata even for descriptors suppressed by a tombstone. The registry uses it
     // after a restart to recognize the same manifest cards when an explicit recreate is requested.
     let manifest_custom = manifest
@@ -1653,11 +1649,16 @@ fn compose_manifest(
     let shipped = presets::shipped_presets();
     let mut entries: Vec<NativePreset> = Vec::new();
 
-    // Required chat is inserted first and is always the exact Rust built-in definition.
-    let chat = shipped_named(&shipped, REQUIRED_CHAT_PRESET).ok_or_else(|| {
-        NativeDeploymentError::new("Rust shipped catalogue is missing the required chat preset.")
-    })?;
-    insert_or_replace(&mut entries, empty_preset(chat, true))?;
+    // An active required chat is inserted first and is always the exact Rust built-in definition.
+    // A durable chat tombstone suppresses this seed just like every other built-in deletion.
+    if !deleted.iter().any(|name| name == REQUIRED_CHAT_PRESET) {
+        let chat = shipped_named(&shipped, REQUIRED_CHAT_PRESET).ok_or_else(|| {
+            NativeDeploymentError::new(
+                "Rust shipped catalogue is missing the required chat preset.",
+            )
+        })?;
+        insert_or_replace(&mut entries, empty_preset(chat, true))?;
+    }
 
     // Seed shipped definitions only when requested or explicitly required. Tombstones suppress
     // shipped entries before manifest/saved-row replacements are applied, matching A2 restore order.
@@ -1678,6 +1679,11 @@ fn compose_manifest(
         let name = &preset.descriptor.name;
         let required_preset = required.iter().any(|required| required == name);
         if name.as_str() == REQUIRED_CHAT_PRESET {
+            // A tombstoned sender chat must not reinsert the built-in after the initial seed was
+            // suppressed. DELETE therefore wins over both composition paths.
+            if deleted.contains(name) {
+                continue;
+            }
             // The generated card is validated above, but Rust's complete built-in card wins. Keep
             // its raw document so the weaker sender card is not silently lost from diagnostics.
             let mut authoritative = empty_preset(
@@ -1704,10 +1710,7 @@ fn compose_manifest(
             insert_or_replace(&mut entries, placeholder)?;
             continue;
         }
-        if (preset.descriptor.builtin || !preset.native_builtin)
-            && deleted.contains(name)
-            && !required_preset
-        {
+        if (preset.descriptor.builtin || !preset.native_builtin) && deleted.contains(name) {
             // DELETE wins over manifest re-supply. A custom descriptor is not a saved-row update:
             // its tombstone is the durable operator decision and must survive composition. An
             // explicit POST /harnesses recreate clears that tombstone in HarnessRegistry::create.
@@ -1716,9 +1719,13 @@ fn compose_manifest(
         insert_or_replace(&mut entries, preset.clone())?;
     }
 
-    // A required custom name cannot be satisfied by include_shipped alone; fail clearly instead of
-    // silently dropping the deployment's required card.
+    // An active required custom name cannot be satisfied by include_shipped alone; fail clearly
+    // instead of silently dropping it. A tombstoned required name is intentionally absent and must
+    // not make an otherwise valid deletion/composition fail.
     for name in &required {
+        if deleted.contains(name) {
+            continue;
+        }
         if !entries.iter().any(|entry| &entry.descriptor.name == name) {
             return Err(NativeDeploymentError::new(format!(
                 "Required preset \"{name}\" has no native descriptor and is not a Rust shipped preset."

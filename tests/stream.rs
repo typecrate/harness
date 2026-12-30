@@ -961,9 +961,8 @@ async fn a_session_subscription_reports_the_baseline_and_a_rest_patch_arrives_as
     assert_eq!(update["session"]["title"], json!("streamed"));
     assert_eq!(
         update["session"]["revision"],
-        json!(created_revision),
-        "the payload carries the counter as the MUTATION read it: `store/session.rs:339-354` builds the \
-         patch before `Store::commit` moves `session`, so the frame quotes the pre-write figure"
+        json!(patched_revision),
+        "the payload revision is stamped after the publisher's bump, so it equals the frame's session revision"
     );
 
     // The cross-transport rule that actually decides freshness: a subscription opened AFTER the write
@@ -983,6 +982,43 @@ async fn a_session_subscription_reports_the_baseline_and_a_rest_patch_arrives_as
         json!(patched_revision),
         "`subscription_state.revisions` and `X-Harness-Revision` are the same counter"
     );
+
+    stream.disconnect().await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn session_patch_revisions_advance_across_subscriber_frames() {
+    let root = Root::new("session-patch-revisions");
+    let server = TestServer::start(&root).await;
+    let (session_id, _) = create_session(&server, "revision stream").await;
+    let mut stream = Stream::connect(&server, Some("harness.v1")).await;
+    stream.expect_frame("welcome").await;
+    subscribe(&mut stream, "s1", &session_id).await;
+
+    let first_reply = patch_session(&server, &session_id, "running patch").await;
+    let first = stream.expect_frame("update").await;
+    assert_eq!(first["kind"], json!("session.updated"));
+    let first_revision = first["session"]["revision"]
+        .as_u64()
+        .expect("the first revision");
+    assert_eq!(first_revision, first_reply.revision());
+
+    let second_reply = patch_session(&server, &session_id, "idle patch").await;
+    let second = stream.expect_frame("update").await;
+    assert_eq!(second["kind"], json!("session.updated"));
+    assert_eq!(second["session"]["title"], json!("idle patch"));
+    let second_revision = second["session"]["revision"]
+        .as_u64()
+        .expect("the second revision");
+    assert!(second_revision > first_revision);
+
+    // The browser rejects only a strictly older payload revision. Both frames, including the final
+    // idle-shaped header, therefore pass that predicate in wire order.
+    let mut accepted_revision = first_revision;
+    assert!(second_revision >= accepted_revision);
+    accepted_revision = second_revision;
+    assert_eq!(accepted_revision, second_reply.revision());
 
     stream.disconnect().await;
     server.stop().await;

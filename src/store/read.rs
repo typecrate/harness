@@ -607,11 +607,7 @@ pub fn session_definition_of(
     let live_revision = hub.revision("definition", Some(&definition.name));
     let session_revision = hub.revision("definition", Some(&state.record.id));
 
-    let card = crate::read::harness_card_of_revision_with_required(
-        &definition,
-        session_revision,
-        registry.is_required(&definition.name),
-    );
+    let card = crate::read::harness_card_of_revision(&definition, session_revision);
 
     // `instruction_summary` is emitted only when the frozen copy declares overrides
     // (`:1247`), and its `chars` is the length of the text the NEXT session on this definition runs

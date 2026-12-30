@@ -2753,6 +2753,331 @@ async fn cancelling_a_session_aborts_the_run_and_drops_the_backlog() {
     assert_eq!(again.dropped_queued_tasks, 0);
 }
 
+/// The dropped-row contract shared by both cancellation doors: one terminal row, one terminal
+/// display fold and one usage patch, all carrying the same terminal timestamp.
+fn assert_dropped_turn_frames(
+    frames: &[typecrate_harness::events::HubEvent],
+    turn_id: &str,
+    queued_at: u64,
+) {
+    let rows: Vec<_> = frames
+        .iter()
+        .filter(|event| event.kind == "turn.upsert" && event.turn_id.as_deref() == Some(turn_id))
+        .collect();
+    assert_eq!(rows.len(), 1, "one terminal upsert for the dropped row");
+    let row = &rows[0].payload["turn"];
+    assert_eq!(row["status"], json!("cancelled"));
+    let updated_at = row["updatedAt"].as_u64().expect("the terminal updatedAt");
+    assert!(updated_at >= queued_at, "the terminal stamp is monotonic");
+
+    let displays: Vec<_> = frames
+        .iter()
+        .filter(|event| event.kind == "display.ops" && event.turn_id.as_deref() == Some(turn_id))
+        .collect();
+    assert_eq!(displays.len(), 1, "one terminal display frame");
+    let terminal = displays[0].ops.last().expect("the terminal turn op");
+    assert_eq!(terminal["op"], json!("turn"));
+    assert_eq!(terminal["summary"]["status"], json!("cancelled"));
+    assert_eq!(terminal["summary"]["updatedAt"], json!(updated_at));
+
+    let usage: Vec<_> = frames
+        .iter()
+        .filter(|event| event.kind == "usage.updated" && event.turn_id.as_deref() == Some(turn_id))
+        .collect();
+    assert_eq!(usage.len(), 1, "one terminal usage patch");
+    assert_eq!(usage[0].payload["usage_patch"]["turn_id"], json!(turn_id));
+    assert!(
+        usage[0].payload["usage_patch"]["revision"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+}
+
+/// Every session patch must satisfy the browser's revision predicate against the preceding patch;
+/// the payload and the frame's own session revision record must name the same counter.
+fn assert_session_patch_revisions(
+    frames: &[typecrate_harness::events::HubEvent],
+    session_id: &str,
+) {
+    let patches: Vec<_> = frames
+        .iter()
+        .filter(|event| {
+            event.kind == "session.updated" && event.session_id.as_deref() == Some(session_id)
+        })
+        .collect();
+    assert!(!patches.is_empty(), "the cancellation published its header");
+
+    let mut accepted = 0;
+    for patch in patches {
+        let revision = patch.payload["session"]["revision"]
+            .as_u64()
+            .expect("the patch revision");
+        assert!(
+            revision >= accepted,
+            "the client accepts a non-decreasing patch"
+        );
+        accepted = revision;
+
+        let reported = patch
+            .revisions
+            .iter()
+            .find(|record| record.resource == "session" && record.id.as_deref() == Some(session_id))
+            .expect("the frame reports the session counter");
+        assert_eq!(revision, reported.revision);
+    }
+}
+
+#[tokio::test]
+async fn completion_rows_and_header_patches_stay_monotonic_for_a_subscriber() {
+    let factory: Arc<dyn ProjectorFactory> =
+        typecrate_harness::projector::TurnProjectorFactory::new();
+    let fixture = Fixture::with_fold(
+        "completion-monotonic-events",
+        vec![Script::Ok(Answer::new("finished", 2, 1))],
+        factory,
+    );
+    let id = fixture.session(None).await;
+    let thread = fixture
+        .thread(&id, &json!({"agent": "instruct", "origin": "host"}))
+        .await;
+
+    let frames: Arc<Mutex<Vec<typecrate_harness::events::HubEvent>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&frames);
+    let _subscription = fixture.store.hub().subscribe(Arc::new(
+        move |event: &typecrate_harness::events::HubEvent| {
+            sink.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(event.clone());
+        },
+    ));
+
+    let submitted = fixture
+        .task(&id, "finish", Some(&thread))
+        .await
+        .expect("submit");
+    fixture
+        .wait_turn(&id, &submitted.turn_id, SessionTurnStatus::Done)
+        .await;
+
+    let events = frames
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let rows: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == "turn.upsert"
+                && event.turn_id.as_deref() == Some(submitted.turn_id.as_str())
+        })
+        .map(|event| event.payload["turn"].clone())
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["queued", "running", "done"],
+        "the subscriber sees queued, running and the terminal row in order"
+    );
+    let terminal = rows.last().expect("the terminal row");
+    let terminal_at = terminal["updatedAt"].as_u64().expect("the terminal stamp");
+    let record = fixture.turn(&id, &submitted.turn_id);
+    let last_event_at = record
+        .event_times
+        .unwrap_or_default()
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    assert!(
+        terminal_at >= last_event_at,
+        "settlement follows every recorded event"
+    );
+    assert!(terminal_at >= rows[0]["updatedAt"].as_u64().unwrap());
+    assert!(terminal_at >= rows[1]["updatedAt"].as_u64().unwrap());
+
+    assert_session_patch_revisions(&events, &id);
+    let patches: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == "session.updated" && event.session_id.as_deref() == Some(id.as_str())
+        })
+        .collect();
+    let mut accepted_revision = 0;
+    let mut saw_running = false;
+    let mut accepted_idle = false;
+    for patch in patches {
+        let revision = patch.payload["session"]["revision"].as_u64().unwrap();
+        // This is the frontend's predicate: strictly older patches are rejected, equal/newer ones
+        // are applied. The final idle header must survive after the running header.
+        assert!(revision >= accepted_revision);
+        accepted_revision = revision;
+        match patch.payload["session"]["status"].as_str() {
+            Some("running") => saw_running = true,
+            Some("idle") if saw_running => accepted_idle = true,
+            _ => {}
+        }
+    }
+    assert!(
+        accepted_idle,
+        "the final idle header was not dropped as stale"
+    );
+}
+
+#[tokio::test]
+async fn cancel_thread_publishes_dropped_terminal_rows_and_the_stopped_roster() {
+    let (_release_tx, release_rx) = mpsc::channel::<()>(1);
+    let factory: Arc<dyn ProjectorFactory> =
+        typecrate_harness::projector::TurnProjectorFactory::new();
+    let fixture = Fixture::with_fold(
+        "cancel-thread-terminal-events",
+        vec![
+            Script::Park {
+                release: release_rx,
+                answer: Answer::new("never finished", 1, 1),
+            },
+            Script::Ok(Answer::new("never started", 1, 1)),
+        ],
+        factory,
+    );
+    let id = fixture.session(None).await;
+    let thread = fixture
+        .thread(&id, &json!({"agent": "instruct", "origin": "host"}))
+        .await;
+    let running = fixture
+        .task(&id, "run me", Some(&thread))
+        .await
+        .expect("run");
+    fixture.wait_running(&id, &running.turn_id).await;
+    let queued = fixture
+        .task_with_clip(&id, "queue me", &thread)
+        .await
+        .expect("queued behind the run");
+    let queued_at = fixture.turn(&id, &queued.turn_id).updated_at;
+
+    let frames: Arc<Mutex<Vec<typecrate_harness::events::HubEvent>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&frames);
+    let _subscription = fixture.store.hub().subscribe(Arc::new(
+        move |event: &typecrate_harness::events::HubEvent| {
+            sink.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(event.clone());
+        },
+    ));
+
+    let cancelled = serde_json::from_value::<CancelThreadResult>(
+        fixture
+            .store
+            .cancel_thread(&id, &thread)
+            .await
+            .expect("stop the conversation"),
+    )
+    .expect("the stop receipt");
+    assert!(cancelled.cancelled);
+    assert_eq!(cancelled.dropped_queued_tasks, 1);
+    fixture
+        .wait_turn(&id, &running.turn_id, SessionTurnStatus::Cancelled)
+        .await;
+
+    let events = frames
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert_dropped_turn_frames(&events, &queued.turn_id, queued_at);
+    assert_session_patch_revisions(&events, &id);
+    let stopped: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == "thread.upsert"
+                && event.thread_id.as_deref() == Some(thread.as_str())
+                && event.payload["thread"]["status"] == json!("stopped")
+        })
+        .collect();
+    assert_eq!(
+        stopped.len(),
+        2,
+        "the cancel commit and the active run's settlement both publish the stopped row"
+    );
+}
+
+#[tokio::test]
+async fn cancel_session_publishes_dropped_rows_and_every_stopped_host_roster_row() {
+    let (_release_tx, release_rx) = mpsc::channel::<()>(1);
+    let factory: Arc<dyn ProjectorFactory> =
+        typecrate_harness::projector::TurnProjectorFactory::new();
+    let fixture = Fixture::with_fold(
+        "cancel-session-terminal-events",
+        vec![
+            Script::Park {
+                release: release_rx,
+                answer: Answer::new("never finished", 1, 1),
+            },
+            Script::Ok(Answer::new("never started", 1, 1)),
+        ],
+        factory,
+    );
+    let id = fixture.session(None).await;
+    let thread = fixture
+        .thread(&id, &json!({"agent": "instruct", "origin": "host"}))
+        .await;
+    let running = fixture
+        .task(&id, "run me", Some(&thread))
+        .await
+        .expect("run");
+    fixture.wait_running(&id, &running.turn_id).await;
+    let queued = fixture
+        .task_with_clip(&id, "queue me", &thread)
+        .await
+        .expect("queued behind the run");
+    let queued_at = fixture.turn(&id, &queued.turn_id).updated_at;
+
+    let frames: Arc<Mutex<Vec<typecrate_harness::events::HubEvent>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&frames);
+    let _subscription = fixture.store.hub().subscribe(Arc::new(
+        move |event: &typecrate_harness::events::HubEvent| {
+            sink.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(event.clone());
+        },
+    ));
+
+    let cancelled = serde_json::from_value::<CancelSessionResult>(
+        fixture
+            .store
+            .cancel_session(&id, true)
+            .await
+            .expect("cancel all"),
+    )
+    .expect("the cancel receipt");
+    assert!(cancelled.cancelled);
+    assert_eq!(cancelled.dropped_queued_tasks, 1);
+    fixture
+        .wait_turn(&id, &running.turn_id, SessionTurnStatus::Cancelled)
+        .await;
+
+    let events = frames
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert_dropped_turn_frames(&events, &queued.turn_id, queued_at);
+    assert_session_patch_revisions(&events, &id);
+    let stopped: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.kind == "thread.upsert"
+                && event.thread_id.as_deref() == Some(thread.as_str())
+                && event.payload["thread"]["status"] == json!("stopped")
+        })
+        .collect();
+    assert_eq!(
+        stopped.len(),
+        2,
+        "cancel-all and the active run's settlement publish the stopped host row"
+    );
+}
+
 #[tokio::test]
 async fn reset_and_patch_refuse_a_live_run_and_a_quiet_session_empties() {
     let (release_tx, release_rx) = mpsc::channel::<()>(1);

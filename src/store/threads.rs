@@ -1488,7 +1488,7 @@ impl SessionStore {
 
 /// One hub event addressed at a conversation (`api-events.ts:320`'s target set).
 #[must_use]
-fn read_thread_emit(
+pub(crate) fn read_thread_emit(
     kind: &str,
     session_id: &str,
     thread_id: &str,
@@ -1672,8 +1672,10 @@ impl SessionStore {
     /// `cancelled` reports whether live work was aborted or a queued turn dropped; an idle conversation
     /// is still marked stopped and the call is still a success (`sessions.ts:7612-7613`).
     pub async fn cancel_thread(&self, id: &str, thread_id: &str) -> Result<Value, ApiError> {
-        let at = crate::events::now_millis();
         let mut inner = self.lock();
+        // The cancellation and every dropped row share one post-lock timestamp, after any recorder
+        // that won the guard has stamped its last event.
+        let at = crate::events::now_millis();
         let state = inner
             .session_mut(id)
             .ok_or_else(|| store::session_not_found(id))?;
@@ -1692,6 +1694,7 @@ impl SessionStore {
 
         let mut cancelled = false;
         let mut dropped: Vec<String> = Vec::new();
+        let mut dropped_terminal_ops: Vec<(String, Vec<Value>)> = Vec::new();
 
         // Signal OUR classification BEFORE aborting (`sessions.ts:7641-7649`): the executor rejects the
         // run with its own cancel error, and `cancel_requested` is what records the turn as `cancelled`
@@ -1738,12 +1741,9 @@ impl SessionStore {
         }
 
         for turn_id in &dropped {
-            if let Some(turn) = state.turns.get_mut(turn_id) {
-                turn.record.status =
-                    store::turn_status_str(contract::SessionTurnStatus::Cancelled).to_owned();
-                turn.record.updated_at = at;
-                turn.projector.settle("cancelled", at);
+            if let Some(ops) = store::turns::settle_dropped_turn(state, turn_id, at) {
                 cancelled = true;
+                dropped_terminal_ops.push((turn_id.clone(), ops));
             }
         }
 
@@ -1798,6 +1798,19 @@ impl SessionStore {
             ));
         }
 
+        // A dropped queued row was already visible as `queued` to this or another subscriber. Emit
+        // its terminal row, display fold and usage patch in the same order as run settlement.
+        for (turn_id, ops) in dropped_terminal_ops {
+            store::turns::append_terminal_turn_outcome(
+                &mut outcome,
+                self,
+                state,
+                id,
+                &turn_id,
+                ops,
+            );
+        }
+
         // T16: one `action.closed` per question this stop settled, each moving the `actions` counter
         // once (`api.ts:1126-1138`).
         for request_id in &closed_actions {
@@ -1816,6 +1829,24 @@ impl SessionStore {
                 }),
             );
         }
+
+        // The queue and aggregate header are part of the same commit. The session counter was
+        // touched by `CommitOutcome::touch` and queue was bumped above, so this event adds no second
+        // bump; its payload revision is reconciled by the publisher after the bump phase.
+        let session_patch = json!({
+            "session": read::session_state_patch_of(state, &self.hub),
+        });
+        outcome.events.push(store::HubEmit {
+            kind: "session.updated".to_owned(),
+            targets: vec![
+                ("session".to_owned(), Some(id.to_owned())),
+                ("queue".to_owned(), Some(id.to_owned())),
+            ],
+            thread_id: Some(thread_id.to_owned()),
+            turn_id: None,
+            payload: session_patch,
+            ops: Vec::new(),
+        });
 
         // The abort ALREADY happened, exactly as in TS, where `harness.stopThread` runs before
         // `persistOrThrow` (`sessions.ts:7652/7722`): a failed write means the stop is not durable, and

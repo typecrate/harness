@@ -2363,10 +2363,10 @@ fn registry_ships_edits_and_tombstones_the_eight_presets() {
     );
 }
 
-/// WP-08.1/WP-08.2: the required chat card keeps its exact runtime shape through deletion refusal,
-/// stale tombstones, and both legacy and current registry restores.
+/// WP-08.1/WP-08.2: required chat metadata coexists with ordinary deletion, durable tombstones,
+/// and legacy/current registry restores without losing the built-in instruction override.
 #[test]
-fn chat_preset_is_required_and_restores_without_losing_its_instruction_override() {
+fn chat_preset_keeps_its_instruction_override_and_deletes_durably() {
     let agents = AgentCatalogue::builtin();
     let registry = HarnessRegistry::shipped(&settings(), Vec::new());
     let chat = registry.get("chat").expect("the required card ships");
@@ -2388,28 +2388,31 @@ fn chat_preset_is_required_and_restores_without_losing_its_instruction_override(
     assert_eq!(chat.core_tools(), names(&["toolRequest", "tasks"]));
 
     let mut required = registry.clone();
-    let refusal = required.delete("chat").expect_err("chat cannot be deleted");
+    let receipt = required.delete("chat").expect("required chat is deletable");
 
-    assert_eq!(refusal.status, 409);
     assert_eq!(
-        refusal.message,
-        "Harness \"chat\" is required by this deployment and cannot be deleted."
+        receipt,
+        contract::DeleteHarnessResult {
+            deleted: true,
+            harness_name: "chat".to_string(),
+            tombstoned: true,
+            restored_by_restart: false,
+        }
     );
-    assert!(required.get("chat").is_some());
-    assert!(!required.deleted_names().contains(&"chat".to_string()));
+    assert!(required.get("chat").is_none());
+    assert_eq!(required.deleted_names(), names(&["chat"]));
 
-    // A tombstone left by an older deployment is not allowed to remove the required card. The
-    // ordinary planner tombstone still follows the normal restart rule.
+    // Required names are not filtered out of durable tombstones. Chat and planner both stay gone.
     let stale =
         HarnessRegistry::shipped(&settings(), vec!["chat".to_string(), "planner".to_string()]);
 
-    assert!(stale.get("chat").is_some());
+    assert!(stale.get("chat").is_none());
     assert!(stale.get("planner").is_none());
-    assert_eq!(stale.deleted_names(), names(&["planner"]));
+    assert_eq!(stale.deleted_names(), names(&["chat", "planner"]));
 
-    // The pre-uplift row used `general` and had no override. It is recognisable as a shipped
-    // default, so restart refreshes it to the current instruct/prompt card instead of replaying the
-    // stale executable shape over the new template.
+    // Without a tombstone, the pre-uplift row used `general` and had no override. It is recognisable
+    // as a shipped default, so restart refreshes it to the current instruct/prompt card instead of
+    // replaying the stale executable shape over the new template.
     let legacy = presets::legacy_preset_definitions()
         .get("chat")
         .expect("the legacy chat snapshot")
@@ -2429,13 +2432,8 @@ fn chat_preset_is_required_and_restores_without_losing_its_instruction_override(
         template: Some(legacy.template.clone()),
         ..persistence::HarnessPresetRecord::default()
     };
-    let refreshed = HarnessRegistry::from_records(
-        &settings(),
-        vec![old_row],
-        vec!["chat".to_string()],
-        &agents,
-    )
-    .expect("the stale tombstone and legacy row restore");
+    let refreshed = HarnessRegistry::from_records(&settings(), vec![old_row], Vec::new(), &agents)
+        .expect("the legacy row restores and refreshes");
 
     assert_eq!(refreshed.get("chat"), registry.get("chat"));
     assert!(refreshed.deleted_names().is_empty());
@@ -2443,15 +2441,87 @@ fn chat_preset_is_required_and_restores_without_losing_its_instruction_override(
     // A current record round-trips byte-for-byte, including the chat instruction map. A genuine
     // operator override is likewise replayed rather than mistaken for a legacy shipped default.
     let current_records = registry.to_records();
-    let restored = HarnessRegistry::from_records(
+    let restored =
+        HarnessRegistry::from_records(&settings(), current_records.clone(), Vec::new(), &agents)
+            .expect("the current registry restores");
+
+    assert_eq!(restored.to_records(), registry.to_records());
+
+    // An older saved chat row cannot clear its own durable tombstone during restore.
+    let deleted_restore = HarnessRegistry::from_records(
         &settings(),
         current_records,
         vec!["chat".to_string()],
         &agents,
     )
-    .expect("the current registry restores");
+    .expect("the tombstoned current registry restores");
+    assert_eq!(
+        deleted_restore.names(),
+        names(&[
+            "general",
+            "instruct",
+            "research",
+            "workspace",
+            "reviewer",
+            "planner",
+            "debugger",
+        ])
+    );
+    assert_eq!(deleted_restore.deleted_names(), names(&["chat"]));
+    assert!(deleted_restore.get("chat").is_none());
 
-    assert_eq!(restored.to_records(), registry.to_records());
+    // R6 generic-restore regression: a stale row left behind by an explicit recreate is marked as
+    // a USER row (`builtin:false`), not as a shipped record. Restore must not feed that missing row
+    // back through `create`, because create clears the tombstone and resurrects `chat`.
+    let mut stale_recreated_row = chat.to_record();
+    stale_recreated_row.builtin = false;
+    let stale_recreated_restore = HarnessRegistry::from_records(
+        &settings(),
+        vec![stale_recreated_row],
+        vec!["chat".to_string()],
+        &agents,
+    )
+    .expect("the stale user-shaped row restores without clearing its tombstone");
+    assert!(stale_recreated_restore.get("chat").is_none());
+    assert_eq!(stale_recreated_restore.deleted_names(), names(&["chat"]));
+
+    // Recreating a shipped identity clears its tombstone, but deleting the recreated user row must
+    // tombstone that identity again rather than letting the built-in return on the next boot.
+    let mut recreated = deleted_restore;
+    recreated
+        .create(
+            contract::CreateHarnessRequest {
+                name: "chat".to_string(),
+                title: Some("Recreated chat".to_string()),
+                description: None,
+                agents: Some(json!(["instruct"])),
+                entry: Some(json!("instruct")),
+                ranks: None,
+                agent_prefixes: None,
+                agent_models: None,
+                default_model: None,
+                agent_instructions: None,
+                agent_colors: None,
+            },
+            &agents,
+        )
+        .expect("the deleted shipped identity can be recreated");
+    assert!(recreated.get("chat").is_some());
+    assert!(recreated.deleted_names().is_empty());
+    let recreated_receipt = recreated
+        .delete("chat")
+        .expect("the recreated user row is deletable");
+    assert!(recreated_receipt.tombstoned);
+    assert_eq!(recreated.deleted_names(), names(&["chat"]));
+    let recreated_restart = HarnessRegistry::from_records(
+        &settings(),
+        recreated.to_records(),
+        recreated.deleted_names(),
+        &agents,
+    )
+    .expect("the recreated row's deletion restores");
+    assert!(recreated_restart.get("chat").is_none());
+    assert_eq!(recreated_restart.deleted_names(), names(&["chat"]));
 
     let mut customised = (*chat).clone();
     customised.agent_instructions.insert(
@@ -3994,7 +4064,6 @@ fn tool_detail_execution_gate_and_card_membership_serialize_exactly() {
         // T6: absent, so the card keeps its exact pre-T6 key set in the assertion below.
         default_model: None,
         builtin: true,
-        required: false,
         definition_revision: 3,
     };
     let card = serde_json::to_value(&solo).expect("serializable");
@@ -4010,10 +4079,9 @@ fn tool_detail_execution_gate_and_card_membership_serialize_exactly() {
             "agents": ["solo"],
             "tools": ["read"],
             "builtin": true,
-            "required": false,
             "definition_revision": 3
         }),
-        "the card is exactly the contract's eleven keys, and the two retired keys are absent"
+        "the card is exactly the contract's ten keys, and the two retired keys are absent"
     );
     // The KEY SET is the wire contract (`harness-api.ts`'s card type): `entry` and `ranks` are
     // always present, and the retired `primary`/`subagents` keys are gone. `serde_json` emits the
@@ -4034,10 +4102,9 @@ fn tool_detail_execution_gate_and_card_membership_serialize_exactly() {
             "agents",
             "tools",
             "builtin",
-            "required",
             "definition_revision"
         ],
-        "eleven keys, and neither retired key is among them"
+        "ten keys, and neither retired key is among them"
     );
 
     // Every shipped card states an entry INSIDE its roster and a rank for EVERY roster member, and

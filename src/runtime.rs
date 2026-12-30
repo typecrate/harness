@@ -1223,7 +1223,8 @@ fn build_runtime(
         })?,
         (None, Some(deployment)) => {
             // Memory and first-boot roots have no saved registry rows, but still use the same
-            // native merge path so required deletion policy and plugin selection are identical.
+            // native merge path so required metadata, deletion tombstones, and plugin selection are
+            // identical.
             HarnessRegistry::from_native(&runtime_settings, deployment, Vec::new(), &agents)
                 .map_err(|error| {
                     ApiError::internal(format!(
@@ -1725,10 +1726,10 @@ impl HarnessRuntime {
     /// session created on either side of the delete. No host lock is acquired while the store guard
     /// is held, which preserves the store's host -> store locking rule.
     ///
-    /// The candidate registry is deleted first so unknown and deployment-required refusals keep
-    /// their existing precedence. A non-zero ownership count then refuses the candidate without
-    /// changing either live view. On a durable-write failure the previous store host view is put
-    /// back before returning; the runtime registry was never changed.
+    /// The candidate registry is deleted first so unknown and already-deleted refusals keep their
+    /// existing precedence. A non-zero ownership count then refuses the candidate without changing
+    /// either live view. On a durable-write failure the previous store host view is put back before
+    /// returning; the runtime registry was never changed.
     pub fn delete_harness(&self, name: &str) -> Result<DeleteHarnessResult, ApiError> {
         let _gate = self
             .save_gate

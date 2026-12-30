@@ -150,16 +150,6 @@ fn native_composition_replaces_host_cards_and_preserves_unrelated_durable_state(
         .expect("the unrelated user record survives projection");
     assert_eq!(user.extra["futureMetadata"], json!({ "saved": true }));
 
-    let error = registry
-        .delete("chat")
-        .expect_err("required chat is protected");
-    assert_eq!(error.status, 409);
-    assert_eq!(
-        error.message,
-        "Harness \"chat\" is required by this deployment and cannot be deleted."
-    );
-    assert!(!registry.deleted_names().contains(&"chat".to_owned()));
-
     // A second restore over the projection is stable: host cards stay authoritative and the
     // unrelated user row/tombstones are not recreated or dropped.
     let restarted =
@@ -175,6 +165,23 @@ fn native_composition_replaces_host_cards_and_preserves_unrelated_durable_state(
             .expect("extra survives restart")
             .extra["futureMetadata"],
         json!({ "preserved": true })
+    );
+
+    // Required chat is an ordinary durable deletion too; the receipt is durably rooted here.
+    let chat = registry.delete("chat").expect("required chat is deletable");
+    assert_eq!(
+        chat,
+        typecrate_harness::contract::DeleteHarnessResult {
+            deleted: true,
+            harness_name: "chat".to_string(),
+            tombstoned: true,
+            restored_by_restart: false,
+        }
+    );
+    assert!(registry.get("chat").is_none());
+    assert_eq!(
+        registry.deleted_names(),
+        strings(&["general", "retired-card", "chat"])
     );
 
     // An unrelated user-created row still needs no tombstone: deleting its row is the whole decision.
@@ -225,52 +232,127 @@ fn deleted_custom_manifest_cards_stay_gone_on_a_fresh_native_restore() {
 }
 
 #[test]
-fn required_custom_card_survives_include_shipped_false_and_deletion_is_a_conflict() {
+fn required_custom_and_chat_deletions_survive_a_fresh_native_restore() {
+    let settings = ServerConfig::default().settings();
+    let agents = AgentCatalogue::builtin();
     let deployment = manifest(CUSTOM_REQUIRED)
-        .compose(&strings(&["chat", "pure", "general"]))
-        .expect("required custom composition succeeds");
+        .compose(&strings(&["general"]))
+        .expect("active required custom composition succeeds");
     assert_eq!(deployment.names(), strings(&["chat", "pure"]));
 
-    let registry = HarnessRegistry::from_native(
-        &ServerConfig::default().settings(),
-        &deployment,
-        Vec::new(),
-        &AgentCatalogue::builtin(),
-    )
-    .expect("required custom registry restores");
+    let mut registry = HarnessRegistry::from_native(&settings, &deployment, Vec::new(), &agents)
+        .expect("required custom registry restores");
     assert_eq!(registry.names(), strings(&["chat", "pure"]));
-    let cards = registry.cards();
+    // Required names remain internal composition metadata, never public card fields.
+    for card in registry.cards() {
+        let wire = serde_json::to_value(card).expect("card JSON");
+        assert!(
+            wire.get("required").is_none(),
+            "public card omits `required`"
+        );
+    }
+    assert!(registry.is_required("chat"));
     assert!(
-        cards
-            .iter()
-            .find(|card| card.name == "chat")
-            .expect("chat card")
-            .required
-    );
-    assert!(
-        cards
-            .iter()
-            .find(|card| card.name == "pure")
-            .expect("pure card")
-            .required,
-        "required is deployment policy, not builtin provenance"
+        registry.is_required("pure"),
+        "required composition metadata is independent of builtin provenance and deletion"
     );
     assert_eq!(
         registry.required_presets().to_vec(),
         strings(&["chat", "pure"])
     );
     assert_eq!(registry.deleted_names(), strings(&["general"]));
+    let saved_rows = registry.to_records();
 
-    let mut registry = registry;
-    let error = registry
+    let chat = registry.delete("chat").expect("required chat is deletable");
+    let pure = registry
         .delete("pure")
-        .expect_err("required custom deletion is protected");
-    assert_eq!(error.status, 409);
+        .expect("required custom descriptor is deletable");
+    assert!(chat.tombstoned);
+    assert!(pure.tombstoned);
+    assert!(!chat.restored_by_restart);
+    assert!(!pure.restored_by_restart);
+    assert_eq!(registry.names(), Vec::<String>::new());
     assert_eq!(
-        error.message,
-        "Harness \"pure\" is required by this deployment and cannot be deleted."
+        registry.deleted_names(),
+        strings(&["general", "chat", "pure"])
     );
-    assert_eq!(registry.names(), strings(&["chat", "pure"]));
+
+    // Recompose from the durable names and replay the pre-delete rows. Neither required card may
+    // be resurrected by the manifest or by an older saved row.
+    let restarted_deployment = manifest(CUSTOM_REQUIRED)
+        .compose(&registry.deleted_names())
+        .expect("tombstoned required names pass final validation");
+    assert_eq!(restarted_deployment.names(), Vec::<String>::new());
+    let restarted =
+        HarnessRegistry::from_native(&settings, &restarted_deployment, saved_rows, &agents)
+            .expect("the fresh native registry restores");
+    assert_eq!(restarted.names(), Vec::<String>::new());
+    assert_eq!(
+        restarted.deleted_names(),
+        strings(&["general", "chat", "pure"])
+    );
+    assert!(restarted.get("chat").is_none());
+    assert!(restarted.get("pure").is_none());
+
+    // Explicit recreation clears each tombstone. Native composition re-supplies its authoritative
+    // descriptors; a recreated custom row does not silently replace the manifest definition.
+    let mut recreated = restarted;
+    let recreate = |registry: &mut HarnessRegistry, name: &str| {
+        registry
+            .create(
+                typecrate_harness::contract::CreateHarnessRequest {
+                    name: name.to_string(),
+                    title: None,
+                    description: None,
+                    agents: Some(json!(["instruct"])),
+                    entry: Some(json!("instruct")),
+                    ranks: None,
+                    agent_prefixes: None,
+                    agent_models: None,
+                    default_model: None,
+                    agent_instructions: None,
+                    agent_colors: None,
+                },
+                &agents,
+            )
+            .expect("the required identity can be recreated");
+    };
+    recreate(&mut recreated, "pure");
+    assert!(!recreated.deleted_names().contains(&"pure".to_string()));
+    let pure_only = manifest(CUSTOM_REQUIRED)
+        .compose(&recreated.deleted_names())
+        .expect("the active required custom card is validated after recreate");
+    assert_eq!(pure_only.names(), strings(&["pure"]));
+
+    recreate(&mut recreated, "chat");
+    assert!(!recreated.deleted_names().contains(&"chat".to_string()));
+    let recomposed = manifest(CUSTOM_REQUIRED)
+        .compose(&recreated.deleted_names())
+        .expect("both recreated required names compose");
+    assert_eq!(recomposed.names(), strings(&["chat", "pure"]));
+    assert_eq!(recomposed.descriptor("chat"), Some(&shipped_named("chat")));
+    assert_eq!(
+        recomposed
+            .descriptor("pure")
+            .expect("manifest pure descriptor")
+            .title,
+        "Pure required"
+    );
+    let recomposed_registry =
+        HarnessRegistry::from_native(&settings, &recomposed, recreated.to_records(), &agents)
+            .expect("recreated rows recompose through native authority");
+    assert_eq!(recomposed_registry.names(), strings(&["chat", "pure"]));
+    assert_eq!(
+        recomposed_registry.get("chat"),
+        Some(&shipped_named("chat"))
+    );
+    assert_eq!(
+        recomposed_registry
+            .get("pure")
+            .expect("native pure row")
+            .title,
+        "Pure required"
+    );
 }
 
 #[test]
@@ -330,6 +412,15 @@ async fn memory_delete_receipt_reports_manifest_restore() {
         .expect("the manifest registers for the isolated memory root");
     let rt = harness_runtime::runtime_for_chat_root(&root, ServerConfig::default())
         .expect("the memory runtime builds");
+
+    let chat = rt
+        .delete_harness("chat")
+        .expect("required built-in chat deletes in memory");
+    assert!(chat.tombstoned);
+    assert!(
+        chat.restored_by_restart,
+        "a memory root cannot durably retain the built-in chat tombstone"
+    );
 
     let receipt = rt.delete_harness("pure").expect("pure deletes");
     assert!(receipt.tombstoned);

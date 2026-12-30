@@ -839,12 +839,14 @@ impl SessionStore {
             (active, dropped)
         };
 
-        let now = now_millis();
         let mut cancelled = false;
 
         let revision = {
             let mut inner = self.lock();
             let state = require_session_mut(&mut inner, id)?;
+            // Cancel-all stamps its dropped rows and session only after this guard is held, so the
+            // terminal cancellation cannot be ordered before a recorder that landed first.
+            let now = now_millis();
             let before = self.snapshot_state(state);
 
             // The live runs first: mark OUR classification before the abort, because the executor
@@ -872,6 +874,8 @@ impl SessionStore {
             }
 
             let closed_actions = state.expire_actions(ACTION_CANCELLED_MESSAGE, None);
+            let mut stopped_hosts: Vec<String> = Vec::new();
+            let mut dropped_terminal_ops: Vec<(String, Vec<Value>)> = Vec::new();
 
             if all {
                 // Stop-ALL marks every HOST conversation stopped and drops every backlog. The
@@ -893,6 +897,7 @@ impl SessionStore {
 
                         thread.status =
                             store::lifecycle_str(contract::ThreadLifecycle::Stopped).to_owned();
+                        stopped_hosts.push(thread_id.clone());
 
                         cancelled |= stopped_now;
                     }
@@ -907,12 +912,10 @@ impl SessionStore {
                     lane.queue.clear();
                 }
 
-                for turn_id in dropped_ids {
-                    if let Some(turn) = state.turns.get_mut(&turn_id) {
-                        turn.record.status = "cancelled".to_string();
-                        turn.record.updated_at = now;
-                        turn.projector.settle("cancelled", now);
+                for turn_id in &dropped_ids {
+                    if let Some(ops) = store::turns::settle_dropped_turn(state, turn_id, now) {
                         cancelled = true;
+                        dropped_terminal_ops.push((turn_id.clone(), ops));
                     }
                 }
             }
@@ -968,14 +971,40 @@ impl SessionStore {
                     .push((resource.to_owned(), key.map(str::to_owned)));
             }
 
-            outcome = outcome.event_with_ops(
-                "session.updated",
-                &targets,
-                None,
-                active_turn_id.as_deref(),
-                payload,
-                Vec::new(),
-            );
+            // Stop-all also owns the roster half of this commit. Publish every live host row after
+            // its status changed, including rows that were already stopped when another cancellation
+            // made this commit necessary; the no-op path above still publishes nothing.
+            if !stopped_hosts.is_empty() {
+                outcome
+                    .bumps
+                    .push(("threads".to_owned(), Some(id.to_owned())));
+            }
+
+            for target in &stopped_hosts {
+                outcome
+                    .bumps
+                    .push(("thread".to_owned(), Some(store::thread_key(id, target))));
+                let row = read::thread_row_of(state, target).map_or(Value::Null, |row| json!(row));
+                outcome.events.push(store::threads::read_thread_emit(
+                    "thread.upsert",
+                    id,
+                    target,
+                    &json!({ "thread": row }),
+                ));
+            }
+
+            // Dropped queued turns need the same terminal row/display/usage frames as a run that
+            // finished, otherwise a subscriber keeps its old `queued` row and Stop affordance.
+            for (turn_id, ops) in dropped_terminal_ops {
+                store::turns::append_terminal_turn_outcome(
+                    &mut outcome,
+                    self,
+                    state,
+                    id,
+                    &turn_id,
+                    ops,
+                );
+            }
 
             // T16: the cancel settled every question it found, so each one announces itself on the
             // `actions` resource (`api.ts:1126-1138` moves that counter once per settlement). The
@@ -997,6 +1026,18 @@ impl SessionStore {
                     }),
                 );
             }
+
+            // The final header patch is deliberately last: terminal turn, display, usage and roster
+            // frames have already described the rows it summarizes. `event_with_ops` retains the
+            // existing target-bump recipe; the publisher stamps its post-bump revision into payload.
+            outcome = outcome.event_with_ops(
+                "session.updated",
+                &targets,
+                None,
+                active_turn_id.as_deref(),
+                payload,
+                Vec::new(),
+            );
 
             if let Err(error) = self.commit(&inner, id, &mut outcome) {
                 self.rollback_state(&mut inner, id, &before);

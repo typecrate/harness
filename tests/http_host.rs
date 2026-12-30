@@ -1090,20 +1090,13 @@ async fn the_definition_catalogue_is_listed_read_and_described() {
         SHIPPED_HARNESSES,
         "the shipped catalogue, in `presets.ts:529-538` order"
     );
-    let chat_row = page.body["items"]
-        .as_array()
-        .expect("catalogue rows")
-        .iter()
-        .find(|row| row["name"] == "chat")
-        .expect("required chat row");
-    assert_eq!(chat_row["required"], true);
-    let general_row = page.body["items"]
-        .as_array()
-        .expect("catalogue rows")
-        .iter()
-        .find(|row| row["name"] == "general")
-        .expect("ordinary general row");
-    assert_eq!(general_row["required"], false);
+    // Public cards carry no deployment-only required metadata; every card is deletable.
+    for row in page.body["items"].as_array().expect("catalogue rows") {
+        assert!(
+            row.get("required").is_none(),
+            "a public card omits `required`"
+        );
+    }
 
     // Eight rows on one page, and `limit` echoes the EFFECTIVE size - the served count, not
     // the requested cap (`api-paging.ts:142-153`).
@@ -1157,7 +1150,10 @@ async fn the_definition_catalogue_is_listed_read_and_described() {
     assert_eq!(harness["title"], "Instruct");
     assert_eq!(harness["entry"], "instruct");
     assert_eq!(harness["builtin"], true);
-    assert_eq!(harness["required"], false);
+    assert!(
+        harness.get("required").is_none(),
+        "definition omits `required`"
+    );
     assert_eq!(harness["requires_endpoint"], true);
     assert_eq!(harness["definition_revision"], 0);
     // The roster is DECLARATION order - the subject, then the other specialists WITHOUT the
@@ -1206,16 +1202,16 @@ async fn the_definition_catalogue_is_listed_read_and_described() {
     assert_eq!(harness["instruction_summary"][0]["source"], "catalogue");
     assert_eq!(
         instruct.keys().cloned().collect::<Vec<_>>().len(),
-        // Eleven card members, plus the three only a DEFINITION read adds: `agent_models`,
+        // Ten card members, plus the three only a DEFINITION read adds: `agent_models`,
         // `agent_instructions`, and the preset-history map `agent_prefixes` - the field this build
         // moved onto the definition so a read can tell a seeded band from an operator band.
-        14,
-        "a card's eleven members, plus the three only a definition read adds"
+        13,
+        "a card's ten members, plus the three only a definition read adds"
     );
 
     let required_card = Reply::send(client().get(server.url("/v1/harness/harnesses/chat"))).await;
     assert_eq!(required_card.status, StatusCode::OK);
-    assert_eq!(required_card.body["harness"]["required"], true);
+    assert!(required_card.body["harness"].get("required").is_none());
 
     // The instruction index and one member's text (`api.ts:1646-1678`).
     let index =
@@ -1679,19 +1675,25 @@ async fn a_harness_write_round_trips_persists_and_deletes() {
         "`remove` is direct-name only, so an alias cannot be deleted"
     );
 
-    // The deployment-required chat card refuses deletion without writing a tombstone. The ordinary
-    // planner tombstone above remains the only durable deletion.
+    // Required metadata no longer protects chat: it receives the same durable built-in tombstone
+    // receipt as any other re-seedable definition.
     let required = Reply::send(client().delete(server.url("/v1/harness/harnesses/chat"))).await;
 
-    assert_eq!(required.status, StatusCode::CONFLICT);
+    assert_eq!(required.status, StatusCode::OK);
     assert_eq!(
-        required.message(),
-        "Harness \"chat\" is required by this deployment and cannot be deleted."
+        required.body,
+        json!({
+            "deleted": true,
+            "harness_name": "chat",
+            "tombstoned": true,
+            "restored_by_restart": false,
+        })
     );
-    assert_eq!(root.state()["deleted"], json!(["planner"]));
-    let chat_still = Reply::send(client().get(server.url("/v1/harness/harnesses/chat"))).await;
+    assert_eq!(root.state()["deleted"], json!(["planner", "chat"]));
+    let chat_gone = Reply::send(client().get(server.url("/v1/harness/harnesses/chat"))).await;
 
-    assert_eq!(chat_still.status, StatusCode::OK);
+    assert_eq!(chat_gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(chat_gone.message(), "Unknown harness \"chat\".");
 
     server.stop().await;
 
@@ -1709,12 +1711,92 @@ async fn a_harness_write_round_trips_persists_and_deletes() {
             "workspace",
             "reviewer",
             "debugger",
-            "chat",
         ],
-        "the tombstone is durable, so a restart does NOT re-ship the removed card"
+        "both the ordinary built-in and required chat tombstones survive restart"
     );
 
     restarted.stop().await;
+}
+
+#[tokio::test]
+async fn generic_restart_honors_a_stale_row_for_a_deleted_harness_until_explicit_recreate() {
+    let root = Root::new("generic-restore-durable-tombstone");
+    let server = TestServer::start(&root).await;
+
+    // Materialize the v2 index before reading the shipped row from disk. A create/delete pair leaves
+    // the catalogue unchanged while giving this fixture a durable registry to extend with a stale row.
+    let seed = Reply::send(
+        client()
+            .post(server.url("/v1/harness/harnesses"))
+            .json(&json!({ "name": "r3-seed", "agents": ["instruct"] })),
+    )
+    .await;
+    assert_eq!(seed.status, StatusCode::CREATED, "{}", seed.body);
+    let seed_deleted =
+        Reply::send(client().delete(server.url("/v1/harness/harnesses/r3-seed"))).await;
+    assert_eq!(seed_deleted.status, StatusCode::OK, "{}", seed_deleted.body);
+
+    // Capture the shipped row, then delete its identity. The stale row is reinserted as a USER row
+    // below, matching a document left by an explicit recreate followed by another delete.
+    let stale_chat = root.state()["registry"]
+        .as_array()
+        .expect("registry rows")
+        .iter()
+        .find(|row| row["name"] == "chat")
+        .cloned()
+        .expect("the shipped chat row");
+    let deleted = Reply::send(client().delete(server.url("/v1/harness/harnesses/chat"))).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    assert_eq!(deleted.body["tombstoned"], json!(true));
+    server.stop().await;
+
+    let mut index: Value = serde_json::from_str(
+        &fs::read_to_string(root.state_file()).expect("the durable index exists"),
+    )
+    .expect("the durable index is JSON");
+    let mut stale_chat = stale_chat;
+    stale_chat["builtin"] = json!(false);
+    index["registry"]
+        .as_array_mut()
+        .expect("registry rows")
+        .push(stale_chat);
+    fs::write(
+        root.state_file(),
+        serde_json::to_vec_pretty(&index).expect("the stale index serializes"),
+    )
+    .expect("the stale index is written");
+
+    runtime::evict_runtime(&root.path);
+    let restarted = TestServer::start(&root).await;
+    let page = Reply::send(client().get(restarted.url("/v1/harness/harnesses"))).await;
+    assert!(
+        !Root::page_names(&page.body).contains(&"chat".to_string()),
+        "the stale user-shaped row must not clear its tombstone: {}",
+        page.body
+    );
+    assert_eq!(root.state()["deleted"], json!(["chat"]));
+
+    // Explicit creation is the only operation allowed to clear the durable deletion.
+    let recreated = Reply::send(client().post(restarted.url("/v1/harness/harnesses")).json(
+        &json!({
+            "name": "chat",
+            "title": "Recreated chat",
+            "agents": ["instruct"],
+            "entry": "instruct"
+        }),
+    ))
+    .await;
+    assert_eq!(recreated.status, StatusCode::CREATED, "{}", recreated.body);
+    assert!(root.state().get("deleted").is_none());
+    restarted.stop().await;
+
+    runtime::evict_runtime(&root.path);
+    let recreated_restart = TestServer::start(&root).await;
+    let restored =
+        Reply::send(client().get(recreated_restart.url("/v1/harness/harnesses/chat"))).await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.body);
+    assert_eq!(restored.body["harness"]["title"], "Recreated chat");
+    recreated_restart.stop().await;
 }
 
 #[tokio::test]

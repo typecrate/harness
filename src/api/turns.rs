@@ -60,6 +60,17 @@ pub async fn get_session_turns(ctx: &mut Ctx) -> ApiResult {
     let thread_id = api::param_of(&ctx.query, "thread_id");
     let status = api::enum_param(&ctx.query, "status", &TURN_STATUSES)?;
     let order = api::enum_param(&ctx.query, "order", &TURN_ORDERS)?.unwrap_or("asc");
+    // R7 raw export: opt into the retained inactive families without weakening the canonical UI
+    // collection. The flag is a strict boolean string, matching the other boolean query filters.
+    let include_inactive = match api::param_of(&ctx.query, "include_inactive") {
+        Some("true") => true,
+        Some("false") | None => false,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "Query parameter \"include_inactive\" must be true or false.",
+            ));
+        }
+    };
 
     let store = ctx.runtime.store.as_ref();
     let inner = store.lock();
@@ -67,11 +78,28 @@ pub async fn get_session_turns(ctx: &mut Ctx) -> ApiResult {
         .session(&session_id)
         .ok_or_else(|| store.unknown_session(&session_id))?;
 
+    // Soft-deleted conversations retain their turns for identified reads, but the canonical turns
+    // PAGE is a live collection. Exclude the whole inactive family before paging so `total` and
+    // cursors never count rows the client cannot see; turnless command records remain visible.
+    // `include_inactive=true` is the raw/export projection: it returns the same records (and the
+    // same thread/status filters and cursor semantics) without changing that canonical default.
+    let inactive_thread_ids: HashSet<String> = store::read::inactive_thread_ids_of(state)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
     let rows: Vec<Value> = state
         .turns_in_index_order(order == "desc")
         .into_iter()
         .filter(|turn| {
-            thread_id.is_none_or(|wanted| turn.record.thread_id.as_deref() == Some(wanted))
+            let inactive = turn
+                .record
+                .thread_id
+                .as_deref()
+                .is_some_and(|owner| inactive_thread_ids.contains(owner));
+
+            (include_inactive || !inactive)
+                && thread_id.is_none_or(|wanted| turn.record.thread_id.as_deref() == Some(wanted))
                 && status.is_none_or(|wanted| turn.record.status == wanted)
         })
         .map(|turn| turn.row())

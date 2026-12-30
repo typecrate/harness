@@ -56,6 +56,17 @@ pub async fn get_session_threads(ctx: &mut Ctx) -> ApiResult {
     let cursor = ctx.cursor()?;
     let agent = api::param_of(&ctx.query, "agent");
     let status = api::enum_param(&ctx.query, "status", &THREAD_STATUSES)?;
+    // R7 raw export: retained inactive rows are available only on the explicit raw projection.
+    // Canonical roster reads keep their existing live-only meaning and filtered totals/cursors.
+    let include_inactive = match api::param_of(&ctx.query, "include_inactive") {
+        Some("true") => true,
+        Some("false") | None => false,
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "Query parameter \"include_inactive\" must be true or false.",
+            ));
+        }
+    };
 
     let store = ctx.runtime.store.as_ref();
     let inner = store.lock();
@@ -64,18 +75,19 @@ pub async fn get_session_threads(ctx: &mut Ctx) -> ApiResult {
         .ok_or_else(|| store.unknown_session(&session_id))?;
 
     // Creation order (`sequence`), which is the roster's stable order (`api.ts:3353`). Soft-deleted
-    // rows stay in the retained store for identified reads, but are NOT roster members. Filter the
-    // ids before projecting and BEFORE the slice: `total` and `next_cursor` therefore describe the
-    // visible collection, just like the agent/status filters below (`store/threads.rs::list_threads`
-    // is the matching precedent).
+    // rows stay in the retained store for identified reads, but are NOT canonical roster members.
+    // Filter the ids before projecting and BEFORE the slice: `total` and `next_cursor` therefore
+    // describe the selected collection, just like the agent/status filters below
+    // (`store/threads.rs::list_threads` is the matching precedent). The raw/export flag admits the
+    // retained rows so their signals and identified transcript reads survive a lossless export.
     let wanted = status.map(thread_lifecycle_of);
-    let rows: Vec<contract::ThreadSummary> = state
+    let mut rows: Vec<contract::ThreadSummary> = state
         .thread_ids()
         .into_iter()
         .filter(|thread_id| {
             state
                 .thread(thread_id)
-                .is_some_and(|thread| thread.inactive != Some(true))
+                .is_some_and(|thread| include_inactive || thread.inactive != Some(true))
         })
         .filter_map(|thread_id| thread_row_of(state, &thread_id))
         .filter(|row| {
@@ -83,6 +95,13 @@ pub async fn get_session_threads(ctx: &mut Ctx) -> ApiResult {
                 && wanted.is_none_or(|wanted| row.status == wanted)
         })
         .collect();
+
+    // `thread_ids` keeps live roster order and appends retained rows after it. A raw export is the
+    // whole conversation history, so restore the durable sequence across BOTH families; the
+    // canonical live-only page keeps its existing order and cursor positions untouched.
+    if include_inactive {
+        rows.sort_by_key(|row| row.sequence);
+    }
 
     let total = rows.len();
     let slice = paging::slice_page(rows, cursor, limit, Some(total));

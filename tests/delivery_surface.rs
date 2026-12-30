@@ -2065,15 +2065,16 @@ async fn native_manifest_restart_preserves_sessions_and_unrelated_tombstones() {
         .delete(format!("{base}/v1/harness/harnesses/chat"))
         .send()
         .await
-        .expect("the required deletion refusal completes");
-    assert_eq!(required.status(), StatusCode::CONFLICT);
-    let required: Value = required.json().await.expect("the refusal is JSON");
+        .expect("the required deletion completes");
+    assert_eq!(required.status(), StatusCode::OK);
+    let required: Value = required.json().await.expect("the deletion receipt is JSON");
     assert_eq!(
         required,
         serde_json::json!({
-            "error": {
-                "message": "Harness \"chat\" is required by this deployment and cannot be deleted."
-            }
+            "deleted": true,
+            "harness_name": "chat",
+            "tombstoned": true,
+            "restored_by_restart": false,
         })
     );
     // Delete both ordinary custom manifest cards while this process is still alive. The durable
@@ -2104,7 +2105,7 @@ async fn native_manifest_restart_preserves_sessions_and_unrelated_tombstones() {
     .expect("the native checkpoint is JSON");
     assert_eq!(
         document["deleted"],
-        serde_json::json!(["general", "pure", "extra"])
+        serde_json::json!(["general", "chat", "pure", "extra"])
     );
     let registry_names: Vec<String> = document["registry"]
         .as_array()
@@ -2117,7 +2118,7 @@ async fn native_manifest_restart_preserves_sessions_and_unrelated_tombstones() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(registry_names, vec!["chat".to_owned()]);
+    assert_eq!(registry_names, Vec::<String>::new());
 
     let mut restarted = chat_child(&fixture.database, &args)
         .env("CHAT_ASSISTANT_DEPLOYMENT_MANIFEST", DEFAULT_A9)
@@ -2153,7 +2154,7 @@ async fn native_manifest_restart_preserves_sessions_and_unrelated_tombstones() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(restarted_names, vec!["chat".to_owned()]);
+    assert_eq!(restarted_names, Vec::<String>::new());
     let (_status, restarted_drained) = terminate(&mut restarted).await;
     assert_eq!(
         restarted_drained.lines().last(),

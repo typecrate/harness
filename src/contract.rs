@@ -2134,11 +2134,6 @@ pub struct HarnessCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     pub builtin: bool,
-    /// Whether this deployment requires the harness and refuses its deletion.
-    ///
-    /// This is registry policy, not the informational `builtin` provenance flag: a required custom
-    /// manifest descriptor has `builtin: false` and still must remain undeletable.
-    pub required: bool,
     pub definition_revision: u64,
 }
 

@@ -1058,8 +1058,9 @@ pub struct HarnessDatabase {
     pub saved_at: u64,
     #[serde(default)]
     pub registry: Vec<HarnessPresetRecord>,
-    /// Names of SHIPPED built-ins the operator deleted (`:293-299`). Absent means "no
-    /// deletions recorded" and is preserved as absent on a round trip.
+    /// Names of every re-seedable descriptor the operator deleted: built-in/template, required,
+    /// and manifest-supplied cards (`:293-299`). Absent means "no deletions recorded" and is
+    /// preserved as absent on a round trip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1265,8 +1266,9 @@ pub fn validate_document(document: &Value) -> Result<(), String> {
     }
 
     // T5 deleted names (`:1150-1171`): an absent field stays absent; a present one must be an
-    // array of non-blank strings. Values are NOT checked against the shipped catalogue, because
-    // a tombstone may legitimately name a built-in this build stopped shipping.
+    // array of non-blank strings. Values are NOT checked against the shipped catalogue, because a
+    // tombstone may name a built-in/template, required, or manifest descriptor this build no longer
+    // supplies.
     if let Some(deleted) = root.get("deleted") {
         let Some(names) = deleted.as_array() else {
             return Err(
@@ -2395,9 +2397,11 @@ pub fn thread_shard_payload(session_id: &str, thread_id: &str, messages: &Value)
 /// The document-level fields of a database, as the bytes `index.json` holds
 /// (`harnessIndexDocumentOf`, `persistence.ts:2790-2807`). `saved_at` is stamped HERE exactly
 /// like the v1 serializer stamped it, and it is the ONLY wall-clock stamp in the layout: a
-/// session or a thread shard is content. Key order is fixed and mirrors the writer's, so a load
-/// -> save cycle lands on the same bytes. `toolSettings` rides the document's flattened `extra`
-/// (where `Store::database_of` puts it) and is emitted in the writer's slot.
+/// session or a thread shard is content. The `deleted` array covers every built-in/template,
+/// required, and manifest-supplied descriptor whose re-seeding must be suppressed. Key order is
+/// fixed and mirrors the writer's, so a load -> save cycle lands on the same bytes. `toolSettings`
+/// rides the document's flattened `extra` (where `Store::database_of` puts it) and is emitted in
+/// the writer's slot.
 #[must_use]
 pub fn serialize_index_document(database: &HarnessDatabase, saved_at: u64) -> Value {
     let mut document = Map::new();

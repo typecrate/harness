@@ -92,57 +92,68 @@ fn default_a9_composes_exact_rust_chat_and_preload() {
 }
 
 #[test]
-fn custom_required_descriptor_survives_include_shipped_false_and_tombstones() {
+fn required_descriptors_keep_metadata_but_honor_tombstones() {
     let manifest =
         NativeDeploymentManifest::parse(CUSTOM_REQUIRED).expect("custom required fixture");
     let expected_required = strings(&["chat", "pure"]);
     assert_eq!(manifest.required_presets(), expected_required.as_slice());
 
-    let deployment = manifest
-        .compose(&strings(&[" chat ", "pure", "general", "pure"]))
-        .expect("required names override stale tombstones");
-    assert_eq!(deployment.names(), strings(&["chat", "pure"]));
-    assert_eq!(deployment.descriptor("chat"), Some(&shipped("chat")));
+    let active = manifest
+        .compose(&strings(&["general"]))
+        .expect("active required descriptors compose");
+    assert_eq!(active.names(), strings(&["chat", "pure"]));
+    assert_eq!(active.descriptor("chat"), Some(&shipped("chat")));
     assert_eq!(
-        deployment
+        active
             .descriptor("pure")
             .expect("required custom card")
             .title,
         "Pure required"
     );
-    assert_eq!(deployment.deleted_builtins, strings(&["general"]));
-    assert!(deployment.is_required("chat"));
-    assert!(deployment.is_required("pure"));
+    assert_eq!(active.deleted_builtins, strings(&["general"]));
+    assert!(active.is_required("chat"));
+    assert!(active.is_required("pure"));
+    assert!(active.require_not_deleted("chat").is_ok());
+    assert!(active.require_not_deleted("pure").is_ok());
+
+    let deleted = manifest
+        .compose(&strings(&[" chat ", "pure", "general", "pure"]))
+        .expect("required tombstones compose without a presence error");
+    assert_eq!(deleted.names(), Vec::<String>::new());
+    assert!(deleted.descriptor("chat").is_none());
+    assert!(deleted.descriptor("pure").is_none());
     assert_eq!(
-        deployment
-            .require_not_deleted("chat")
-            .expect_err("chat is protected")
-            .message(),
-        "Harness \"chat\" is required by this deployment and cannot be deleted."
-    );
-    assert_eq!(
-        deployment
-            .require_not_deleted("pure")
-            .expect_err("required custom deletion is protected")
-            .message(),
-        "Harness \"pure\" is required by this deployment and cannot be deleted."
+        deleted.deleted_builtins,
+        strings(&["chat", "pure", "general"])
     );
 }
 
 #[test]
-fn deleting_required_chat_is_a_conflict_without_a_tombstone() {
+fn deleting_required_chat_records_a_restart_tombstone() {
+    let manifest = parse(document());
     let mut deployment = composed(document());
-    let before = deployment.names();
-    let error = deployment
+    let receipt = deployment
         .delete("chat")
-        .expect_err("required chat cannot be deleted");
+        .expect("required chat is deletable");
+
     assert_eq!(
-        error.message(),
-        "Harness \"chat\" is required by this deployment and cannot be deleted."
+        receipt,
+        typecrate_harness::contract::DeleteHarnessResult {
+            deleted: true,
+            harness_name: "chat".to_string(),
+            tombstoned: true,
+            restored_by_restart: true,
+        }
     );
-    assert_eq!(error.status(), 409);
-    assert_eq!(deployment.names(), before);
-    assert!(deployment.deleted_builtins.is_empty());
+    assert_eq!(deployment.names(), strings(&["pure", "extra"]));
+    assert_eq!(deployment.deleted_builtins, strings(&["chat"]));
+
+    let restarted = manifest
+        .compose(&deployment.deleted_builtins)
+        .expect("the chat tombstone composes on a fresh process");
+    assert_eq!(restarted.names(), strings(&["pure", "extra"]));
+    assert!(restarted.descriptor("chat").is_none());
+    assert_eq!(restarted.deleted_builtins, strings(&["chat"]));
 }
 
 #[test]
@@ -180,6 +191,30 @@ fn deleting_a_custom_manifest_descriptor_records_its_restart_tombstone() {
         .expect("the tombstone composes on a fresh process");
     assert!(!restarted.names().contains(&"pure".to_string()));
     assert!(restarted.descriptor("extra").is_some());
+}
+
+#[test]
+fn deleting_required_custom_descriptor_survives_recomposition() {
+    let manifest = NativeDeploymentManifest::parse(CUSTOM_REQUIRED).expect("custom fixture");
+    let mut deployment = manifest
+        .compose_without_tombstones()
+        .expect("required custom composition succeeds");
+    let receipt = deployment
+        .delete("pure")
+        .expect("required custom descriptor is deletable");
+
+    assert!(receipt.deleted);
+    assert!(receipt.tombstoned);
+    assert!(receipt.restored_by_restart);
+    assert_eq!(deployment.names(), strings(&["chat"]));
+    assert_eq!(deployment.deleted_builtins, strings(&["pure"]));
+
+    let restarted = manifest
+        .compose(&deployment.deleted_builtins)
+        .expect("the required custom tombstone composes");
+    assert_eq!(restarted.names(), strings(&["chat"]));
+    assert!(restarted.descriptor("pure").is_none());
+    assert_eq!(restarted.deleted_builtins, strings(&["pure"]));
 }
 
 #[test]
@@ -495,12 +530,17 @@ fn missing_required_custom_descriptor_and_invalid_native_shapes_fail() {
     let mut missing_required = document();
     missing_required["required_presets"] = json!(["chat", "not-present"]);
     assert_eq!(
-        parse(missing_required)
+        parse(missing_required.clone())
             .compose_without_tombstones()
-            .expect_err("required custom card is absent")
+            .expect_err("active required custom card is absent")
             .message(),
         "Required preset \"not-present\" has no native descriptor and is not a Rust shipped preset."
     );
+    let tombstoned = parse(missing_required)
+        .compose(&strings(&["not-present"]))
+        .expect("a tombstoned required name does not fail final validation");
+    assert_eq!(tombstoned.names(), strings(&["chat", "pure", "extra"]));
+    assert_eq!(tombstoned.deleted_builtins, strings(&["not-present"]));
 
     let mut not_native = document();
     not_native["presets"][1]
