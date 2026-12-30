@@ -2563,7 +2563,7 @@ and `tokio-tungstenite` as dev-dependencies), and `Cargo.lock`'s `typecrate-harn
 same 17 crates - no `noobscript-core`. `grep` for `noobscript_core` across `src/**/*.rs` returns nothing.
 It is not a missing path dependency either: the root workspace's members are `rust/crates/*`, which
 holds agentic-harness, godspace-blueprint, godspace-core, noobscript-node (its lib name is `noobscript`),
-noobscript-wasm, presource-utility, runtime-data and underload-comfy - and no `Cargo.toml` in the
+noobscript-wasm, presource-utility, runtime-data and the legacy underload-comfy placeholder - and no `Cargo.toml` in the
 repository names `noobscript-core`. So the tool seam this crate codes against is its own
 `ports::ToolRuntime` (the import at `src/tools/mod.rs:52`), the catalogue is its own
 `src/tools/catalogue.rs` (`ENTRIES: [Entry; 36]`, `:103`), and the build prerequisite the README carried
